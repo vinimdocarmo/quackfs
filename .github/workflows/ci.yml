@@ -65,8 +65,10 @@ jobs:
 
       - name: Create S3 bucket
         run: |
-          pip install awscli awscli-local
-          awslocal s3 mb s3://quackfs-bucket-test
+          # The runner's Python 3.14 cannot run a host awslocal install
+          # (botocore.vendored is missing). Use the client in the container.
+          cid=$(docker ps -q -f name=localstack | head -n 1)
+          docker exec "$cid" awslocal s3 mb s3://quackfs-bucket-test
 
       - name: Run test query
         run: make test
