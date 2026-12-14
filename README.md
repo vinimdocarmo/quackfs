@@ -86,3 +86,7 @@ This project is currently in development. Some of planned features are:
 - [ ] Merging of snapshot layers
 - [ ] Garbage collection of snapshot layers
 - [x] Add proper database indexing
+
+## License
+
+MIT, see [LICENSE](LICENSE).
