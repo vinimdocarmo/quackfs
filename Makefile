@@ -6,6 +6,10 @@
 PGPASSWORD ?= password
 export PGPASSWORD
 
+# 4.14.0 is the last LocalStack image that starts without LOCALSTACK_AUTH_TOKEN.
+# The next release, 2026.3.0, exits 55 when that token is unset.
+LOCALSTACK_IMAGE := localstack/localstack:4.14.0
+
 build:
 	GOEXPERIMENT=synctest go build -o quackfs.exe ./cmd/quackfs
 
@@ -70,7 +74,7 @@ localstack.init:
 			-p 127.0.0.1:4566:4566 \
 			-p 127.0.0.1:4510-4559:4510-4559 \
 			-v /var/run/docker.sock:/var/run/docker.sock \
-			localstack/localstack; \
+			$(LOCALSTACK_IMAGE); \
 	fi; \
 	if ! awslocal s3 ls | grep " quackfs-bucket$$" > /dev/null; then \
 		echo "Creating quackfs-bucket..."; \
@@ -87,7 +91,7 @@ localstack.test.init:
 			-p 127.0.0.1:4566:4566 \
 			-p 127.0.0.1:4510-4559:4510-4559 \
 			-v /var/run/docker.sock:/var/run/docker.sock \
-			localstack/localstack; \
+			$(LOCALSTACK_IMAGE); \
 	else \
 		echo "LocalStack container is already running."; \
 	fi; \
