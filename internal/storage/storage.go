@@ -91,42 +91,31 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 		// Create a buffer of zero bytes
 		zeroes := make([]byte, bytesToAdd)
 
-		var layerSize uint64 = 0
-		if len(activeLayer.Chunks) > 0 {
-			layerSize = activeLayer.Chunks[len(activeLayer.Chunks)-1].LayerRange[1]
-		}
-
-		layerRange := [2]uint64{layerSize, layerSize + bytesToAdd}
-		fileRange := [2]uint64{fileSize, fileSize + bytesToAdd}
-
-		activeLayer.Data = append(activeLayer.Data, zeroes...)
-		activeLayer.Chunks = append(activeLayer.Chunks, metadata.Chunk{
-			LayerRange: layerRange,
-			FileRange:  fileRange,
-			Flushed:    false, // since we're writing to the active layer, it's not flushed yet
-		})
-		activeLayer.Size = layerRange[1]
+		appendActiveChunk(activeLayer, zeroes, [2]uint64{fileSize, fileSize + bytesToAdd})
 	}
 
-	var layerSize uint64 = 0
+	mgr.log.Debug("active layer info", "chunks", len(activeLayer.Chunks), "bytes", humanize.Bytes(activeLayer.Size))
+
+	appendActiveChunk(activeLayer, data, [2]uint64{offset, offset + uint64(len(data))})
+
+	return nil
+}
+
+// appendActiveChunk appends data to the active layer and records the chunk's
+// layer range after the previous chunk's layer end offset.
+func appendActiveChunk(activeLayer *metadata.Layer, data []byte, fileRange [2]uint64) {
+	var layerStart uint64
 	if len(activeLayer.Chunks) > 0 {
-		layerSize = activeLayer.Chunks[len(activeLayer.Chunks)-1].LayerRange[1]
+		layerStart = activeLayer.Chunks[len(activeLayer.Chunks)-1].LayerRange[1]
 	}
-
-	mgr.log.Debug("active layer info", "chunks", len(activeLayer.Chunks), "bytes", humanize.Bytes(layerSize))
-
-	layerRange := [2]uint64{layerSize, layerSize + uint64(len(data))}
-	fileRange := [2]uint64{offset, offset + uint64(len(data))}
 
 	activeLayer.Data = append(activeLayer.Data, data...)
 	activeLayer.Chunks = append(activeLayer.Chunks, metadata.Chunk{
-		LayerRange: layerRange,
+		LayerRange: [2]uint64{layerStart, layerStart + uint64(len(data))},
 		FileRange:  fileRange,
 		Flushed:    false, // since we're writing to the active layer, it's not flushed yet
 	})
-	activeLayer.Size = layerRange[1]
-
-	return nil
+	activeLayer.Size = layerStart + uint64(len(data))
 }
 
 func (mgr *Manager) GetActiveLayerSize(ctx context.Context, fileID uint64) uint64 {
@@ -329,7 +318,9 @@ func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error)
 //		      							                       |
 //	              							         File size = 44
 //
-// File size is determined by the highest end offset across all chunks
+// File size is determined by the highest end offset across all chunks.
+//
+// The caller must hold mgr.mu for reading or writing.
 func (mgr *Manager) calcSizeOf(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) (uint64, error) {
 	highestOffsetCommited, err := mgr.metaStore.CalcSizeOf(ctx, fileID, opts...)
 	if err != nil {

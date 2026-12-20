@@ -1036,6 +1036,63 @@ func TestPostCheckpointWritePastEOFAfterNonZeroOffsetActiveWrite(t *testing.T) {
 	require.Equal(t, expected, contentAfterRestart, "Sparse content should persist after checkpoint")
 }
 
+func TestCheckpointWithEmptyChunkAfterNonEmptyWrite(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	filename := "testfile_checkpoint_empty_chunk_after_write"
+	ctx := context.Background()
+
+	fileID, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err, "Failed to insert file")
+
+	data := []byte("hello world")
+	require.NoError(t, mgr.WriteFile(ctx, filename, data, 0), "Failed to write initial data")
+	require.NoError(t, mgr.WriteFile(ctx, filename, []byte{}, 5), "Failed to write empty data within EOF")
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"), "Failed to checkpoint data with empty chunk")
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+
+	var emptyChunks int
+	err = db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM chunks c
+		JOIN snapshot_layers l ON c.snapshot_layer_id = l.id
+		WHERE l.file_id = $1 AND isempty(c.file_range)`, fileID).Scan(&emptyChunks)
+	require.NoError(t, err, "Failed to query persisted empty chunks")
+	require.Equal(t, 1, emptyChunks, "Expected an empty file range chunk to be persisted")
+
+	size, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get size after checkpoint with empty chunk")
+	require.Equal(t, uint64(len(data)), size, "Empty chunk should not affect committed file size")
+
+	suffix := []byte("!!!")
+	require.NoError(t, mgr.WriteFile(ctx, filename, suffix, size), "Failed to write after checkpoint with empty chunk")
+
+	expected := append(append([]byte{}, data...), suffix...)
+	newSize, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get updated size")
+	require.Equal(t, uint64(len(expected)), newSize, "Size should include data written after empty chunk checkpoint")
+
+	content, err := mgr.ReadFile(ctx, filename, 0, newSize)
+	require.NoError(t, err, "Failed to read content after empty chunk checkpoint")
+	require.Equal(t, expected, content, "Content should be intact after empty chunk checkpoint")
+
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"), "Failed to checkpoint subsequent write")
+
+	mgr2, cleanup2 := quackfstest.SetupStorageManager(t)
+	defer cleanup2()
+
+	sizeAfterRestart, err := mgr2.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get size after restart")
+	require.Equal(t, uint64(len(expected)), sizeAfterRestart, "Size should persist after restart")
+
+	contentAfterRestart, err := mgr2.ReadFile(ctx, filename, 0, sizeAfterRestart)
+	require.NoError(t, err, "Failed to read content after restart")
+	require.Equal(t, expected, contentAfterRestart, "Content should persist after restart")
+}
+
 func TestConcurrentSizeOfWriteFileAndCheckpoint(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
