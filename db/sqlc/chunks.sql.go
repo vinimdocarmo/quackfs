@@ -19,7 +19,8 @@ FROM
 INNER JOIN 
     file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE 
-    fsl.file_id = $1
+    fsl.file_id = $1 AND
+    NOT isempty(e.file_range)
 ORDER BY 
     UPPER(e.file_range) DESC
 LIMIT 1
