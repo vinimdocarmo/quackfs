@@ -66,21 +66,23 @@ func SetupStorageManager(t *testing.T) (*storage.Manager, func()) {
 	sm := storage.NewManager(db, objectStore, log)
 
 	cleanup := func() {
-		// delete all rows in all tables
-		_, err = db.Exec("DELETE FROM chunks")
-		if err != nil {
-			t.Fatalf("Failed to clean chunks table: %v", err)
+		t.Helper()
+		// Delete all rows in foreign-key-safe order so shuffled test runs
+		// always start from a clean database state.
+		tables := []string{
+			"heads",
+			"file_snapshot_layers",
+			"chunks",
+			"snapshot_layers",
+			"versions",
+			"files",
 		}
-		_, err = db.Exec("DELETE FROM snapshot_layers")
-		if err != nil {
-			t.Fatalf("Failed to clean snapshot_layers table: %v", err)
+		for _, table := range tables {
+			if _, err := db.Exec("DELETE FROM " + table); err != nil {
+				t.Fatalf("Failed to clean %s table: %v", table, err)
+			}
 		}
-		_, err = db.Exec("DELETE FROM files")
-		if err != nil {
-			t.Fatalf("Failed to clean files table: %v", err)
-		}
-		err = db.Close()
-		if err != nil {
+		if err := db.Close(); err != nil {
 			t.Fatalf("Failed to close database connection: %v", err)
 		}
 	}

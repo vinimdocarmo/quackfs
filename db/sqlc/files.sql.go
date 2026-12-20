@@ -57,3 +57,12 @@ func (q *Queries) InsertFile(ctx context.Context, name string) (uint64, error) {
 	err := row.Scan(&id)
 	return id, err
 }
+
+const lockFileForCheckpoint = `-- name: LockFileForCheckpoint :exec
+SELECT pg_advisory_xact_lock($1::BIGINT)
+`
+
+func (q *Queries) LockFileForCheckpoint(ctx context.Context, fileid int64) error {
+	_, err := q.exec(ctx, q.lockFileForCheckpointStmt, lockFileForCheckpoint, fileid)
+	return err
+}

@@ -17,9 +17,9 @@ SELECT
 FROM 
     chunks e
 INNER JOIN 
-    snapshot_layers l ON e.snapshot_layer_id = l.id
+    file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE 
-    l.file_id = $1 AND
+    fsl.file_id = $1 AND
     NOT isempty(e.file_range)
 ORDER BY 
     UPPER(e.file_range) DESC
@@ -81,17 +81,17 @@ SELECT
 FROM 
     chunks c
 INNER JOIN 
-    snapshot_layers l ON c.snapshot_layer_id = l.id
+    file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE
     -- if versionedLayerID is 0, then we don't filter by layer ID
-    ($1 = 0 OR l.id <= $1) AND
-    l.file_id = $2 AND c.file_range && $3::INT8RANGE
+    ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND
+    fsl.file_id = $2 AND c.file_range && $3::INT8RANGE
 ORDER BY 
-    l.id ASC, c.id ASC
+    c.snapshot_layer_id ASC, c.id ASC
 `
 
 type GetOverlappingChunksWithVersionParams struct {
-	VersionedLayerID interface{} `json:"versionedLayerID"`
+	VersionedLayerID int64       `json:"versionedLayerID"`
 	FileID           uint64      `json:"fileID"`
 	Range            types.Range `json:"range"`
 }

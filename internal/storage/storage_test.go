@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -535,9 +536,9 @@ func TestVersionedLayers(t *testing.T) {
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
 
-	// Get version IDs
-	versionID1 := getVersionIDByTag(t, ctx, db, versionTag1)
-	versionID2 := getVersionIDByTag(t, ctx, db, versionTag2)
+	// Get version IDs scoped to the file
+	versionID1 := getVersionIDByFileAndTag(t, ctx, db, fileID, versionTag1)
+	versionID2 := getVersionIDByFileAndTag(t, ctx, db, fileID, versionTag2)
 
 	// Print actual values for debugging
 	t.Logf("Layer 0 version ID: %d", layers[0].VersionID)
@@ -1058,8 +1059,8 @@ func TestCheckpointWithEmptyChunkAfterNonEmptyWrite(t *testing.T) {
 	err = db.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM chunks c
-		JOIN snapshot_layers l ON c.snapshot_layer_id = l.id
-		WHERE l.file_id = $1 AND isempty(c.file_range)`, fileID).Scan(&emptyChunks)
+		JOIN file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
+		WHERE fsl.file_id = $1 AND isempty(c.file_range)`, fileID).Scan(&emptyChunks)
 	require.NoError(t, err, "Failed to query persisted empty chunks")
 	require.Equal(t, 1, emptyChunks, "Expected an empty file range chunk to be persisted")
 
@@ -1166,15 +1167,20 @@ func TestConcurrentSizeOfWriteFileAndCheckpoint(t *testing.T) {
 	require.Equal(t, data, content, "Final content should match written data")
 }
 
-func getVersionIDByTag(t *testing.T, ctx context.Context, db *sql.DB, tag string) int64 {
-	query := `SELECT id FROM versions WHERE tag = $1;`
+func getVersionIDByFileAndTag(t *testing.T, ctx context.Context, db *sql.DB, fileID uint64, tag string) int64 {
+	query := `
+SELECT v.id
+FROM versions v
+JOIN snapshot_layers sl ON sl.version_id = v.id
+JOIN file_snapshot_layers fsl ON fsl.snapshot_layer_id = sl.id
+WHERE fsl.file_id = $1 AND v.tag = $2;`
 	var versionID int64
-	err := db.QueryRowContext(ctx, query, tag).Scan(&versionID)
+	err := db.QueryRowContext(ctx, query, fileID, tag).Scan(&versionID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0
 		}
-		t.Fatalf("Failed to get version ID for tag %s: %v", tag, err)
+		t.Fatalf("Failed to get version ID for file %d and tag %s: %v", fileID, tag, err)
 	}
 
 	return versionID
@@ -1252,4 +1258,329 @@ func TestHeadReadOnlyMode(t *testing.T) {
 	readNewContent, err := mgr.ReadFile(ctx, filename, 0, 100)
 	require.NoError(t, err, "Reading should succeed after head is removed")
 	assert.Equal(t, newContent, readNewContent, "New content should be visible")
+}
+
+func TestCheckpointRejectsDuplicateTagWithinFile(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_duplicate_tag.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+
+	err = mgr.WriteFile(ctx, filename, []byte("first"), 0)
+	require.NoError(t, err)
+	err = mgr.Checkpoint(ctx, filename, "v1")
+	require.NoError(t, err)
+
+	err = mgr.WriteFile(ctx, filename, []byte("second"), 5)
+	require.NoError(t, err)
+	err = mgr.Checkpoint(ctx, filename, "v1")
+	require.Error(t, err, "duplicate version tag within the same file should be rejected")
+	assert.Contains(t, err.Error(), "already exists")
+
+	versions, err := mgr.GetFileVersions(ctx, filename)
+	require.NoError(t, err)
+	require.Len(t, versions, 1)
+	assert.Equal(t, "v1", versions[0].Tag)
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+
+	var layerCount, versionCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshot_layers`).Scan(&layerCount))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM versions`).Scan(&versionCount))
+	assert.Equal(t, 1, layerCount, "failed checkpoint must not leave a snapshot layer behind")
+	assert.Equal(t, 1, versionCount, "failed checkpoint must not leave a version behind")
+}
+
+func TestDifferentFilesCanReuseVersionTag(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	fileA := "testfile_tag_reuse_a.duckdb"
+	fileB := "testfile_tag_reuse_b.duckdb"
+
+	fileID, err := mgr.InsertFile(ctx, fileA)
+	require.NoError(t, err)
+	err = mgr.WriteFile(ctx, fileA, []byte("content a"), 0)
+	require.NoError(t, err)
+	err = mgr.Checkpoint(ctx, fileA, "v1")
+	require.NoError(t, err)
+
+	fileIDB, err := mgr.InsertFile(ctx, fileB)
+	require.NoError(t, err)
+	err = mgr.WriteFile(ctx, fileB, []byte("content b"), 0)
+	require.NoError(t, err)
+	err = mgr.Checkpoint(ctx, fileB, "v1")
+	require.NoError(t, err)
+
+	layersA, err := mgr.LoadLayersByFileID(ctx, fileID)
+	require.NoError(t, err)
+	require.Len(t, layersA, 1)
+
+	layersB, err := mgr.LoadLayersByFileID(ctx, fileIDB)
+	require.NoError(t, err)
+	require.Len(t, layersB, 1)
+
+	assert.Equal(t, "v1", layersA[0].Tag)
+	assert.Equal(t, "v1", layersB[0].Tag)
+	assert.NotEqual(t, layersA[0].ID, layersB[0].ID)
+	assert.NotEqual(t, layersA[0].VersionID, layersB[0].VersionID)
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+
+	for _, tc := range []struct {
+		fileID  uint64
+		layerID uint64
+	}{
+		{fileID, layersA[0].ID},
+		{fileIDB, layersB[0].ID},
+	} {
+		var count int
+		err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM file_snapshot_layers WHERE file_id = $1 AND snapshot_layer_id = $2`,
+			tc.fileID, tc.layerID,
+		).Scan(&count)
+		require.NoError(t, err)
+		assert.Equal(t, 1, count, "checkpoint must attach the layer to its file")
+	}
+}
+
+func TestCheckpointObjectKeyIsLayerScoped(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "unique_filename_not_in_key.duckdb"
+	fileID, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+
+	err = mgr.WriteFile(ctx, filename, []byte("layer data"), 0)
+	require.NoError(t, err)
+	err = mgr.Checkpoint(ctx, filename, "v1")
+	require.NoError(t, err)
+
+	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
+	require.NoError(t, err)
+	require.Len(t, layers, 1)
+
+	objectKey := layers[0].ObjectKey
+	assert.Equal(t, fmt.Sprintf("layers/%d", layers[0].ID), objectKey)
+	assert.False(t, strings.Contains(objectKey, filename), "object key must not contain the source filename")
+	assert.False(t, strings.Contains(objectKey, "unique_filename_not_in_key"))
+}
+
+func TestGetFileVersionsNewestFirstLayerOrder(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_version_order.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+
+	for i, tag := range []string{"v1", "v2", "v3"} {
+		err = mgr.WriteFile(ctx, filename, []byte(tag), uint64(i*2))
+		require.NoError(t, err)
+		err = mgr.Checkpoint(ctx, filename, tag)
+		require.NoError(t, err)
+	}
+
+	// Force identical timestamps to prove ordering comes from layer order.
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, `UPDATE versions SET created_at = TIMESTAMP '2020-01-01 00:00:00'`)
+	require.NoError(t, err)
+
+	versions, err := mgr.GetFileVersions(ctx, filename)
+	require.NoError(t, err)
+	require.Len(t, versions, 3)
+	assert.Equal(t, []string{"v3", "v2", "v1"}, []string{versions[0].Tag, versions[1].Tag, versions[2].Tag})
+}
+
+func TestSetupStorageManagerCleanupRemovesAllTables(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	cleanupCalled := false
+	t.Cleanup(func() {
+		if !cleanupCalled {
+			cleanup()
+		}
+	})
+
+	ctx := context.Background()
+	filename := "testfile_cleanup.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+	err = mgr.WriteFile(ctx, filename, []byte("cleanup data"), 0)
+	require.NoError(t, err)
+	err = mgr.Checkpoint(ctx, filename, "v1")
+	require.NoError(t, err)
+	err = mgr.SetHead(ctx, filename, "v1")
+	require.NoError(t, err)
+
+	cleanupCalled = true
+	cleanup()
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+	for _, table := range []string{"heads", "file_snapshot_layers", "chunks", "snapshot_layers", "versions", "files"} {
+		var count int
+		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count)
+		require.NoError(t, err)
+		assert.Equal(t, 0, count, "table %s should be empty after cleanup", table)
+	}
+}
+
+func TestConcurrentCheckpointRejectsDuplicateTagAcrossManagers(t *testing.T) {
+	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
+	defer cleanupA()
+	mgrB, cleanupB := quackfstest.SetupStorageManager(t)
+	defer cleanupB()
+
+	ctx := context.Background()
+	filename := "testfile_concurrent_duplicate_tag.duckdb"
+
+	fileID, err := mgrA.InsertFile(ctx, filename)
+	require.NoError(t, err)
+	require.NoError(t, mgrA.WriteFile(ctx, filename, []byte("from manager a"), 0))
+	require.NoError(t, mgrB.WriteFile(ctx, filename, []byte("from manager b"), 0))
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() {
+		<-start
+		errs <- mgrA.Checkpoint(ctx, filename, "v1")
+	}()
+	go func() {
+		<-start
+		errs <- mgrB.Checkpoint(ctx, filename, "v1")
+	}()
+	close(start)
+
+	firstErr, secondErr := <-errs, <-errs
+	var duplicateErr error
+	switch {
+	case firstErr == nil && secondErr != nil:
+		duplicateErr = secondErr
+	case secondErr == nil && firstErr != nil:
+		duplicateErr = firstErr
+	default:
+		t.Fatalf("expected exactly one successful checkpoint and one duplicate error, got %v and %v", firstErr, secondErr)
+	}
+	assert.Contains(t, duplicateErr.Error(), "already exists")
+
+	layers, err := mgrA.LoadLayersByFileID(ctx, fileID)
+	require.NoError(t, err)
+	require.Len(t, layers, 1)
+
+	versions, err := mgrA.GetFileVersions(ctx, filename)
+	require.NoError(t, err)
+	require.Len(t, versions, 1)
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+	for _, table := range []string{"snapshot_layers", "versions", "file_snapshot_layers"} {
+		var count int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count))
+		assert.Equal(t, 1, count, "table %s should contain only the winning checkpoint", table)
+	}
+}
+
+func TestConcurrentCheckpointAllowsSameTagAcrossFiles(t *testing.T) {
+	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
+	defer cleanupA()
+	mgrB, cleanupB := quackfstest.SetupStorageManager(t)
+	defer cleanupB()
+
+	ctx := context.Background()
+	fileA := "testfile_concurrent_tag_a.duckdb"
+	fileB := "testfile_concurrent_tag_b.duckdb"
+
+	_, err := mgrA.InsertFile(ctx, fileA)
+	require.NoError(t, err)
+	_, err = mgrA.InsertFile(ctx, fileB)
+	require.NoError(t, err)
+	require.NoError(t, mgrA.WriteFile(ctx, fileA, []byte("content a"), 0))
+	require.NoError(t, mgrB.WriteFile(ctx, fileB, []byte("content b"), 0))
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() {
+		<-start
+		errs <- mgrA.Checkpoint(ctx, fileA, "v1")
+	}()
+	go func() {
+		<-start
+		errs <- mgrB.Checkpoint(ctx, fileB, "v1")
+	}()
+	close(start)
+
+	require.NoError(t, <-errs)
+	require.NoError(t, <-errs)
+
+	versionsA, err := mgrA.GetFileVersions(ctx, fileA)
+	require.NoError(t, err)
+	require.Len(t, versionsA, 1)
+	assert.Equal(t, "v1", versionsA[0].Tag)
+
+	versionsB, err := mgrA.GetFileVersions(ctx, fileB)
+	require.NoError(t, err)
+	require.Len(t, versionsB, 1)
+	assert.Equal(t, "v1", versionsB[0].Tag)
+	assert.NotEqual(t, versionsA[0].ID, versionsB[0].ID)
+}
+
+func TestTimeTravelWithLayerIDAboveInt32Max(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_high_layer_id.duckdb"
+	data := []byte("old-data")
+
+	fileID, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+	require.NoError(t, mgr.WriteFile(ctx, filename, data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
+
+	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
+	require.NoError(t, err)
+	require.Len(t, layers, 1)
+	oldLayerID := layers[0].ID
+
+	const highLayerID uint64 = 3_000_000_000
+	require.Greater(t, highLayerID, uint64(1<<31-1))
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `DELETE FROM file_snapshot_layers WHERE file_id = $1 AND snapshot_layer_id = $2`, fileID, oldLayerID)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `DELETE FROM chunks WHERE snapshot_layer_id = $1`, oldLayerID)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `UPDATE snapshot_layers SET id = $1 WHERE id = $2`, highLayerID, oldLayerID)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `INSERT INTO file_snapshot_layers (file_id, snapshot_layer_id) VALUES ($1, $2)`, fileID, highLayerID)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO chunks (snapshot_layer_id, layer_range, file_range) VALUES ($1, $2::INT8RANGE, $3::INT8RANGE)`,
+		highLayerID, fmt.Sprintf("[0,%d)", len(data)), fmt.Sprintf("[0,%d)", len(data)),
+	)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
+	got, err := mgr.ReadFile(ctx, filename, 0, uint64(len(data)))
+	require.NoError(t, err)
+	assert.Equal(t, data, got, "time travel should read a layer with ID above INT32_MAX")
 }

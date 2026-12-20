@@ -189,17 +189,13 @@ func (ms *MetadataStore) LoadLayersByFileID(ctx context.Context, fileID uint64, 
 	var layers []*Layer
 
 	for _, row := range rows {
-		layer := &Layer{FileID: row.FileID}
-		layer.ID = row.ID
-		if row.VersionID.Valid {
-			layer.VersionID = uint64(row.VersionID.Int64)
-		} else {
-			layer.VersionID = 0
+		layer := &Layer{
+			ID:        row.ID,
+			FileID:    row.FileID,
+			VersionID: row.VersionID,
+			Tag:       row.Tag,
+			ObjectKey: row.ObjectKey,
 		}
-		if row.Tag.Valid {
-			layer.Tag = row.Tag.String
-		}
-		layer.ObjectKey = row.ObjectKey
 		layers = append(layers, layer)
 	}
 
@@ -215,18 +211,45 @@ func (ms *MetadataStore) InsertVersion(ctx context.Context, tx *sql.Tx, version 
 	return versionID, nil
 }
 
-func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, fileID uint64, versionID uint64, objectKey string) (uint64, error) {
-	params := sqlc.InsertLayerParams{
-		FileID:    fileID,
-		VersionID: sql.NullInt64{Int64: int64(versionID), Valid: true},
-		ObjectKey: objectKey,
-	}
-
-	layerID, err := ms.queries.WithTx(tx).InsertLayer(ctx, params)
+func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, versionID uint64) (uint64, string, error) {
+	row, err := ms.queries.WithTx(tx).InsertLayer(ctx, versionID)
 	if err != nil {
-		return 0, fmt.Errorf("failed to insert layer: %w", err)
+		return 0, "", fmt.Errorf("failed to insert layer: %w", err)
 	}
-	return layerID, nil
+	return row.ID, row.ObjectKey, nil
+}
+
+func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, tx *sql.Tx, fileID uint64) error {
+	err := ms.queries.WithTx(tx).LockFileForCheckpoint(ctx, int64(fileID))
+	if err != nil {
+		return fmt.Errorf("failed to lock file for checkpoint: %w", err)
+	}
+	return nil
+}
+
+func (ms *MetadataStore) AttachLayerToFile(ctx context.Context, tx *sql.Tx, fileID uint64, layerID uint64) error {
+	err := ms.queries.WithTx(tx).AttachLayerToFile(ctx, sqlc.AttachLayerToFileParams{
+		FileID:          fileID,
+		SnapshotLayerID: layerID,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to attach layer to file: %w", err)
+	}
+	return nil
+}
+
+func (ms *MetadataStore) GetVersionIDByFileAndTag(ctx context.Context, tx *sql.Tx, fileID uint64, tag string) (uint64, error) {
+	versionID, err := ms.queries.WithTx(tx).GetVersionIDByFileAndTag(ctx, sqlc.GetVersionIDByFileAndTagParams{
+		FileID: fileID,
+		Tag:    tag,
+	})
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return 0, types.ErrNotFound
+		}
+		return 0, fmt.Errorf("failed to get version by file and tag: %w", err)
+	}
+	return versionID, nil
 }
 
 func (ms *MetadataStore) GetObjectKey(ctx context.Context, layerID uint64) (string, error) {
@@ -256,16 +279,12 @@ func (ms *MetadataStore) GetLayerByVersion(ctx context.Context, fileID uint64, v
 	}
 
 	layer := &Layer{
-		ID:     row.ID,
-		FileID: row.FileID,
+		ID:        row.ID,
+		FileID:    row.FileID,
+		VersionID: row.VersionID,
+		Tag:       row.Tag,
+		ObjectKey: row.ObjectKey,
 	}
-
-	// Set optional fields
-	if row.VersionID.Valid {
-		layer.VersionID = uint64(row.VersionID.Int64)
-	}
-	layer.Tag = row.Tag
-	layer.ObjectKey = row.ObjectKey
 
 	// Load the chunk metadata for this layer
 	chunks, err := ms.GetLayerChunks(ctx, layer.ID)
@@ -354,7 +373,7 @@ func (ms *MetadataStore) getOverlappingChunks(ctx context.Context, tx *sql.Tx, f
 	var chunks []Chunk
 
 	params := sqlc.GetOverlappingChunksWithVersionParams{
-		VersionedLayerID: options.versionedLayerID,
+		VersionedLayerID: int64(options.versionedLayerID),
 		FileID:           fileID,
 		Range:            types.Range(offsetRange),
 	}

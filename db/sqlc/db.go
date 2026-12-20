@@ -24,6 +24,9 @@ func New(db DBTX) *Queries {
 func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	q := Queries{db: db}
 	var err error
+	if q.attachLayerToFileStmt, err = db.PrepareContext(ctx, attachLayerToFile); err != nil {
+		return nil, fmt.Errorf("error preparing query AttachLayerToFile: %w", err)
+	}
 	if q.calcFileSizeStmt, err = db.PrepareContext(ctx, calcFileSize); err != nil {
 		return nil, fmt.Errorf("error preparing query CalcFileSize: %w", err)
 	}
@@ -60,8 +63,8 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getOverlappingChunksWithVersionStmt, err = db.PrepareContext(ctx, getOverlappingChunksWithVersion); err != nil {
 		return nil, fmt.Errorf("error preparing query GetOverlappingChunksWithVersion: %w", err)
 	}
-	if q.getVersionIDByTagStmt, err = db.PrepareContext(ctx, getVersionIDByTag); err != nil {
-		return nil, fmt.Errorf("error preparing query GetVersionIDByTag: %w", err)
+	if q.getVersionIDByFileAndTagStmt, err = db.PrepareContext(ctx, getVersionIDByFileAndTag); err != nil {
+		return nil, fmt.Errorf("error preparing query GetVersionIDByFileAndTag: %w", err)
 	}
 	if q.insertChunkStmt, err = db.PrepareContext(ctx, insertChunk); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertChunk: %w", err)
@@ -75,6 +78,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.insertVersionStmt, err = db.PrepareContext(ctx, insertVersion); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertVersion: %w", err)
 	}
+	if q.lockFileForCheckpointStmt, err = db.PrepareContext(ctx, lockFileForCheckpoint); err != nil {
+		return nil, fmt.Errorf("error preparing query LockFileForCheckpoint: %w", err)
+	}
 	if q.setHeadStmt, err = db.PrepareContext(ctx, setHead); err != nil {
 		return nil, fmt.Errorf("error preparing query SetHead: %w", err)
 	}
@@ -83,6 +89,11 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 
 func (q *Queries) Close() error {
 	var err error
+	if q.attachLayerToFileStmt != nil {
+		if cerr := q.attachLayerToFileStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing attachLayerToFileStmt: %w", cerr)
+		}
+	}
 	if q.calcFileSizeStmt != nil {
 		if cerr := q.calcFileSizeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing calcFileSizeStmt: %w", cerr)
@@ -143,9 +154,9 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getOverlappingChunksWithVersionStmt: %w", cerr)
 		}
 	}
-	if q.getVersionIDByTagStmt != nil {
-		if cerr := q.getVersionIDByTagStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getVersionIDByTagStmt: %w", cerr)
+	if q.getVersionIDByFileAndTagStmt != nil {
+		if cerr := q.getVersionIDByFileAndTagStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getVersionIDByFileAndTagStmt: %w", cerr)
 		}
 	}
 	if q.insertChunkStmt != nil {
@@ -166,6 +177,11 @@ func (q *Queries) Close() error {
 	if q.insertVersionStmt != nil {
 		if cerr := q.insertVersionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing insertVersionStmt: %w", cerr)
+		}
+	}
+	if q.lockFileForCheckpointStmt != nil {
+		if cerr := q.lockFileForCheckpointStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing lockFileForCheckpointStmt: %w", cerr)
 		}
 	}
 	if q.setHeadStmt != nil {
@@ -212,6 +228,7 @@ func (q *Queries) queryRow(ctx context.Context, stmt *sql.Stmt, query string, ar
 type Queries struct {
 	db                                  DBTX
 	tx                                  *sql.Tx
+	attachLayerToFileStmt               *sql.Stmt
 	calcFileSizeStmt                    *sql.Stmt
 	deleteHeadStmt                      *sql.Stmt
 	getAllFilesStmt                     *sql.Stmt
@@ -224,11 +241,12 @@ type Queries struct {
 	getLayersByFileIDStmt               *sql.Stmt
 	getObjectKeyStmt                    *sql.Stmt
 	getOverlappingChunksWithVersionStmt *sql.Stmt
-	getVersionIDByTagStmt               *sql.Stmt
+	getVersionIDByFileAndTagStmt        *sql.Stmt
 	insertChunkStmt                     *sql.Stmt
 	insertFileStmt                      *sql.Stmt
 	insertLayerStmt                     *sql.Stmt
 	insertVersionStmt                   *sql.Stmt
+	lockFileForCheckpointStmt           *sql.Stmt
 	setHeadStmt                         *sql.Stmt
 }
 
@@ -236,6 +254,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 	return &Queries{
 		db:                                  tx,
 		tx:                                  tx,
+		attachLayerToFileStmt:               q.attachLayerToFileStmt,
 		calcFileSizeStmt:                    q.calcFileSizeStmt,
 		deleteHeadStmt:                      q.deleteHeadStmt,
 		getAllFilesStmt:                     q.getAllFilesStmt,
@@ -248,11 +267,12 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getLayersByFileIDStmt:               q.getLayersByFileIDStmt,
 		getObjectKeyStmt:                    q.getObjectKeyStmt,
 		getOverlappingChunksWithVersionStmt: q.getOverlappingChunksWithVersionStmt,
-		getVersionIDByTagStmt:               q.getVersionIDByTagStmt,
+		getVersionIDByFileAndTagStmt:        q.getVersionIDByFileAndTagStmt,
 		insertChunkStmt:                     q.insertChunkStmt,
 		insertFileStmt:                      q.insertFileStmt,
 		insertLayerStmt:                     q.insertLayerStmt,
 		insertVersionStmt:                   q.insertVersionStmt,
+		lockFileForCheckpointStmt:           q.lockFileForCheckpointStmt,
 		setHeadStmt:                         q.setHeadStmt,
 	}
 }

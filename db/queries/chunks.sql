@@ -4,9 +4,9 @@ SELECT
 FROM 
     chunks e
 INNER JOIN 
-    snapshot_layers l ON e.snapshot_layer_id = l.id
+    file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE 
-    l.file_id = $1 AND
+    fsl.file_id = $1 AND
     NOT isempty(e.file_range)
 ORDER BY 
     UPPER(e.file_range) DESC
@@ -37,10 +37,10 @@ SELECT
 FROM 
     chunks c
 INNER JOIN 
-    snapshot_layers l ON c.snapshot_layer_id = l.id
+    file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE
     -- if versionedLayerID is 0, then we don't filter by layer ID
-    (sqlc.arg('versionedLayerID') = 0 OR l.id <= sqlc.arg('versionedLayerID')) AND
-    l.file_id = sqlc.arg('fileID') AND c.file_range && sqlc.arg('range')::INT8RANGE
+    (sqlc.arg('versionedLayerID')::BIGINT = 0 OR c.snapshot_layer_id <= sqlc.arg('versionedLayerID')::BIGINT) AND
+    fsl.file_id = sqlc.arg('fileID') AND c.file_range && sqlc.arg('range')::INT8RANGE
 ORDER BY 
-    l.id ASC, c.id ASC; 
+    c.snapshot_layer_id ASC, c.id ASC;
