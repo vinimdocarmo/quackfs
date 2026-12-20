@@ -1584,3 +1584,149 @@ func TestTimeTravelWithLayerIDAboveInt32Max(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, data, got, "time travel should read a layer with ID above INT32_MAX")
 }
+
+func TestTimeTravelShrinksSizeToHeadVersion(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_time_travel_shrink.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+
+	v1Data := []byte("short-v1")
+	require.NoError(t, mgr.WriteFile(ctx, filename, v1Data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
+
+	v2Data := []byte(strings.Repeat("b", 64))
+	require.NoError(t, mgr.WriteFile(ctx, filename, v2Data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"))
+
+	size, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(v2Data)), size, "latest size should match v2")
+
+	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
+
+	size, err = mgr.SizeOf(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(v1Data)), size, "time-traveled size should shrink to v1 size")
+
+	content, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err)
+	require.Equal(t, v1Data, content)
+}
+
+func TestReadPastTimeTraveledEOFReturnsEmpty(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_time_travel_past_eof.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+
+	v1Data := []byte("old-version-data")
+	require.NoError(t, mgr.WriteFile(ctx, filename, v1Data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
+
+	v2Data := []byte(strings.Repeat("n", 128))
+	require.NoError(t, mgr.WriteFile(ctx, filename, v2Data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"))
+
+	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
+
+	atEOF, err := mgr.ReadFile(ctx, filename, uint64(len(v1Data)), 32)
+	require.NoError(t, err)
+	assert.Empty(t, atEOF, "reading exactly at time-traveled EOF should return empty data")
+
+	pastEOF, err := mgr.ReadFile(ctx, filename, uint64(len(v1Data))+50, 32)
+	require.NoError(t, err)
+	assert.Empty(t, pastEOF, "reading past time-traveled EOF should return empty data")
+
+	partial, err := mgr.ReadFile(ctx, filename, 4, 100)
+	require.NoError(t, err)
+	assert.Equal(t, v1Data[4:], partial, "reading within time-traveled EOF should return remaining bytes")
+}
+
+func TestSizeOfWithHeadIgnoresActiveLayerAndRestoresAfterDeleteHead(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_time_travel_active_layer.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+
+	v1Data := []byte("v1-data")
+	require.NoError(t, mgr.WriteFile(ctx, filename, v1Data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
+
+	v2Data := []byte("v2-data-longer")
+	require.NoError(t, mgr.WriteFile(ctx, filename, v2Data, 0))
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"))
+
+	activeData := []byte(strings.Repeat("A", 40))
+	require.NoError(t, mgr.WriteFile(ctx, filename, activeData, 0))
+
+	size, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(activeData)), size, "size should include uncommitted active layer")
+
+	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
+
+	size, err = mgr.SizeOf(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(v1Data)), size, "size with head should ignore newer committed layers and active layer")
+
+	content, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err)
+	require.Equal(t, v1Data, content)
+
+	require.NoError(t, mgr.DeleteHead(ctx, filename))
+
+	size, err = mgr.SizeOf(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(activeData)), size, "deleting head should restore full file size")
+
+	content, err = mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err)
+	require.Equal(t, activeData, content)
+}
+
+func TestHeadLookupDatabaseErrorsSurfaceOnReadsAndWrites(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "testfile_head_lookup_error.duckdb"
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err)
+	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("data"), 0))
+
+	db := quackfstest.SetupDB(t)
+	defer db.Close()
+
+	_, err = db.ExecContext(ctx, `ALTER TABLE heads RENAME TO heads_error_test`)
+	require.NoError(t, err)
+	defer func() {
+		_, err := db.ExecContext(ctx, `ALTER TABLE heads_error_test RENAME TO heads`)
+		require.NoError(t, err)
+	}()
+
+	_, err = mgr.ReadFile(ctx, filename, 0, 4)
+	require.Error(t, err, "read should surface head lookup failures")
+	assert.Contains(t, err.Error(), "head")
+
+	err = mgr.WriteFile(ctx, filename, []byte("new"), 0)
+	require.Error(t, err, "write should surface head lookup failures")
+	assert.Contains(t, err.Error(), "head")
+
+	_, err = mgr.SizeOf(ctx, filename)
+	require.Error(t, err, "size lookup should surface head lookup failures")
+	assert.Contains(t, err.Error(), "head")
+}

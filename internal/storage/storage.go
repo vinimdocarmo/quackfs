@@ -66,6 +66,10 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 		mgr.log.Error("Cannot write to file with head pointing to version", "filename", filename)
 		return fmt.Errorf("cannot write to file: %s is in read-only mode because a head is set", filename)
 	}
+	if err != types.ErrNotFound {
+		mgr.log.Error("Failed to check head version", "filename", filename, "error", err)
+		return fmt.Errorf("failed to check head version: %w", err)
+	}
 
 	activeLayer, exists := mgr.memtable[fileID]
 	if !exists {
@@ -196,18 +200,21 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 	}
 
 	// Check if the file has a head pointer and use that version if available
-	var versionedLayerId uint64
-	headVersionId, headVersionTag, err := mgr.metaStore.GetHeadVersion(ctx, fileID, metadata.WithTx(tx))
-	hasHeadVersion := headVersionId > 0
+	var versionedLayerID uint64
+	headVersionID, headVersionTag, headErr := mgr.metaStore.GetHeadVersion(ctx, fileID, metadata.WithTx(tx))
+	if headErr != nil && headErr != types.ErrNotFound {
+		mgr.log.Error("Failed to check head version", "filename", filename, "error", headErr)
+		return nil, fmt.Errorf("failed to check head version: %w", headErr)
+	}
+	hasHeadVersion := headErr == nil && headVersionID > 0
 
 	if hasHeadVersion {
 		mgr.log.Debug("using head version for file", "filename", filename, "version", headVersionTag)
-		versionedLayer, err := mgr.metaStore.GetLayerByVersion(ctx, fileID, headVersionTag, tx)
+		versionedLayerID, err = mgr.metaStore.GetLayerIDByFileAndVersion(ctx, fileID, headVersionID, metadata.WithTx(tx))
 		if err != nil {
 			mgr.log.Error("Error fetching layer for head version", "version", headVersionTag, "filename", filename, "error", err)
-			return nil, err
+			return nil, fmt.Errorf("failed to fetch layer for head version: %w", err)
 		}
-		versionedLayerId = versionedLayer.ID
 	}
 
 	activeLayer, exists := mgr.memtable[fileID]
@@ -217,7 +224,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 	}
 
 	chunks, err := mgr.metaStore.GetAllOverlappingChunks(ctx, tx, fileID, [2]uint64{offset, offset + size},
-		activeLayerPtr, metadata.WithVersionedLayerID(versionedLayerId))
+		activeLayerPtr, metadata.WithVersionedLayerID(versionedLayerID))
 	if err != nil {
 		mgr.log.Error("Failed to get overlapping chunks", "error", err)
 		return nil, err
@@ -230,7 +237,10 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 		}
 	}
 
-	buf := make([]byte, maxEndOffset-offset)
+	buf := []byte{}
+	if maxEndOffset > offset {
+		buf = make([]byte, maxEndOffset-offset)
+	}
 
 	for _, chunk := range chunks {
 		var bufferPos uint64
@@ -322,9 +332,28 @@ func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error)
 //
 // The caller must hold mgr.mu for reading or writing.
 func (mgr *Manager) calcSizeOf(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) (uint64, error) {
-	highestOffsetCommited, err := mgr.metaStore.CalcSizeOf(ctx, fileID, opts...)
+	var versionedLayerID uint64
+	headVersionID, _, headErr := mgr.metaStore.GetHeadVersion(ctx, fileID, opts...)
+	if headErr != nil && headErr != types.ErrNotFound {
+		return 0, fmt.Errorf("failed to get head version: %w", headErr)
+	}
+	hasHead := headErr == nil && headVersionID > 0
+
+	if hasHead {
+		layerID, err := mgr.metaStore.GetLayerIDByFileAndVersion(ctx, fileID, headVersionID, opts...)
+		if err != nil {
+			return 0, fmt.Errorf("failed to get layer for head version: %w", err)
+		}
+		versionedLayerID = layerID
+	}
+
+	highestOffsetCommited, err := mgr.metaStore.CalcSizeOf(ctx, fileID, versionedLayerID, opts...)
 	if err != nil {
 		return 0, err
+	}
+
+	if hasHead {
+		return highestOffsetCommited, nil
 	}
 
 	var highestOffsetInActiveLayer uint64

@@ -19,15 +19,22 @@ FROM
 INNER JOIN 
     file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE 
-    fsl.file_id = $1 AND
+    -- if versionedLayerID is 0, then we don't filter by layer ID
+    ($1::BIGINT = 0 OR e.snapshot_layer_id <= $1::BIGINT) AND
+    fsl.file_id = $2 AND
     NOT isempty(e.file_range)
 ORDER BY 
     UPPER(e.file_range) DESC
 LIMIT 1
 `
 
-func (q *Queries) CalcFileSize(ctx context.Context, fileID uint64) (int64, error) {
-	row := q.queryRow(ctx, q.calcFileSizeStmt, calcFileSize, fileID)
+type CalcFileSizeParams struct {
+	VersionedLayerID int64  `json:"versionedLayerID"`
+	FileID           uint64 `json:"fileID"`
+}
+
+func (q *Queries) CalcFileSize(ctx context.Context, arg CalcFileSizeParams) (int64, error) {
+	row := q.queryRow(ctx, q.calcFileSizeStmt, calcFileSize, arg.VersionedLayerID, arg.FileID)
 	var file_size int64
 	err := row.Scan(&file_size)
 	return file_size, err

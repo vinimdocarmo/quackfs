@@ -229,6 +229,22 @@ func setupFuseMount(t *testing.T) (string, *storage.Manager, func(), chan error)
 	return mountDir, sm, cleanup, errChan
 }
 
+func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {
+	log := logger.New(os.Stderr)
+
+	dbFile := &File{name: "test.duckdb", log: log}
+	dbResp := &fuse.OpenResponse{}
+	_, err := dbFile.Open(context.Background(), &fuse.OpenRequest{}, dbResp)
+	require.NoError(t, err)
+	require.NotZero(t, dbResp.Flags&fuse.OpenDirectIO, "database files should bypass the kernel page cache")
+
+	walFile := &File{name: "test.duckdb.wal", log: log}
+	walResp := &fuse.OpenResponse{}
+	_, err = walFile.Open(context.Background(), &fuse.OpenRequest{}, walResp)
+	require.NoError(t, err)
+	require.Zero(t, walResp.Flags&fuse.OpenDirectIO, "WAL files are locally backed and do not need direct IO")
+}
+
 // setupTestEnvironment creates a storage manager and logger for testing
 func setupTestEnvironment(t *testing.T) (*storage.Manager, *log.Logger, func()) {
 	sm, smCleanup := quackfstest.SetupStorageManager(t)

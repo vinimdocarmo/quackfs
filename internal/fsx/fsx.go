@@ -334,6 +334,13 @@ func (f *File) Attr(ctx context.Context, a *fuse.Attr) error {
 
 func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	f.log.Debug("Opening file", "name", f.name, "flags", req.Flags)
+
+	// Database file contents can change externally when heads are switched via
+	// op. Bypass the kernel page cache so subsequent opens observe the change.
+	if !wal.IsWALFile(f.name) {
+		resp.Flags |= fuse.OpenDirectIO
+	}
+
 	return f, nil
 }
 

@@ -69,6 +69,29 @@ func (q *Queries) GetLayerByVersion(ctx context.Context, arg GetLayerByVersionPa
 	return i, err
 }
 
+const getLayerIDByFileAndVersion = `-- name: GetLayerIDByFileAndVersion :one
+SELECT
+    snapshot_layers.id
+FROM
+    snapshot_layers
+INNER JOIN
+    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
+WHERE
+    file_snapshot_layers.file_id = $1 AND snapshot_layers.version_id = $2
+`
+
+type GetLayerIDByFileAndVersionParams struct {
+	FileID    uint64 `json:"fileId"`
+	VersionID uint64 `json:"versionId"`
+}
+
+func (q *Queries) GetLayerIDByFileAndVersion(ctx context.Context, arg GetLayerIDByFileAndVersionParams) (uint64, error) {
+	row := q.queryRow(ctx, q.getLayerIDByFileAndVersionStmt, getLayerIDByFileAndVersion, arg.FileID, arg.VersionID)
+	var id uint64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getLayersByFileID = `-- name: GetLayersByFileID :many
 SELECT
     snapshot_layers.id,
