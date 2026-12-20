@@ -3,6 +3,7 @@ package storage_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -920,6 +921,192 @@ func TestConcurrentCheckpoint(t *testing.T) {
 
 	// The tag should be either v1 or v2
 	assert.Contains(t, []string{"v1", "v2"}, layers[0].Tag, "Layer tag should be either v1 or v2")
+}
+
+func TestPostCheckpointLowThenHighOverwritePreservesCommittedData(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	filename := "testfile_post_checkpoint_low_then_high_overwrite"
+	ctx := context.Background()
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err, "Failed to insert file")
+
+	committed := make([]byte, 64)
+	for i := range committed {
+		committed[i] = byte('a' + i%26)
+	}
+	require.NoError(t, mgr.WriteFile(ctx, filename, committed, 0), "Failed to write initial data")
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"), "Failed to checkpoint initial data")
+
+	lowOffset := uint64(1)
+	lowData := []byte("LOW")
+	require.NoError(t, mgr.WriteFile(ctx, filename, lowData, lowOffset), "Failed to write low offset data")
+
+	size, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get size after low offset write")
+	require.Equal(t, uint64(len(committed)), size, "Size should not shrink after overwriting within committed file")
+
+	highOffset := uint64(40)
+	highData := []byte("HIGH")
+	require.NoError(t, mgr.WriteFile(ctx, filename, highData, highOffset), "Failed to write high offset data")
+
+	size, err = mgr.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get size after high offset write")
+	require.Equal(t, uint64(len(committed)), size, "Size should remain the committed file size")
+
+	expected := make([]byte, len(committed))
+	copy(expected, committed)
+	copy(expected[lowOffset:], lowData)
+	copy(expected[highOffset:], highData)
+
+	content, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err, "Failed to read file content")
+	require.Equal(t, expected, content, "Committed data between low and high writes should be preserved")
+
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"), "Failed to checkpoint overwrites")
+
+	contentAfterCheckpoint, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err, "Failed to read content after checkpoint")
+	require.Equal(t, expected, contentAfterCheckpoint, "Content should be readable after checkpoint")
+
+	mgr2, cleanup2 := quackfstest.SetupStorageManager(t)
+	defer cleanup2()
+
+	sizeAfterRestart, err := mgr2.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get size after restart")
+	require.Equal(t, uint64(len(expected)), sizeAfterRestart, "Size should persist after checkpoint")
+
+	contentAfterRestart, err := mgr2.ReadFile(ctx, filename, 0, sizeAfterRestart)
+	require.NoError(t, err, "Failed to read content after restart")
+	require.Equal(t, expected, contentAfterRestart, "Content should persist after checkpoint")
+}
+
+func TestPostCheckpointWritePastEOFAfterNonZeroOffsetActiveWrite(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	filename := "testfile_post_checkpoint_sparse_after_active_write"
+	ctx := context.Background()
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err, "Failed to insert file")
+
+	committed := []byte("0123456789abcdef")
+	require.NoError(t, mgr.WriteFile(ctx, filename, committed, 0), "Failed to write initial data")
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"), "Failed to checkpoint initial data")
+
+	patchOffset := uint64(4)
+	patch := []byte("PATCH")
+	require.NoError(t, mgr.WriteFile(ctx, filename, patch, patchOffset), "Failed to write non-zero-offset data")
+
+	pastEOFOffset := uint64(30)
+	tail := []byte("tail")
+	require.NoError(t, mgr.WriteFile(ctx, filename, tail, pastEOFOffset), "Failed to write past EOF")
+
+	expected := make([]byte, pastEOFOffset+uint64(len(tail)))
+	copy(expected, committed)
+	copy(expected[patchOffset:], patch)
+	copy(expected[pastEOFOffset:], tail)
+
+	size, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get file size")
+	require.Equal(t, uint64(len(expected)), size, "Size should extend to the end of the past-EOF write")
+
+	content, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err, "Failed to read sparse file content")
+	require.Equal(t, expected, content, "Zero-filled gap and surrounded data should match")
+
+	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"), "Failed to checkpoint sparse active writes")
+
+	contentAfterCheckpoint, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err, "Failed to read content after checkpoint")
+	require.Equal(t, expected, contentAfterCheckpoint, "Sparse content should be readable after checkpoint")
+
+	mgr2, cleanup2 := quackfstest.SetupStorageManager(t)
+	defer cleanup2()
+
+	sizeAfterRestart, err := mgr2.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get size after restart")
+	require.Equal(t, uint64(len(expected)), sizeAfterRestart, "Size should persist after checkpoint")
+
+	contentAfterRestart, err := mgr2.ReadFile(ctx, filename, 0, sizeAfterRestart)
+	require.NoError(t, err, "Failed to read content after restart")
+	require.Equal(t, expected, contentAfterRestart, "Sparse content should persist after checkpoint")
+}
+
+func TestConcurrentSizeOfWriteFileAndCheckpoint(t *testing.T) {
+	mgr, cleanup := quackfstest.SetupStorageManager(t)
+	defer cleanup()
+
+	filename := "testfile_concurrent_size_write_checkpoint"
+	ctx := context.Background()
+
+	_, err := mgr.InsertFile(ctx, filename)
+	require.NoError(t, err, "Failed to insert file")
+
+	data := []byte("hello")
+	require.NoError(t, mgr.WriteFile(ctx, filename, data, 0), "Failed to write initial data")
+
+	errs := make(chan error, 3)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 50; i++ {
+			if err := mgr.WriteFile(ctx, filename, data, 0); err != nil {
+				errs <- fmt.Errorf("WriteFile: %w", err)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 20; i++ {
+			if err := mgr.Checkpoint(ctx, filename, fmt.Sprintf("v-%d", i)); err != nil {
+				errs <- fmt.Errorf("Checkpoint: %w", err)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 100; i++ {
+			size, err := mgr.SizeOf(ctx, filename)
+			if err != nil {
+				errs <- fmt.Errorf("SizeOf: %w", err)
+				return
+			}
+			if size != uint64(len(data)) {
+				errs <- fmt.Errorf("SizeOf returned %d, want %d", size, len(data))
+				return
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	size, err := mgr.SizeOf(ctx, filename)
+	require.NoError(t, err, "Failed to get final size")
+	require.Equal(t, uint64(len(data)), size, "Final size should match written data")
+
+	content, err := mgr.ReadFile(ctx, filename, 0, size)
+	require.NoError(t, err, "Failed to read final content")
+	require.Equal(t, data, content, "Final content should match written data")
 }
 
 func getVersionIDByTag(t *testing.T, ctx context.Context, db *sql.DB, tag string) int64 {

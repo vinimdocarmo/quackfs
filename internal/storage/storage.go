@@ -93,7 +93,7 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 
 		var layerSize uint64 = 0
 		if len(activeLayer.Chunks) > 0 {
-			layerSize = activeLayer.Chunks[len(activeLayer.Chunks)-1].FileRange[1]
+			layerSize = activeLayer.Chunks[len(activeLayer.Chunks)-1].LayerRange[1]
 		}
 
 		layerRange := [2]uint64{layerSize, layerSize + bytesToAdd}
@@ -153,6 +153,9 @@ func (mgr *Manager) GetActiveLayerData(ctx context.Context, fileID uint64) []byt
 }
 
 func (mgr *Manager) SizeOf(ctx context.Context, filename string) (uint64, error) {
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+
 	fileID, err := mgr.metaStore.GetFileIDByName(ctx, filename)
 	if err != nil {
 		return 0, err
@@ -328,24 +331,13 @@ func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error)
 //
 // File size is determined by the highest end offset across all chunks
 func (mgr *Manager) calcSizeOf(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) (uint64, error) {
-	activeLayer, exists := mgr.memtable[fileID]
-	if exists && len(activeLayer.Chunks) > 0 {
-		endOffset := uint64(0)
-		for _, chunk := range activeLayer.Chunks {
-			if chunk.FileRange[1] > endOffset {
-				endOffset = chunk.FileRange[1]
-			}
-		}
-		return endOffset, nil
-	}
-
 	highestOffsetCommited, err := mgr.metaStore.CalcSizeOf(ctx, fileID, opts...)
 	if err != nil {
 		return 0, err
 	}
 
 	var highestOffsetInActiveLayer uint64
-	if exists && activeLayer != nil {
+	if activeLayer, exists := mgr.memtable[fileID]; exists && activeLayer != nil {
 		for _, chunk := range activeLayer.Chunks {
 			if chunk.FileRange[1] > highestOffsetInActiveLayer {
 				highestOffsetInActiveLayer = chunk.FileRange[1]
