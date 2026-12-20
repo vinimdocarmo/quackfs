@@ -3,10 +3,11 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -17,118 +18,232 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	log "github.com/charmbracelet/log"
+	"github.com/charmbracelet/x/term"
 	_ "github.com/lib/pq"
+	"github.com/mattn/go-isatty"
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
 	objectstore "github.com/vinimdocarmo/quackfs/internal/storage/object"
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
 )
 
+const (
+	versionColumnWidth   = 36
+	timestampColumnWidth = 30
+	headColumnWidth      = 5
+	cellPaddingLeft      = 1
+	cellPaddingRight     = 1
+
+	versionColumnHeader   = "VERSION"
+	timestampColumnHeader = "TIMESTAMP"
+	headColumnHeader      = "HEAD"
+	plainColumnGap        = 1
+)
+
+var errTerminalTooNarrow = errors.New("terminal is too narrow to display full version tags")
+
+// versionStore is the subset of storage.Manager used by the log command.
+type versionStore interface {
+	GetFileVersions(ctx context.Context, filename string) ([]sqlc.Version, error)
+	GetHead(ctx context.Context, filename string) (string, error)
+	SetHead(ctx context.Context, filename string, version string) error
+	DeleteHead(ctx context.Context, filename string) error
+}
+
+type storageOpener func(*log.Logger) (versionStore, func(), error)
+
 func main() {
 	// Initialize logger first thing
 	log := logger.New(os.Stderr)
 
-	// Check if a subcommand was provided
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+	interactive := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
+	terminalWidth := 0
+	if interactive {
+		if width, _, err := term.GetSize(os.Stdout.Fd()); err == nil {
+			terminalWidth = width
+		}
+	}
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, interactive, terminalWidth, log, openStorageManager))
+}
+
+// run validates the command and flags before opening any database or object
+// store connections.
+func run(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {
+	if len(args) < 1 {
+		printUsage(stdout)
+		return 1
 	}
 
-	// Extract the subcommand
-	command := os.Args[1]
-
-	// Remove the subcommand from os.Args to make flag parsing work correctly
-	os.Args = slices.Delete(os.Args, 1, 2)
-
-	// Connect to the database
-	db := newDB(log)
-	defer db.Close()
-
-	// Set up S3 client
-	s3Endpoint := getEnvOrDefault("AWS_ENDPOINT_URL", "http://localhost:4566")
-	s3Region := getEnvOrDefault("AWS_REGION", "us-east-1")
-	s3BucketName := getEnvOrDefault("S3_BUCKET_NAME", "quackfs-bucket")
-
-	// Load AWS SDK configuration
-	cfgOptions := []func(*config.LoadOptions) error{
-		config.WithRegion(s3Region),
-	}
-
-	log.Debug("Using static credentials for LocalStack")
-	cfgOptions = append(cfgOptions,
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-			"test", "test", "test")))
-
-	cfg, err := config.LoadDefaultConfig(context.Background(), cfgOptions...)
-	if err != nil {
-		log.Fatal("Failed to configure AWS client", "error", err)
-	}
-
-	// Create an S3 client with custom endpoint for LocalStack
-	s3Client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(s3Endpoint)
-		o.UsePathStyle = true // Required for LocalStack
-	})
-
-	objectStore := objectstore.NewS3(s3Client, s3BucketName)
-
-	// Create a storage manager
-	sm := storage.NewManager(db, objectStore, log)
-
-	// Execute the appropriate command
+	command := args[0]
 	switch command {
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return 0
 	case "log":
-		executeLogCommand(sm, log)
+		return runLog(args[1:], stdout, stderr, interactive, terminalWidth, log, open)
 	default:
-		fmt.Printf("Unknown command: %s\n", command)
-		printUsage()
-		os.Exit(1)
+		fmt.Fprintf(stdout, "Unknown command: %s\n\n", command)
+		printUsage(stdout)
+		return 1
 	}
 }
 
 // printUsage prints the usage information for the CLI tool
-func printUsage() {
-	fmt.Println("Usage: op <command> [options]")
-	fmt.Println("Commands:")
-	fmt.Println("  log        - List all versions for a specific file and indicate head pointer")
-	fmt.Println("")
-	fmt.Println("For detailed command usage:")
-	fmt.Println("  op log -h")
-	fmt.Println("")
-	fmt.Println("Examples:")
-	fmt.Println("  op log -file myfile.txt")
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: op <command> [options]")
+	fmt.Fprintln(w, "Commands:")
+	fmt.Fprintln(w, "  log        - List all versions for a specific file and indicate head pointer")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "For detailed command usage:")
+	fmt.Fprintln(w, "  op log -h")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Examples:")
+	fmt.Fprintln(w, "  op log -file myfile.txt")
+	fmt.Fprintln(w, "  op log -file myfile.txt -plain")
 }
 
-func executeLogCommand(sm *storage.Manager, log *log.Logger) {
-	logCmd := flag.NewFlagSet("log", flag.ExitOnError)
+func newLogFlagSet() (*flag.FlagSet, *string, *bool) {
+	logCmd := flag.NewFlagSet("log", flag.ContinueOnError)
+	logCmd.SetOutput(io.Discard)
+	logCmd.Usage = func() {}
 	fileName := logCmd.String("file", "", "Target file to show version history for")
+	plain := logCmd.Bool("plain", false, "Print version history as plain text without the interactive UI")
+	return logCmd, fileName, plain
+}
 
-	logCmd.Parse(os.Args[1:])
+func printLogUsage(w io.Writer) {
+	logCmd, _, _ := newLogFlagSet()
+	fmt.Fprintln(w, "Usage: op log -file <filename> [-plain]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Options:")
+	logCmd.SetOutput(w)
+	logCmd.PrintDefaults()
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Plain output is also used automatically when stdout is not a terminal or too narrow.")
+}
+
+// validateLogArgs rejects a separate flag-looking token as the value of -file
+// so that e.g. `op log -file -plain` reports usage instead of treating -plain
+// as a filename. Filenames starting with '-' can still be passed as -file=-name.
+func validateLogArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return nil
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return nil
+		}
+		name := strings.TrimLeft(arg, "-")
+		if name == "file" {
+			if i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
+				value := args[i+1]
+				return fmt.Errorf("flag -file requires a filename, got flag %q; use -file=%s for filenames starting with '-'", value, value)
+			}
+			i++
+			continue
+		}
+	}
+	return nil
+}
+
+func shouldUsePlainOutput(plain, interactive bool, terminalWidth int) bool {
+	return plain || !interactive || terminalWidth < minimumInteractiveWidth()
+}
+
+func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {
+	logCmd, fileName, plain := newLogFlagSet()
+
+	if err := validateLogArgs(args); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printLogUsage(stderr)
+		return 1
+	}
+
+	if err := logCmd.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printLogUsage(stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printLogUsage(stderr)
+		return 1
+	}
 
 	if *fileName == "" {
-		log.Error("Missing required flag: -file")
-		fmt.Println("Usage: op log -file <filename>")
-		os.Exit(1)
+		fmt.Fprintln(stderr, "Error: Missing required flag: -file")
+		printLogUsage(stderr)
+		return 1
 	}
+
+	if logCmd.NArg() > 0 {
+		fmt.Fprintf(stderr, "Error: Unexpected arguments: %s\n\n", strings.Join(logCmd.Args(), " "))
+		printLogUsage(stderr)
+		return 1
+	}
+
+	sm, cleanup, err := open(log)
+	if err != nil {
+		log.Error("Failed to initialize storage", "error", err)
+		return 1
+	}
+	defer cleanup()
 
 	ctx := context.Background()
 
 	versions, err := sm.GetFileVersions(ctx, *fileName)
 	if err != nil {
-		log.Fatal("Failed to get file versions", "error", err)
+		log.Error("Failed to get file versions", "error", err)
+		return 1
 	}
 
 	if len(versions) == 0 {
-		fmt.Printf("No versions found for file: %s\n", *fileName)
-		return
+		fmt.Fprintf(stdout, "No versions found for file: %s\n", *fileName)
+		return 0
 	}
 
 	headVersion, err := sm.GetHead(ctx, *fileName)
 	if err != nil {
-		log.Fatal("Failed to get head version", "error", err)
+		log.Error("Failed to get head version", "error", err)
+		return 1
 	}
 
-	runBubbleteaUI(versions, headVersion, *fileName, sm)
+	if shouldUsePlainOutput(*plain, interactive, terminalWidth) {
+		printPlainVersions(stdout, *fileName, versions, headVersion)
+		return 0
+	}
+
+	if err := runBubbleteaUI(versions, headVersion, *fileName, sm); err != nil {
+		if !errors.Is(err, errTerminalTooNarrow) {
+			log.Error("Failed to run interactive UI, falling back to plain output", "error", err)
+		}
+		printPlainVersions(stdout, *fileName, versions, headVersion)
+	}
+
+	return 0
+}
+
+// printPlainVersions renders version history directly to w without using the
+// alternate screen, suitable for non-interactive terminals, pipes, and scripts.
+func printPlainVersions(w io.Writer, fileName string, versions []sqlc.Version, headVersion string) {
+	rowWidth := versionColumnWidth + plainColumnGap + timestampColumnWidth + plainColumnGap + len(headColumnHeader)
+	fmt.Fprintf(w, "Version history for file: %s\n", fileName)
+	fmt.Fprintf(w, "%-*s %-*s %s\n", versionColumnWidth, versionColumnHeader, timestampColumnWidth, timestampColumnHeader, headColumnHeader)
+	fmt.Fprintln(w, strings.Repeat("-", rowWidth))
+	for _, version := range versions {
+		headIndicator := ""
+		if version.Tag == headVersion {
+			headIndicator = "<---"
+		}
+		fmt.Fprintf(w, "%-*s %-*s %s\n", versionColumnWidth, version.Tag, timestampColumnWidth, formatTimestamp(version), headIndicator)
+	}
+}
+
+func formatTimestamp(version sqlc.Version) string {
+	if version.CreatedAt.Valid {
+		return version.CreatedAt.Time.Format("2006-01-02 15:04:05.000")
+	}
+	return "N/A"
 }
 
 // Model represents the UI state
@@ -137,7 +252,8 @@ type Model struct {
 	fileName    string
 	headVersion string
 	versions    []sqlc.Version
-	sm          *storage.Manager
+	sm          versionStore
+	tooNarrow   bool
 }
 
 // Init initializes the model
@@ -149,6 +265,11 @@ func (m Model) Init() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width < minimumInteractiveWidth() {
+			m.tooNarrow = true
+			return m, tea.Quit
+		}
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
@@ -207,12 +328,28 @@ func (m Model) View() string {
 	)
 }
 
-func (m Model) refreshTableModel() table.Model {
-	columns := []table.Column{
-		{Title: "VERSION", Width: 20},
-		{Title: "TIMESTAMP", Width: 30},
-		{Title: "HEAD", Width: 5},
+func logTableColumns() []table.Column {
+	return []table.Column{
+		{Title: versionColumnHeader, Width: versionColumnWidth},
+		{Title: timestampColumnHeader, Width: timestampColumnWidth},
+		{Title: headColumnHeader, Width: headColumnWidth},
 	}
+}
+
+func tableWidth(columns []table.Column) int {
+	width := 0
+	for _, column := range columns {
+		width += column.Width + cellPaddingLeft + cellPaddingRight
+	}
+	return width
+}
+
+func minimumInteractiveWidth() int {
+	return tableWidth(logTableColumns())
+}
+
+func (m Model) refreshTableModel() table.Model {
+	columns := logTableColumns()
 
 	rows := make([]table.Row, len(m.versions))
 	for i, v := range m.versions {
@@ -221,12 +358,7 @@ func (m Model) refreshTableModel() table.Model {
 			headIndicator = "✓"
 		}
 
-		timestamp := "N/A"
-		if v.CreatedAt.Valid {
-			timestamp = v.CreatedAt.Time.Format("2006-01-02 15:04:05.000")
-		}
-
-		rows[i] = table.Row{v.Tag, timestamp, headIndicator}
+		rows[i] = table.Row{v.Tag, formatTimestamp(v), headIndicator}
 	}
 
 	t := table.New(
@@ -234,6 +366,7 @@ func (m Model) refreshTableModel() table.Model {
 		table.WithRows(rows),
 		table.WithFocused(true),
 		table.WithHeight(10),
+		table.WithWidth(tableWidth(columns)),
 	)
 
 	s := table.DefaultStyles()
@@ -247,8 +380,8 @@ func (m Model) refreshTableModel() table.Model {
 		Background(lipgloss.Color("57")).
 		Bold(true)
 	s.Cell = s.Cell.
-		PaddingLeft(1).
-		PaddingRight(1)
+		PaddingLeft(cellPaddingLeft).
+		PaddingRight(cellPaddingRight)
 	t.SetStyles(s)
 
 	// Set the cursor to the head version if it exists
@@ -264,7 +397,7 @@ func (m Model) refreshTableModel() table.Model {
 	return t
 }
 
-func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string, sm *storage.Manager) {
+func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string, sm versionStore) error {
 	m := Model{
 		fileName:    fileName,
 		headVersion: headVersion,
@@ -275,29 +408,60 @@ func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string
 	m.table = m.refreshTableModel()
 
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	if _, err := p.Run(); err != nil {
-		fmt.Printf("Error running UI: %v\n", err)
-
-		fmt.Printf("Version history for file: %s\n", fileName)
-		fmt.Printf("%-20s %-30s %s\n", "VERSION", "TIMESTAMP", "HEAD")
-		fmt.Println(strings.Repeat("-", 60))
-
-		for _, version := range versions {
-			headIndicator := ""
-			if version.Tag == headVersion {
-				headIndicator = "<---"
-			}
-			timestamp := "N/A"
-			if version.CreatedAt.Valid {
-				timestamp = version.CreatedAt.Time.Format("2006-01-02 15:04:05.000")
-			}
-			fmt.Printf("%-20s %-30s %s\n", version.Tag, timestamp, headIndicator)
-		}
+	finalModel, err := p.Run()
+	if err != nil {
+		return err
 	}
+	if final, ok := finalModel.(Model); ok && final.tooNarrow {
+		return errTerminalTooNarrow
+	}
+	return nil
+}
+
+// openStorageManager connects to PostgreSQL and configures S3 for command
+// execution. It is only called after command-line validation succeeds.
+func openStorageManager(log *log.Logger) (versionStore, func(), error) {
+	db, err := newDB(log)
+	if err != nil {
+		return nil, func() {}, err
+	}
+
+	// Set up S3 client
+	s3Endpoint := getEnvOrDefault("AWS_ENDPOINT_URL", "http://localhost:4566")
+	s3Region := getEnvOrDefault("AWS_REGION", "us-east-1")
+	s3BucketName := getEnvOrDefault("S3_BUCKET_NAME", "quackfs-bucket")
+
+	// Load AWS SDK configuration
+	cfgOptions := []func(*config.LoadOptions) error{
+		config.WithRegion(s3Region),
+	}
+
+	log.Debug("Using static credentials for LocalStack")
+	cfgOptions = append(cfgOptions,
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+			"test", "test", "test")))
+
+	cfg, err := config.LoadDefaultConfig(context.Background(), cfgOptions...)
+	if err != nil {
+		db.Close()
+		return nil, func() {}, fmt.Errorf("failed to configure AWS client: %w", err)
+	}
+
+	// Create an S3 client with custom endpoint for LocalStack
+	s3Client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(s3Endpoint)
+		o.UsePathStyle = true // Required for LocalStack
+	})
+
+	objectStore := objectstore.NewS3(s3Client, s3BucketName)
+
+	// Create a storage manager
+	sm := storage.NewManager(db, objectStore, log)
+	return sm, func() { db.Close() }, nil
 }
 
 // newDB creates a new database connection
-func newDB(log *log.Logger) *sql.DB {
+func newDB(log *log.Logger) (*sql.DB, error) {
 	host := getEnvOrDefault("POSTGRES_HOST", "localhost")
 	port := getEnvOrDefault("POSTGRES_PORT", "5432")
 	user := getEnvOrDefault("POSTGRES_USER", "postgres")
@@ -311,17 +475,18 @@ func newDB(log *log.Logger) *sql.DB {
 
 	db, err := sql.Open("postgres", conn)
 	if err != nil {
-		log.Fatal("Failed to create database connection", "error", err)
+		return nil, fmt.Errorf("failed to create database connection: %w", err)
 	}
 
 	// Test the connection
 	err = db.Ping()
 	if err != nil {
-		log.Fatal("Failed to connect to database", "error", err)
+		db.Close()
+		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
 
 	log.Info("Connected to PostgreSQL database")
-	return db
+	return db, nil
 }
 
 // getEnvOrDefault returns the environment variable value or a default if not set
