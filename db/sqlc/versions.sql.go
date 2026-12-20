@@ -16,12 +16,15 @@ SELECT
     v.created_at
 FROM
     versions v
-JOIN
+INNER JOIN
     snapshot_layers sl ON v.id = sl.version_id
+INNER JOIN
+    file_snapshot_layers fsl ON fsl.snapshot_layer_id = sl.id
 WHERE
-    sl.file_id = $1
+    fsl.file_id = $1
 ORDER BY
-    v.created_at DESC
+    sl.id DESC,
+    v.id DESC
 `
 
 func (q *Queries) GetFileVersions(ctx context.Context, fileID uint64) ([]Version, error) {
@@ -47,12 +50,26 @@ func (q *Queries) GetFileVersions(ctx context.Context, fileID uint64) ([]Version
 	return items, nil
 }
 
-const getVersionIDByTag = `-- name: GetVersionIDByTag :one
-SELECT id FROM versions WHERE tag = $1
+const getVersionIDByFileAndTag = `-- name: GetVersionIDByFileAndTag :one
+SELECT
+    versions.id
+FROM
+    versions
+INNER JOIN
+    snapshot_layers ON snapshot_layers.version_id = versions.id
+INNER JOIN
+    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
+WHERE
+    file_snapshot_layers.file_id = $1 AND versions.tag = $2
 `
 
-func (q *Queries) GetVersionIDByTag(ctx context.Context, tag string) (uint64, error) {
-	row := q.queryRow(ctx, q.getVersionIDByTagStmt, getVersionIDByTag, tag)
+type GetVersionIDByFileAndTagParams struct {
+	FileID uint64 `json:"fileId"`
+	Tag    string `json:"tag"`
+}
+
+func (q *Queries) GetVersionIDByFileAndTag(ctx context.Context, arg GetVersionIDByFileAndTagParams) (uint64, error) {
+	row := q.queryRow(ctx, q.getVersionIDByFileAndTagStmt, getVersionIDByFileAndTag, arg.FileID, arg.Tag)
 	var id uint64
 	err := row.Scan(&id)
 	return id, err

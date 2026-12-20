@@ -9,6 +9,7 @@ import (
 )
 
 type Querier interface {
+	AttachLayerToFile(ctx context.Context, arg AttachLayerToFileParams) error
 	CalcFileSize(ctx context.Context, fileID uint64) (int64, error)
 	DeleteHead(ctx context.Context, fileID uint64) error
 	GetAllFiles(ctx context.Context) ([]File, error)
@@ -21,12 +22,13 @@ type Querier interface {
 	GetLayersByFileID(ctx context.Context, fileID uint64) ([]GetLayersByFileIDRow, error)
 	GetObjectKey(ctx context.Context, id uint64) (string, error)
 	GetOverlappingChunksWithVersion(ctx context.Context, arg GetOverlappingChunksWithVersionParams) ([]GetOverlappingChunksWithVersionRow, error)
-	GetVersionIDByTag(ctx context.Context, tag string) (uint64, error)
+	GetVersionIDByFileAndTag(ctx context.Context, arg GetVersionIDByFileAndTagParams) (uint64, error)
 	InsertChunk(ctx context.Context, arg InsertChunkParams) error
 	InsertFile(ctx context.Context, name string) (uint64, error)
 	InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error)
 	InsertVersion(ctx context.Context, tag string) (uint64, error)
 	SetHead(ctx context.Context, arg SetHeadParams) error
+	UpdateLayerObjectKey(ctx context.Context, arg UpdateLayerObjectKeyParams) error
 }
 
 var _ Querier = (*Queries)(nil)

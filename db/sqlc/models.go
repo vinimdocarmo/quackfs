@@ -23,6 +23,11 @@ type File struct {
 	Name string `json:"name"`
 }
 
+type FileSnapshotLayer struct {
+	FileID          uint64 `json:"fileId"`
+	SnapshotLayerID uint64 `json:"snapshotLayerId"`
+}
+
 type Head struct {
 	ID        int64        `json:"id"`
 	FileID    uint64       `json:"fileId"`
@@ -31,12 +36,10 @@ type Head struct {
 }
 
 type SnapshotLayer struct {
-	ID        uint64        `json:"id"`
-	FileID    uint64        `json:"fileId"`
-	CreatedAt sql.NullTime  `json:"createdAt"`
-	Active    sql.NullInt32 `json:"active"`
-	VersionID sql.NullInt64 `json:"versionId"`
-	ObjectKey string        `json:"objectKey"`
+	ID        uint64       `json:"id"`
+	CreatedAt sql.NullTime `json:"createdAt"`
+	VersionID uint64       `json:"versionId"`
+	ObjectKey string       `json:"objectKey"`
 }
 
 type Version struct {

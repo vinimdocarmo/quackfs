@@ -7,22 +7,40 @@ package sqlc
 
 import (
 	"context"
-	"database/sql"
 )
 
+const attachLayerToFile = `-- name: AttachLayerToFile :exec
+INSERT INTO
+    file_snapshot_layers (file_id, snapshot_layer_id)
+VALUES
+    ($1, $2)
+`
+
+type AttachLayerToFileParams struct {
+	FileID          uint64 `json:"fileId"`
+	SnapshotLayerID uint64 `json:"snapshotLayerId"`
+}
+
+func (q *Queries) AttachLayerToFile(ctx context.Context, arg AttachLayerToFileParams) error {
+	_, err := q.exec(ctx, q.attachLayerToFileStmt, attachLayerToFile, arg.FileID, arg.SnapshotLayerID)
+	return err
+}
+
 const getLayerByVersion = `-- name: GetLayerByVersion :one
-SELECT 
-    snapshot_layers.id, 
-    snapshot_layers.file_id, 
-    snapshot_layers.version_id, 
-    versions.tag, 
+SELECT
+    snapshot_layers.id,
+    file_snapshot_layers.file_id,
+    snapshot_layers.version_id,
+    versions.tag,
     snapshot_layers.object_key
-FROM 
+FROM
     snapshot_layers
-INNER JOIN 
+INNER JOIN
+    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
+INNER JOIN
     versions ON versions.id = snapshot_layers.version_id
-WHERE 
-    snapshot_layers.file_id = $1 AND versions.tag = $2
+WHERE
+    file_snapshot_layers.file_id = $1 AND versions.tag = $2
 `
 
 type GetLayerByVersionParams struct {
@@ -31,11 +49,11 @@ type GetLayerByVersionParams struct {
 }
 
 type GetLayerByVersionRow struct {
-	ID        uint64        `json:"id"`
-	FileID    uint64        `json:"fileId"`
-	VersionID sql.NullInt64 `json:"versionId"`
-	Tag       string        `json:"tag"`
-	ObjectKey string        `json:"objectKey"`
+	ID        uint64 `json:"id"`
+	FileID    uint64 `json:"fileId"`
+	VersionID uint64 `json:"versionId"`
+	Tag       string `json:"tag"`
+	ObjectKey string `json:"objectKey"`
 }
 
 func (q *Queries) GetLayerByVersion(ctx context.Context, arg GetLayerByVersionParams) (GetLayerByVersionRow, error) {
@@ -52,28 +70,30 @@ func (q *Queries) GetLayerByVersion(ctx context.Context, arg GetLayerByVersionPa
 }
 
 const getLayersByFileID = `-- name: GetLayersByFileID :many
-SELECT 
-    snapshot_layers.id, 
-    snapshot_layers.file_id, 
-    snapshot_layers.version_id, 
-    versions.tag, 
+SELECT
+    snapshot_layers.id,
+    file_snapshot_layers.file_id,
+    snapshot_layers.version_id,
+    versions.tag,
     snapshot_layers.object_key
-FROM 
+FROM
     snapshot_layers
-LEFT JOIN 
+INNER JOIN
+    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
+INNER JOIN
     versions ON snapshot_layers.version_id = versions.id
-WHERE 
-    snapshot_layers.file_id = $1 
-ORDER BY 
+WHERE
+    file_snapshot_layers.file_id = $1
+ORDER BY
     snapshot_layers.id ASC
 `
 
 type GetLayersByFileIDRow struct {
-	ID        uint64         `json:"id"`
-	FileID    uint64         `json:"fileId"`
-	VersionID sql.NullInt64  `json:"versionId"`
-	Tag       sql.NullString `json:"tag"`
-	ObjectKey string         `json:"objectKey"`
+	ID        uint64 `json:"id"`
+	FileID    uint64 `json:"fileId"`
+	VersionID uint64 `json:"versionId"`
+	Tag       string `json:"tag"`
+	ObjectKey string `json:"objectKey"`
 }
 
 func (q *Queries) GetLayersByFileID(ctx context.Context, fileID uint64) ([]GetLayersByFileIDRow, error) {
@@ -106,11 +126,11 @@ func (q *Queries) GetLayersByFileID(ctx context.Context, fileID uint64) ([]GetLa
 }
 
 const getObjectKey = `-- name: GetObjectKey :one
-SELECT 
+SELECT
     object_key
-FROM 
+FROM
     snapshot_layers
-WHERE 
+WHERE
     id = $1
 `
 
@@ -122,22 +142,40 @@ func (q *Queries) GetObjectKey(ctx context.Context, id uint64) (string, error) {
 }
 
 const insertLayer = `-- name: InsertLayer :one
-INSERT INTO 
-    snapshot_layers (file_id, version_id, object_key) 
-VALUES 
-    ($1, $2, $3) 
+INSERT INTO
+    snapshot_layers (version_id, object_key)
+VALUES
+    ($1, $2)
 RETURNING id
 `
 
 type InsertLayerParams struct {
-	FileID    uint64        `json:"fileId"`
-	VersionID sql.NullInt64 `json:"versionId"`
-	ObjectKey string        `json:"objectKey"`
+	VersionID uint64 `json:"versionId"`
+	ObjectKey string `json:"objectKey"`
 }
 
 func (q *Queries) InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error) {
-	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.FileID, arg.VersionID, arg.ObjectKey)
+	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.VersionID, arg.ObjectKey)
 	var id uint64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const updateLayerObjectKey = `-- name: UpdateLayerObjectKey :exec
+UPDATE
+    snapshot_layers
+SET
+    object_key = $2
+WHERE
+    id = $1
+`
+
+type UpdateLayerObjectKeyParams struct {
+	ID        uint64 `json:"id"`
+	ObjectKey string `json:"objectKey"`
+}
+
+func (q *Queries) UpdateLayerObjectKey(ctx context.Context, arg UpdateLayerObjectKeyParams) error {
+	_, err := q.exec(ctx, q.updateLayerObjectKeyStmt, updateLayerObjectKey, arg.ID, arg.ObjectKey)
+	return err
 }

@@ -367,6 +367,7 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		return err
 	}
 
+	committed := false
 	// Setup deferred rollback in case of error or panic
 	defer func() {
 		if p := recover(); p != nil {
@@ -375,8 +376,8 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 			}
 			// Re-panic after rollback
 			panic(p)
-		} else if err != nil {
-			if rbErr := tx.Rollback(); rbErr != nil {
+		} else if !committed {
+			if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
 				mgr.log.Error("Failed to rollback transaction", "error", rbErr)
 			}
 		}
@@ -402,6 +403,18 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		return fmt.Errorf("failed to check head version: %w", err)
 	}
 
+	// Reject duplicate version tags within the same file while allowing
+	// different files to reuse the same tag name.
+	_, err = mgr.metaStore.GetVersionIDByFileAndTag(ctx, tx, fileID, version)
+	if err == nil {
+		mgr.log.Error("Version tag already exists for file", "filename", filename, "tag", version)
+		return fmt.Errorf("version tag %q already exists for file %s", version, filename)
+	}
+	if err != types.ErrNotFound {
+		mgr.log.Error("Failed to check existing version tag", "tag", version, "error", err)
+		return fmt.Errorf("failed to check existing version tag: %w", err)
+	}
+
 	activeLayer, exists := mgr.memtable[fileID]
 	if !exists || len(activeLayer.Data) == 0 {
 		mgr.log.Warn("No active layer or data to checkpoint", "filename", filename)
@@ -414,7 +427,20 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		return fmt.Errorf("failed to insert new version: %w", err)
 	}
 
-	objectKey := fmt.Sprintf("layers/%s/%d-%d", filename, fileID, versionID)
+	layerID, err := mgr.metaStore.InsertLayer(ctx, tx, versionID, "")
+	if err != nil {
+		mgr.log.Error("Failed to insert layer", "error", err)
+		return fmt.Errorf("failed to insert layer: %w", err)
+	}
+
+	// Object keys are scoped to the immutable layer rather than the source
+	// filename or file ID so shared layers remain addressable independently.
+	objectKey := fmt.Sprintf("layers/%d", layerID)
+	err = mgr.metaStore.UpdateLayerObjectKey(ctx, tx, layerID, objectKey)
+	if err != nil {
+		mgr.log.Error("Failed to update layer object key", "error", err)
+		return fmt.Errorf("failed to update layer object key: %w", err)
+	}
 
 	err = mgr.objectStore.PutObject(ctx, objectKey, activeLayer.Data)
 	if err != nil {
@@ -422,10 +448,10 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		return fmt.Errorf("failed to upload data to object store: %w", err)
 	}
 
-	layerID, err := mgr.metaStore.InsertLayer(ctx, tx, fileID, versionID, objectKey)
+	err = mgr.metaStore.AttachLayerToFile(ctx, tx, fileID, layerID)
 	if err != nil {
-		mgr.log.Error("Failed to commit layer with version", "error", err)
-		return fmt.Errorf("failed to commit layer with version: %w", err)
+		mgr.log.Error("Failed to attach layer to file", "error", err)
+		return fmt.Errorf("failed to attach layer to file: %w", err)
 	}
 
 	for _, c := range activeLayer.Chunks {
@@ -441,6 +467,7 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		mgr.log.Error("Failed to commit transaction", "error", err)
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
+	committed = true
 
 	delete(mgr.memtable, fileID)
 
