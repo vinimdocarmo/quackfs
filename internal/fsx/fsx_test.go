@@ -2,6 +2,7 @@ package fsx
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,6 +244,55 @@ func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {
 	_, err = walFile.Open(context.Background(), &fuse.OpenRequest{}, walResp)
 	require.NoError(t, err)
 	require.Zero(t, walResp.Flags&fuse.OpenDirectIO, "WAL files are locally backed and do not need direct IO")
+}
+
+func TestMountedFileReflectsExternalHeadSwitch(t *testing.T) {
+	if os.Getenv("TEST_FUSE_SKIP") == "true" {
+		t.Skip("Skipping FUSE tests")
+	}
+
+	mountDir, sm, cleanup, _ := setupFuseMount(t)
+	defer cleanup()
+	headManager, cleanupHeadManager := quackfstest.SetupStorageManager(t)
+	defer cleanupHeadManager()
+
+	ctx := context.Background()
+	const name = "test_external_head.duckdb"
+	path := filepath.Join(mountDir, name)
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	defer file.Close()
+
+	_, err = file.WriteString("old")
+	require.NoError(t, err)
+	require.NoError(t, sm.Checkpoint(ctx, name, "v1"))
+	_, err = file.WriteAt([]byte("newer"), 0)
+	require.NoError(t, err)
+	require.NoError(t, sm.Checkpoint(ctx, name, "v2"))
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, info.Size())
+	buf := make([]byte, 5)
+	_, err = file.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, "newer", string(buf))
+
+	require.NoError(t, headManager.SetHead(ctx, name, "v1"))
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, info.Size())
+	n, err := file.ReadAt(buf, 0)
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, "old", string(buf[:n]))
+
+	require.NoError(t, headManager.DeleteHead(ctx, name))
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, info.Size())
+	_, err = file.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, "newer", string(buf))
 }
 
 // setupTestEnvironment creates a storage manager and logger for testing

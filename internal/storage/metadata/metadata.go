@@ -109,22 +109,8 @@ func (ms *MetadataStore) GetAllFiles(ctx context.Context) ([]sqlc.File, error) {
 // CalcSizeOf calculates the total byte size of the DuckDB database file.
 // When versionedLayerID is non-zero, only chunks in layers up to and including
 // that layer are considered.
-func (ms *MetadataStore) CalcSizeOf(ctx context.Context, fileID uint64, versionedLayerID uint64, opts ...QueryOpt) (uint64, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var fileSize int64
-	var err error
-
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	fileSize, err = queries.CalcFileSize(ctx, sqlc.CalcFileSizeParams{
+func (ms *MetadataStore) CalcSizeOf(ctx context.Context, fileID, versionedLayerID uint64) (uint64, error) {
+	fileSize, err := ms.queries.CalcFileSize(ctx, sqlc.CalcFileSizeParams{
 		VersionedLayerID: int64(versionedLayerID),
 		FileID:           fileID,
 	})
@@ -268,42 +254,9 @@ func (ms *MetadataStore) GetObjectKey(ctx context.Context, layerID uint64) (stri
 	return objectKey, nil
 }
 
-func (ms *MetadataStore) GetLayerByVersion(ctx context.Context, fileID uint64, versionTag string, tx *sql.Tx) (*Layer, error) {
-	params := sqlc.GetLayerByVersionParams{
-		FileID: fileID,
-		Tag:    versionTag,
-	}
-
-	row, err := ms.queries.WithTx(tx).GetLayerByVersion(ctx, params)
-
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("version tag not found")
-		}
-		return nil, fmt.Errorf("failed to fetch layer: %w", err)
-	}
-
-	layer := &Layer{
-		ID:        row.ID,
-		FileID:    row.FileID,
-		VersionID: row.VersionID,
-		Tag:       row.Tag,
-		ObjectKey: row.ObjectKey,
-	}
-
-	// Load the chunk metadata for this layer within the same transaction
-	chunks, err := ms.GetLayerChunks(ctx, layer.ID, WithTx(tx))
-	if err != nil {
-		return nil, fmt.Errorf("failed to load layer chunks: %w", err)
-	}
-	layer.Chunks = chunks
-
-	return layer, nil
-}
-
-// GetLayerIDByFileAndVersion resolves the snapshot layer attached to a file
+// GetLayerIDByFileAndVersionID resolves the snapshot layer attached to a file
 // for the given version without loading the layer's chunks.
-func (ms *MetadataStore) GetLayerIDByFileAndVersion(ctx context.Context, fileID uint64, versionID uint64, opts ...QueryOpt) (uint64, error) {
+func (ms *MetadataStore) GetLayerIDByFileAndVersionID(ctx context.Context, fileID, versionID uint64, opts ...QueryOpt) (uint64, error) {
 	options := QueryOpts{}
 	for _, opt := range opts {
 		opt(&options)
@@ -314,7 +267,7 @@ func (ms *MetadataStore) GetLayerIDByFileAndVersion(ctx context.Context, fileID 
 		queries = ms.queries.WithTx(options.tx)
 	}
 
-	layerID, err := queries.GetLayerIDByFileAndVersion(ctx, sqlc.GetLayerIDByFileAndVersionParams{
+	layerID, err := queries.GetLayerIDByFileAndVersionID(ctx, sqlc.GetLayerIDByFileAndVersionIDParams{
 		FileID:    fileID,
 		VersionID: versionID,
 	})
@@ -361,32 +314,6 @@ func toChunk(layerID uint64, layerRange types.Range, fileRange types.Range, flus
 		LayerRange: [2]uint64(layerRange),
 		FileRange:  [2]uint64(fileRange),
 	}
-}
-
-func (ms *MetadataStore) GetLayerChunks(ctx context.Context, layerID uint64, opts ...QueryOpt) ([]Chunk, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	queries := ms.queries
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	rows, err := queries.GetLayerChunks(ctx, layerID)
-	if err != nil {
-		return nil, err
-	}
-
-	var chunks []Chunk
-
-	for _, row := range rows {
-		chunk := toChunk(layerID, row.LayerRange, row.FileRange, true)
-		chunks = append(chunks, chunk)
-	}
-
-	return chunks, nil
 }
 
 type ChunkQueryOpt func(*ChunkQueryOpts)

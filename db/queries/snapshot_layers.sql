@@ -44,23 +44,7 @@ FROM
 WHERE
     id = $1;
 
--- name: GetLayerByVersion :one
-SELECT
-    snapshot_layers.id,
-    file_snapshot_layers.file_id,
-    snapshot_layers.version_id,
-    versions.tag,
-    snapshot_layers.object_key
-FROM
-    snapshot_layers
-INNER JOIN
-    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
-INNER JOIN
-    versions ON versions.id = snapshot_layers.version_id
-WHERE
-    file_snapshot_layers.file_id = $1 AND versions.tag = $2;
-
--- name: GetLayerIDByFileAndVersion :one
+-- name: GetLayerIDByFileAndVersionID :one
 SELECT
     snapshot_layers.id
 FROM

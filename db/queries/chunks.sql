@@ -20,17 +20,6 @@ INSERT INTO
 VALUES 
     ($1, $2, $3);
 
--- name: GetLayerChunks :many
-SELECT 
-    layer_range, 
-    file_range
-FROM 
-    chunks
-WHERE 
-    snapshot_layer_id = $1
-ORDER BY 
-    id ASC;
-
 -- name: GetOverlappingChunksWithVersion :many
 SELECT 
     c.snapshot_layer_id, 

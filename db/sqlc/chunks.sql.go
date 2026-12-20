@@ -40,46 +40,6 @@ func (q *Queries) CalcFileSize(ctx context.Context, arg CalcFileSizeParams) (int
 	return file_size, err
 }
 
-const getLayerChunks = `-- name: GetLayerChunks :many
-SELECT 
-    layer_range, 
-    file_range
-FROM 
-    chunks
-WHERE 
-    snapshot_layer_id = $1
-ORDER BY 
-    id ASC
-`
-
-type GetLayerChunksRow struct {
-	LayerRange types.Range `json:"layerRange"`
-	FileRange  types.Range `json:"fileRange"`
-}
-
-func (q *Queries) GetLayerChunks(ctx context.Context, snapshotLayerID uint64) ([]GetLayerChunksRow, error) {
-	rows, err := q.query(ctx, q.getLayerChunksStmt, getLayerChunks, snapshotLayerID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []GetLayerChunksRow{}
-	for rows.Next() {
-		var i GetLayerChunksRow
-		if err := rows.Scan(&i.LayerRange, &i.FileRange); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const getOverlappingChunksWithVersion = `-- name: GetOverlappingChunksWithVersion :many
 SELECT 
     c.snapshot_layer_id, 

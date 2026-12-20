@@ -247,6 +247,7 @@ func (dir Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.C
 		wm:       dir.wm,
 	}
 
+	resp.Flags |= fuse.OpenDirectIO
 	dir.log.Debug("File created successfully", "filename", req.Name)
 	return file, file, nil
 }
@@ -326,7 +327,8 @@ func (f *File) Attr(ctx context.Context, a *fuse.Attr) error {
 	a.Mtime = f.modified
 	a.Ctime = f.created
 	a.Atime = f.accessed
-	a.Valid = 1 * time.Second
+	// Another process can change the visible size by switching heads.
+	a.Valid = 0
 
 	f.log.Debug("Retrieved file attributes", "name", f.name, "size", a.Size)
 	return nil
@@ -336,7 +338,7 @@ func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenR
 	f.log.Debug("Opening file", "name", f.name, "flags", req.Flags)
 
 	// Database file contents can change externally when heads are switched via
-	// op. Bypass the kernel page cache so subsequent opens observe the change.
+	// op. Bypass the kernel page cache so open handles observe the change.
 	if !wal.IsWALFile(f.name) {
 		resp.Flags |= fuse.OpenDirectIO
 	}

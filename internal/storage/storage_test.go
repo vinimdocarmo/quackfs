@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -1645,6 +1646,14 @@ func TestReadPastTimeTraveledEOFReturnsEmpty(t *testing.T) {
 	pastEOF, err := mgr.ReadFile(ctx, filename, uint64(len(v1Data))+50, 32)
 	require.NoError(t, err)
 	assert.Empty(t, pastEOF, "reading past time-traveled EOF should return empty data")
+
+	distantEOF, err := mgr.ReadFile(ctx, filename, math.MaxInt64, 1)
+	require.NoError(t, err)
+	assert.Empty(t, distantEOF)
+
+	wideRead, err := mgr.ReadFile(ctx, filename, 4, math.MaxUint64)
+	require.NoError(t, err)
+	assert.Equal(t, v1Data[4:], wideRead)
 
 	partial, err := mgr.ReadFile(ctx, filename, 4, 100)
 	require.NoError(t, err)
