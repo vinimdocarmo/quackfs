@@ -25,10 +25,10 @@ type Querier interface {
 	GetVersionIDByFileAndTag(ctx context.Context, arg GetVersionIDByFileAndTagParams) (uint64, error)
 	InsertChunk(ctx context.Context, arg InsertChunkParams) error
 	InsertFile(ctx context.Context, name string) (uint64, error)
-	InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error)
+	InsertLayer(ctx context.Context, versionID uint64) (InsertLayerRow, error)
 	InsertVersion(ctx context.Context, tag string) (uint64, error)
+	LockFileForCheckpoint(ctx context.Context, fileid int64) error
 	SetHead(ctx context.Context, arg SetHeadParams) error
-	UpdateLayerObjectKey(ctx context.Context, arg UpdateLayerObjectKeyParams) error
 }
 
 var _ Querier = (*Queries)(nil)

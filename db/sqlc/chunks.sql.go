@@ -83,14 +83,14 @@ INNER JOIN
     file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE
     -- if versionedLayerID is 0, then we don't filter by layer ID
-    ($1 = 0 OR c.snapshot_layer_id <= $1) AND
+    ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND
     fsl.file_id = $2 AND c.file_range && $3::INT8RANGE
 ORDER BY 
     c.snapshot_layer_id ASC, c.id ASC
 `
 
 type GetOverlappingChunksWithVersionParams struct {
-	VersionedLayerID interface{} `json:"versionedLayerID"`
+	VersionedLayerID int64       `json:"versionedLayerID"`
 	FileID           uint64      `json:"fileID"`
 	Range            types.Range `json:"range"`
 }

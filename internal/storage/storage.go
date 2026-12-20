@@ -393,6 +393,14 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
+	// Serialize checkpoints for the same file at the database transaction
+	// level so concurrent managers cannot race duplicate version checks.
+	err = mgr.metaStore.LockFileForCheckpoint(ctx, tx, fileID)
+	if err != nil {
+		mgr.log.Error("Failed to lock file for checkpoint", "filename", filename, "error", err)
+		return fmt.Errorf("failed to lock file for checkpoint: %w", err)
+	}
+
 	// Check if file has a head pointer, if so it's in read-only mode
 	_, _, err = mgr.metaStore.GetHeadVersion(ctx, fileID, metadata.WithTx(tx))
 	if err == nil {
@@ -427,19 +435,12 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 		return fmt.Errorf("failed to insert new version: %w", err)
 	}
 
-	layerID, err := mgr.metaStore.InsertLayer(ctx, tx, versionID, "")
+	// Object keys are scoped to the immutable layer rather than the source
+	// filename or file ID so shared layers remain addressable independently.
+	layerID, objectKey, err := mgr.metaStore.InsertLayer(ctx, tx, versionID)
 	if err != nil {
 		mgr.log.Error("Failed to insert layer", "error", err)
 		return fmt.Errorf("failed to insert layer: %w", err)
-	}
-
-	// Object keys are scoped to the immutable layer rather than the source
-	// filename or file ID so shared layers remain addressable independently.
-	objectKey := fmt.Sprintf("layers/%d", layerID)
-	err = mgr.metaStore.UpdateLayerObjectKey(ctx, tx, layerID, objectKey)
-	if err != nil {
-		mgr.log.Error("Failed to update layer object key", "error", err)
-		return fmt.Errorf("failed to update layer object key: %w", err)
 	}
 
 	err = mgr.objectStore.PutObject(ctx, objectKey, activeLayer.Data)

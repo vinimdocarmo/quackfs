@@ -78,11 +78,11 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.insertVersionStmt, err = db.PrepareContext(ctx, insertVersion); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertVersion: %w", err)
 	}
+	if q.lockFileForCheckpointStmt, err = db.PrepareContext(ctx, lockFileForCheckpoint); err != nil {
+		return nil, fmt.Errorf("error preparing query LockFileForCheckpoint: %w", err)
+	}
 	if q.setHeadStmt, err = db.PrepareContext(ctx, setHead); err != nil {
 		return nil, fmt.Errorf("error preparing query SetHead: %w", err)
-	}
-	if q.updateLayerObjectKeyStmt, err = db.PrepareContext(ctx, updateLayerObjectKey); err != nil {
-		return nil, fmt.Errorf("error preparing query UpdateLayerObjectKey: %w", err)
 	}
 	return &q, nil
 }
@@ -179,14 +179,14 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing insertVersionStmt: %w", cerr)
 		}
 	}
+	if q.lockFileForCheckpointStmt != nil {
+		if cerr := q.lockFileForCheckpointStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing lockFileForCheckpointStmt: %w", cerr)
+		}
+	}
 	if q.setHeadStmt != nil {
 		if cerr := q.setHeadStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing setHeadStmt: %w", cerr)
-		}
-	}
-	if q.updateLayerObjectKeyStmt != nil {
-		if cerr := q.updateLayerObjectKeyStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing updateLayerObjectKeyStmt: %w", cerr)
 		}
 	}
 	return err
@@ -246,8 +246,8 @@ type Queries struct {
 	insertFileStmt                      *sql.Stmt
 	insertLayerStmt                     *sql.Stmt
 	insertVersionStmt                   *sql.Stmt
+	lockFileForCheckpointStmt           *sql.Stmt
 	setHeadStmt                         *sql.Stmt
-	updateLayerObjectKeyStmt            *sql.Stmt
 }
 
 func (q *Queries) WithTx(tx *sql.Tx) *Queries {
@@ -272,7 +272,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		insertFileStmt:                      q.insertFileStmt,
 		insertLayerStmt:                     q.insertLayerStmt,
 		insertVersionStmt:                   q.insertVersionStmt,
+		lockFileForCheckpointStmt:           q.lockFileForCheckpointStmt,
 		setHeadStmt:                         q.setHeadStmt,
-		updateLayerObjectKeyStmt:            q.updateLayerObjectKeyStmt,
 	}
 }

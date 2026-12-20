@@ -211,26 +211,18 @@ func (ms *MetadataStore) InsertVersion(ctx context.Context, tx *sql.Tx, version 
 	return versionID, nil
 }
 
-func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, versionID uint64, objectKey string) (uint64, error) {
-	params := sqlc.InsertLayerParams{
-		VersionID: versionID,
-		ObjectKey: objectKey,
-	}
-
-	layerID, err := ms.queries.WithTx(tx).InsertLayer(ctx, params)
+func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, versionID uint64) (uint64, string, error) {
+	row, err := ms.queries.WithTx(tx).InsertLayer(ctx, versionID)
 	if err != nil {
-		return 0, fmt.Errorf("failed to insert layer: %w", err)
+		return 0, "", fmt.Errorf("failed to insert layer: %w", err)
 	}
-	return layerID, nil
+	return row.ID, row.ObjectKey, nil
 }
 
-func (ms *MetadataStore) UpdateLayerObjectKey(ctx context.Context, tx *sql.Tx, layerID uint64, objectKey string) error {
-	err := ms.queries.WithTx(tx).UpdateLayerObjectKey(ctx, sqlc.UpdateLayerObjectKeyParams{
-		ID:        layerID,
-		ObjectKey: objectKey,
-	})
+func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, tx *sql.Tx, fileID uint64) error {
+	err := ms.queries.WithTx(tx).LockFileForCheckpoint(ctx, int64(fileID))
 	if err != nil {
-		return fmt.Errorf("failed to update layer object key: %w", err)
+		return fmt.Errorf("failed to lock file for checkpoint: %w", err)
 	}
 	return nil
 }
@@ -381,7 +373,7 @@ func (ms *MetadataStore) getOverlappingChunks(ctx context.Context, tx *sql.Tx, f
 	var chunks []Chunk
 
 	params := sqlc.GetOverlappingChunksWithVersionParams{
-		VersionedLayerID: options.versionedLayerID,
+		VersionedLayerID: int64(options.versionedLayerID),
 		FileID:           fileID,
 		Range:            types.Range(offsetRange),
 	}

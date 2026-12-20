@@ -142,40 +142,28 @@ func (q *Queries) GetObjectKey(ctx context.Context, id uint64) (string, error) {
 }
 
 const insertLayer = `-- name: InsertLayer :one
+WITH allocated AS (
+    SELECT nextval(pg_get_serial_sequence('snapshot_layers', 'id')) AS id
+)
 INSERT INTO
-    snapshot_layers (version_id, object_key)
-VALUES
-    ($1, $2)
-RETURNING id
+    snapshot_layers (id, version_id, object_key)
+SELECT
+    allocated.id,
+    $1,
+    'layers/' || allocated.id::TEXT
+FROM
+    allocated
+RETURNING id, object_key
 `
 
-type InsertLayerParams struct {
-	VersionID uint64 `json:"versionId"`
-	ObjectKey string `json:"objectKey"`
-}
-
-func (q *Queries) InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error) {
-	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.VersionID, arg.ObjectKey)
-	var id uint64
-	err := row.Scan(&id)
-	return id, err
-}
-
-const updateLayerObjectKey = `-- name: UpdateLayerObjectKey :exec
-UPDATE
-    snapshot_layers
-SET
-    object_key = $2
-WHERE
-    id = $1
-`
-
-type UpdateLayerObjectKeyParams struct {
+type InsertLayerRow struct {
 	ID        uint64 `json:"id"`
 	ObjectKey string `json:"objectKey"`
 }
 
-func (q *Queries) UpdateLayerObjectKey(ctx context.Context, arg UpdateLayerObjectKeyParams) error {
-	_, err := q.exec(ctx, q.updateLayerObjectKeyStmt, updateLayerObjectKey, arg.ID, arg.ObjectKey)
-	return err
+func (q *Queries) InsertLayer(ctx context.Context, versionID uint64) (InsertLayerRow, error) {
+	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, versionID)
+	var i InsertLayerRow
+	err := row.Scan(&i.ID, &i.ObjectKey)
+	return i, err
 }
