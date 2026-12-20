@@ -18,6 +18,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	log "github.com/charmbracelet/log"
+	"github.com/charmbracelet/x/term"
 	_ "github.com/lib/pq"
 	"github.com/mattn/go-isatty"
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
@@ -30,9 +31,16 @@ const (
 	versionColumnWidth   = 36
 	timestampColumnWidth = 30
 	headColumnWidth      = 5
-	// Each column cell has one space of left and right padding.
-	tableColumnPadding = 6
+	cellPaddingLeft      = 1
+	cellPaddingRight     = 1
+
+	versionColumnHeader   = "VERSION"
+	timestampColumnHeader = "TIMESTAMP"
+	headColumnHeader      = "HEAD"
+	plainColumnGap        = 1
 )
+
+var errTerminalTooNarrow = errors.New("terminal is too narrow to display full version tags")
 
 // versionStore is the subset of storage.Manager used by the log command.
 type versionStore interface {
@@ -49,12 +57,18 @@ func main() {
 	log := logger.New(os.Stderr)
 
 	interactive := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, interactive, log, openStorageManager))
+	terminalWidth := 0
+	if interactive {
+		if width, _, err := term.GetSize(os.Stdout.Fd()); err == nil {
+			terminalWidth = width
+		}
+	}
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, interactive, terminalWidth, log, openStorageManager))
 }
 
 // run validates the command and flags before opening any database or object
 // store connections.
-func run(args []string, stdout, stderr io.Writer, interactive bool, log *log.Logger, open storageOpener) int {
+func run(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {
 	if len(args) < 1 {
 		printUsage(stdout)
 		return 1
@@ -66,7 +80,7 @@ func run(args []string, stdout, stderr io.Writer, interactive bool, log *log.Log
 		printUsage(stdout)
 		return 0
 	case "log":
-		return runLog(args[1:], stdout, stderr, interactive, log, open)
+		return runLog(args[1:], stdout, stderr, interactive, terminalWidth, log, open)
 	default:
 		fmt.Fprintf(stdout, "Unknown command: %s\n\n", command)
 		printUsage(stdout)
@@ -88,24 +102,63 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  op log -file myfile.txt -plain")
 }
 
-func printLogUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: op log -file <filename> [-plain]")
-	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Options:")
-	fmt.Fprintln(w, "  -file string")
-	fmt.Fprintln(w, "        Target file to show version history for")
-	fmt.Fprintln(w, "  -plain")
-	fmt.Fprintln(w, "        Print version history as plain text without the interactive UI")
-	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Plain output is also used automatically when stdout is not a terminal.")
-}
-
-func runLog(args []string, stdout, stderr io.Writer, interactive bool, log *log.Logger, open storageOpener) int {
+func newLogFlagSet() (*flag.FlagSet, *string, *bool) {
 	logCmd := flag.NewFlagSet("log", flag.ContinueOnError)
 	logCmd.SetOutput(io.Discard)
 	logCmd.Usage = func() {}
 	fileName := logCmd.String("file", "", "Target file to show version history for")
 	plain := logCmd.Bool("plain", false, "Print version history as plain text without the interactive UI")
+	return logCmd, fileName, plain
+}
+
+func printLogUsage(w io.Writer) {
+	logCmd, _, _ := newLogFlagSet()
+	fmt.Fprintln(w, "Usage: op log -file <filename> [-plain]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Options:")
+	logCmd.SetOutput(w)
+	logCmd.PrintDefaults()
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Plain output is also used automatically when stdout is not a terminal or too narrow.")
+}
+
+// validateLogArgs rejects a separate flag-looking token as the value of -file
+// so that e.g. `op log -file -plain` reports usage instead of treating -plain
+// as a filename. Filenames starting with '-' can still be passed as -file=-name.
+func validateLogArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return nil
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return nil
+		}
+		name := strings.TrimLeft(arg, "-")
+		if name == "file" {
+			if i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
+				value := args[i+1]
+				return fmt.Errorf("flag -file requires a filename, got flag %q; use -file=%s for filenames starting with '-'", value, value)
+			}
+			i++
+			continue
+		}
+	}
+	return nil
+}
+
+func shouldUsePlainOutput(plain, interactive bool, terminalWidth int) bool {
+	return plain || !interactive || terminalWidth < minimumInteractiveWidth()
+}
+
+func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {
+	logCmd, fileName, plain := newLogFlagSet()
+
+	if err := validateLogArgs(args); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printLogUsage(stderr)
+		return 1
+	}
 
 	if err := logCmd.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -155,13 +208,15 @@ func runLog(args []string, stdout, stderr io.Writer, interactive bool, log *log.
 		return 1
 	}
 
-	if *plain || !interactive {
+	if shouldUsePlainOutput(*plain, interactive, terminalWidth) {
 		printPlainVersions(stdout, *fileName, versions, headVersion)
 		return 0
 	}
 
 	if err := runBubbleteaUI(versions, headVersion, *fileName, sm); err != nil {
-		log.Error("Failed to run interactive UI, falling back to plain output", "error", err)
+		if !errors.Is(err, errTerminalTooNarrow) {
+			log.Error("Failed to run interactive UI, falling back to plain output", "error", err)
+		}
 		printPlainVersions(stdout, *fileName, versions, headVersion)
 	}
 
@@ -171,9 +226,10 @@ func runLog(args []string, stdout, stderr io.Writer, interactive bool, log *log.
 // printPlainVersions renders version history directly to w without using the
 // alternate screen, suitable for non-interactive terminals, pipes, and scripts.
 func printPlainVersions(w io.Writer, fileName string, versions []sqlc.Version, headVersion string) {
+	rowWidth := versionColumnWidth + plainColumnGap + timestampColumnWidth + plainColumnGap + len(headColumnHeader)
 	fmt.Fprintf(w, "Version history for file: %s\n", fileName)
-	fmt.Fprintf(w, "%-*s %-*s %s\n", versionColumnWidth, "VERSION", timestampColumnWidth, "TIMESTAMP", "HEAD")
-	fmt.Fprintln(w, strings.Repeat("-", versionColumnWidth+1+timestampColumnWidth+1+len("HEAD")+1))
+	fmt.Fprintf(w, "%-*s %-*s %s\n", versionColumnWidth, versionColumnHeader, timestampColumnWidth, timestampColumnHeader, headColumnHeader)
+	fmt.Fprintln(w, strings.Repeat("-", rowWidth))
 	for _, version := range versions {
 		headIndicator := ""
 		if version.Tag == headVersion {
@@ -197,6 +253,7 @@ type Model struct {
 	headVersion string
 	versions    []sqlc.Version
 	sm          versionStore
+	tooNarrow   bool
 }
 
 // Init initializes the model
@@ -208,6 +265,11 @@ func (m Model) Init() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width < minimumInteractiveWidth() {
+			m.tooNarrow = true
+			return m, tea.Quit
+		}
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
@@ -266,12 +328,28 @@ func (m Model) View() string {
 	)
 }
 
-func (m Model) refreshTableModel() table.Model {
-	columns := []table.Column{
-		{Title: "VERSION", Width: versionColumnWidth},
-		{Title: "TIMESTAMP", Width: timestampColumnWidth},
-		{Title: "HEAD", Width: headColumnWidth},
+func logTableColumns() []table.Column {
+	return []table.Column{
+		{Title: versionColumnHeader, Width: versionColumnWidth},
+		{Title: timestampColumnHeader, Width: timestampColumnWidth},
+		{Title: headColumnHeader, Width: headColumnWidth},
 	}
+}
+
+func tableWidth(columns []table.Column) int {
+	width := 0
+	for _, column := range columns {
+		width += column.Width + cellPaddingLeft + cellPaddingRight
+	}
+	return width
+}
+
+func minimumInteractiveWidth() int {
+	return tableWidth(logTableColumns())
+}
+
+func (m Model) refreshTableModel() table.Model {
+	columns := logTableColumns()
 
 	rows := make([]table.Row, len(m.versions))
 	for i, v := range m.versions {
@@ -288,7 +366,7 @@ func (m Model) refreshTableModel() table.Model {
 		table.WithRows(rows),
 		table.WithFocused(true),
 		table.WithHeight(10),
-		table.WithWidth(versionColumnWidth+timestampColumnWidth+headColumnWidth+tableColumnPadding),
+		table.WithWidth(tableWidth(columns)),
 	)
 
 	s := table.DefaultStyles()
@@ -302,8 +380,8 @@ func (m Model) refreshTableModel() table.Model {
 		Background(lipgloss.Color("57")).
 		Bold(true)
 	s.Cell = s.Cell.
-		PaddingLeft(1).
-		PaddingRight(1)
+		PaddingLeft(cellPaddingLeft).
+		PaddingRight(cellPaddingRight)
 	t.SetStyles(s)
 
 	// Set the cursor to the head version if it exists
@@ -330,8 +408,14 @@ func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string
 	m.table = m.refreshTableModel()
 
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err := p.Run()
-	return err
+	finalModel, err := p.Run()
+	if err != nil {
+		return err
+	}
+	if final, ok := finalModel.(Model); ok && final.tooNarrow {
+		return errTerminalTooNarrow
+	}
+	return nil
 }
 
 // openStorageManager connects to PostgreSQL and configures S3 for command
