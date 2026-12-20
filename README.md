@@ -17,21 +17,32 @@ This project was created for learning purposes and to explore the idea of Differ
 
 ## Getting Started
 
-### Prerequisites
+Start Docker (Docker Desktop on macOS).
 
-- Docker
-- VSCode, Cursor or Github Codespaces 
-    - Install [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers)
+### Terminal or coding agent
 
-It should work with any other IDE that supports Dev Containers, but I've only tested it with the above.
+Install the [Dev Container CLI](https://containers.dev/implementors/reference/) with `npm install -g @devcontainers/cli`. From your checkout or worktree root:
 
-### Setup the project
+```bash
+devcontainer up --workspace-folder .
+devcontainer exec --workspace-folder . make test
+```
 
-After opening the project in your IDE and having installed the Dev Containers extension, you can open the command palette (`Ctrl+Shift+P` or `Cmd+Shift+P`) and search and select `Dev Containers: Reopen in Container`. This will start the container, which can take a couple minutes to build.
+Replace `make test` with `zsh` to open a shell. See [AGENTS.md](AGENTS.md) for coding agent instructions.
+
+### VS Code or Cursor
+
+Install Microsoft's [Dev Containers](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) extension in VS Code or Anysphere's Remote Containers extension (`anysphere.remote-containers`) in Cursor. Open the repo folder, then choose **Dev Containers: Reopen in Container** from the command palette. Run project commands in the integrated terminal.
+
+### Parallel worktrees
+
+Open or start each worktree separately. Each gets its own container, PostgreSQL, and LocalStack.
+
+For simultaneous first builds, run `TMPDIR="$(mktemp -d)" devcontainer up --workspace-folder .` from each worktree to give each CLI build its own temporary directory.
 
 ## Usage
 
-All the commands listed below should be run inside the container that was created in the previous step. If you're using VSCode, you can open the integrated terminal and it will be running inside the container already. Alternatively, you can run `docker exec -it -w /workspaces/quackfs quackfs zsh` on your favorite terminal and follow from there.
+Run the commands below inside the dev container.
 
 To run the QuackFS process (storage backend), you can use the following command:
 

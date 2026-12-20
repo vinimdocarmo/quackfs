@@ -4,7 +4,6 @@
         "dockerfile": "./Dockerfile",
         "context": "."
     },
-    "runArgs": ["--name=quackfs"],
     "features": {
         "ghcr.io/devcontainers/features/common-utils:2": {
             "username": "codespace",
@@ -30,7 +29,8 @@
             "version": "latest"
         },
         "ghcr.io/devcontainers/features/go:1.3.1": {
-            "version": "latest"
+            "version": "1.24",
+            "golangciLintVersion": "1.64.8"
         },
         "ghcr.io/devcontainers/features/oryx:1": "latest",
         "./local-features/setup-user": "latest"
