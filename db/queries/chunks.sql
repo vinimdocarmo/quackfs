@@ -6,7 +6,8 @@ FROM
 INNER JOIN 
     snapshot_layers l ON e.snapshot_layer_id = l.id
 WHERE 
-    l.file_id = $1
+    l.file_id = $1 AND
+    NOT isempty(e.file_range)
 ORDER BY 
     UPPER(e.file_range) DESC
 LIMIT 1;
