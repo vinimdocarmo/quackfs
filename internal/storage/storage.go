@@ -200,21 +200,13 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 	}
 
 	// Check if the file has a head pointer and use that version if available
-	var versionedLayerID uint64
-	headVersionID, headVersionTag, headErr := mgr.metaStore.GetHeadVersion(ctx, fileID, metadata.WithTx(tx))
-	if headErr != nil && headErr != types.ErrNotFound {
-		mgr.log.Error("Failed to check head version", "filename", filename, "error", headErr)
-		return nil, fmt.Errorf("failed to check head version: %w", headErr)
+	versionedLayerID, headVersionTag, hasHeadVersion, err := mgr.resolveHeadLayerID(ctx, fileID, metadata.WithTx(tx))
+	if err != nil {
+		mgr.log.Error("Failed to resolve head version", "filename", filename, "error", err)
+		return nil, err
 	}
-	hasHeadVersion := headErr == nil && headVersionID > 0
-
 	if hasHeadVersion {
 		mgr.log.Debug("using head version for file", "filename", filename, "version", headVersionTag)
-		versionedLayerID, err = mgr.metaStore.GetLayerIDByFileAndVersion(ctx, fileID, headVersionID, metadata.WithTx(tx))
-		if err != nil {
-			mgr.log.Error("Error fetching layer for head version", "version", headVersionTag, "filename", filename, "error", err)
-			return nil, fmt.Errorf("failed to fetch layer for head version: %w", err)
-		}
 	}
 
 	activeLayer, exists := mgr.memtable[fileID]
@@ -317,6 +309,28 @@ func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error)
 	return fileID, nil
 }
 
+// resolveHeadLayerID returns the snapshot layer ID, version tag, and whether a
+// head is set for the file. A missing head is not an error.
+func (mgr *Manager) resolveHeadLayerID(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) (uint64, string, bool, error) {
+	headVersionID, headVersionTag, err := mgr.metaStore.GetHeadVersion(ctx, fileID, opts...)
+	if err != nil {
+		if err == types.ErrNotFound {
+			return 0, "", false, nil
+		}
+		return 0, "", false, fmt.Errorf("failed to check head version: %w", err)
+	}
+	if headVersionID == 0 {
+		return 0, "", false, nil
+	}
+
+	layerID, err := mgr.metaStore.GetLayerIDByFileAndVersion(ctx, fileID, headVersionID, opts...)
+	if err != nil {
+		return 0, "", false, fmt.Errorf("failed to fetch layer for head version: %w", err)
+	}
+
+	return layerID, headVersionTag, true, nil
+}
+
 // calcSizeOf calculates the total byte size of the virtual file from all layers and their chunks, respecting layer creation order and handling overlapping file ranges.
 //
 // File offset →    0    5    10   15   20   25   30   35   40
@@ -332,19 +346,9 @@ func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error)
 //
 // The caller must hold mgr.mu for reading or writing.
 func (mgr *Manager) calcSizeOf(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) (uint64, error) {
-	var versionedLayerID uint64
-	headVersionID, _, headErr := mgr.metaStore.GetHeadVersion(ctx, fileID, opts...)
-	if headErr != nil && headErr != types.ErrNotFound {
-		return 0, fmt.Errorf("failed to get head version: %w", headErr)
-	}
-	hasHead := headErr == nil && headVersionID > 0
-
-	if hasHead {
-		layerID, err := mgr.metaStore.GetLayerIDByFileAndVersion(ctx, fileID, headVersionID, opts...)
-		if err != nil {
-			return 0, fmt.Errorf("failed to get layer for head version: %w", err)
-		}
-		versionedLayerID = layerID
+	versionedLayerID, _, hasHead, err := mgr.resolveHeadLayerID(ctx, fileID, opts...)
+	if err != nil {
+		return 0, err
 	}
 
 	highestOffsetCommited, err := mgr.metaStore.CalcSizeOf(ctx, fileID, versionedLayerID, opts...)
