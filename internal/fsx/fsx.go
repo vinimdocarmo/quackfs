@@ -11,10 +11,33 @@ import (
 	"bazil.org/fuse"
 	"bazil.org/fuse/fs"
 	"github.com/charmbracelet/log"
+	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
 	"github.com/vinimdocarmo/quackfs/internal/storage/wal"
 )
+
+// fileStore is what fsx needs to assemble and manage Database Files.
+type fileStore interface {
+	SizeOf(ctx context.Context, filename string) (uint64, error)
+	InsertFile(ctx context.Context, name string) (uint64, error)
+	GetAllFiles(ctx context.Context) ([]sqlc.File, error)
+	ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error)
+	WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error
+}
+
+// walStore is what fsx needs to manage WAL Companions.
+type walStore interface {
+	Create(filename string) error
+	Exists(filename string) (bool, error)
+	GetFileSize(filename string) (uint64, error)
+	GetModTime(filename string) (time.Time, error)
+	ListWALFiles() ([]string, error)
+	Remove(ctx context.Context, filename string) error
+	Read(filename string, offset uint64, size uint64) ([]byte, error)
+	Sync(filename string) error
+	Write(filename string, data []byte, offset uint64) (int, error)
+}
 
 // FS implements the FUSE filesystem.
 type FS struct {
@@ -50,9 +73,9 @@ func (fs *FS) Root() (fs.Node, error) {
 }
 
 type Dir struct {
-	sm  *storage.Manager
+	sm  fileStore
 	log *log.Logger
-	wm  *wal.WALManager
+	wm  walStore
 }
 
 var _ fs.Node = (*Dir)(nil)
@@ -259,7 +282,7 @@ type walFile struct {
 	created  time.Time
 	modified time.Time
 	accessed time.Time
-	wm       *wal.WALManager
+	wm       walStore
 	log      *log.Logger
 }
 
@@ -375,7 +398,7 @@ type dbFile struct {
 	created  time.Time
 	modified time.Time
 	accessed time.Time
-	sm       *storage.Manager
+	sm       fileStore
 	log      *log.Logger
 }
 

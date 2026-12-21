@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"bazil.org/fuse/fs"
 	"github.com/charmbracelet/log"
 	"github.com/stretchr/testify/require"
+	"github.com/vinimdocarmo/quackfs/db/sqlc"
+	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
 	"github.com/vinimdocarmo/quackfs/internal/storage/wal"
@@ -571,4 +574,328 @@ func setupTestEnvironment(t *testing.T) (*storage.Manager, *log.Logger, func()) 
 	}
 
 	return sm, log, cleanup
+}
+
+// fakeFileStore is a hand-rolled, in-memory fileStore for unit tests of node
+// behavior. It is deliberately not safe for concurrent use: the unit tests
+// that use it are single-goroutine.
+type fakeFileStore struct {
+	sizes map[string]uint64
+	data  map[string][]byte
+	files []sqlc.File
+
+	sizeOfErr error
+	insertErr error
+	getAllErr error
+	readErr   error
+	writeErr  error
+}
+
+var _ fileStore = (*fakeFileStore)(nil)
+
+func newFakeFileStore() *fakeFileStore {
+	return &fakeFileStore{
+		sizes: make(map[string]uint64),
+		data:  make(map[string][]byte),
+	}
+}
+
+func (f *fakeFileStore) SizeOf(ctx context.Context, filename string) (uint64, error) {
+	if f.sizeOfErr != nil {
+		return 0, f.sizeOfErr
+	}
+	size, ok := f.sizes[filename]
+	if !ok {
+		return 0, types.ErrNotFound
+	}
+	return size, nil
+}
+
+func (f *fakeFileStore) InsertFile(ctx context.Context, name string) (uint64, error) {
+	if f.insertErr != nil {
+		return 0, f.insertErr
+	}
+	file := sqlc.File{ID: uint64(len(f.files) + 1), Name: name}
+	f.files = append(f.files, file)
+	f.sizes[name] = 0
+	return file.ID, nil
+}
+
+func (f *fakeFileStore) GetAllFiles(ctx context.Context) ([]sqlc.File, error) {
+	if f.getAllErr != nil {
+		return nil, f.getAllErr
+	}
+	return f.files, nil
+}
+
+func (f *fakeFileStore) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	return f.data[filename], nil
+}
+
+func (f *fakeFileStore) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	f.data[filename] = append(f.data[filename], data...)
+	f.sizes[filename] = offset + uint64(len(data))
+	return nil
+}
+
+// fakeWalStore is a hand-rolled, in-memory walStore for unit tests of node
+// behavior. It is deliberately not safe for concurrent use: the unit tests
+// that use it are single-goroutine.
+type fakeWalStore struct {
+	exists   map[string]bool
+	sizes    map[string]uint64
+	modTimes map[string]time.Time
+	data     map[string][]byte
+	names    []string
+
+	createErr   error
+	existsErr   error
+	fileSizeErr error
+	modTimeErr  error
+	listErr     error
+	removeErr   error
+	readErr     error
+	syncErr     error
+	writeErr    error
+
+	created []string
+	removed []string
+}
+
+var _ walStore = (*fakeWalStore)(nil)
+
+func newFakeWalStore() *fakeWalStore {
+	return &fakeWalStore{
+		exists:   make(map[string]bool),
+		sizes:    make(map[string]uint64),
+		modTimes: make(map[string]time.Time),
+		data:     make(map[string][]byte),
+	}
+}
+
+func (f *fakeWalStore) Create(filename string) error {
+	if f.createErr != nil {
+		return f.createErr
+	}
+	f.created = append(f.created, filename)
+	f.exists[filename] = true
+	return nil
+}
+
+func (f *fakeWalStore) Exists(filename string) (bool, error) {
+	if f.existsErr != nil {
+		return false, f.existsErr
+	}
+	return f.exists[filename], nil
+}
+
+func (f *fakeWalStore) GetFileSize(filename string) (uint64, error) {
+	if f.fileSizeErr != nil {
+		return 0, f.fileSizeErr
+	}
+	return f.sizes[filename], nil
+}
+
+func (f *fakeWalStore) GetModTime(filename string) (time.Time, error) {
+	if f.modTimeErr != nil {
+		return time.Time{}, f.modTimeErr
+	}
+	return f.modTimes[filename], nil
+}
+
+func (f *fakeWalStore) ListWALFiles() ([]string, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.names, nil
+}
+
+func (f *fakeWalStore) Remove(ctx context.Context, filename string) error {
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+	f.removed = append(f.removed, filename)
+	delete(f.exists, filename)
+	return nil
+}
+
+func (f *fakeWalStore) Read(filename string, offset uint64, size uint64) ([]byte, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	return f.data[filename], nil
+}
+
+func (f *fakeWalStore) Sync(filename string) error {
+	return f.syncErr
+}
+
+func (f *fakeWalStore) Write(filename string, data []byte, offset uint64) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	f.data[filename] = append(f.data[filename], data...)
+	return len(data), nil
+}
+
+// quietLogger returns a logger that discards output, keeping fake-driven
+// unit test runs silent.
+func quietLogger() *log.Logger {
+	return log.NewWithOptions(io.Discard, log.Options{})
+}
+
+func TestDBFileWriteReadOnlyErrorReturnsEROFS(t *testing.T) {
+	sm := newFakeFileStore()
+	// The real storage manager wraps the read-only error; the node must
+	// unwrap it with errors.As, so the fake wraps it too.
+	sm.writeErr = fmt.Errorf("cannot write to file: %w", &types.ReadOnlyError{
+		Filename: "pinned.duckdb",
+		Head:     "v1",
+	})
+
+	file := &dbFile{
+		name:     "pinned.duckdb",
+		created:  time.Now(),
+		modified: time.Now(),
+		accessed: time.Now(),
+		sm:       sm,
+		log:      quietLogger(),
+	}
+
+	err := file.Write(context.Background(),
+		&fuse.WriteRequest{Data: []byte("more")}, &fuse.WriteResponse{})
+	require.ErrorIs(t, err, syscall.EROFS,
+		"a write rejected because a head pins the file must surface as a read-only filesystem error")
+}
+
+func TestDBFileAttrUsesCannedSize(t *testing.T) {
+	sm := newFakeFileStore()
+	const name = "sized.duckdb"
+	sm.sizes[name] = 4096
+
+	created := time.Now().Add(-3 * time.Hour)
+	modified := time.Now().Add(-2 * time.Hour)
+	accessed := time.Now().Add(-1 * time.Hour)
+
+	file := &dbFile{
+		name:     name,
+		created:  created,
+		modified: modified,
+		accessed: accessed,
+		sm:       sm,
+		log:      quietLogger(),
+	}
+
+	var attr fuse.Attr
+	require.NoError(t, file.Attr(context.Background(), &attr))
+	require.Equal(t, os.FileMode(0644), attr.Mode)
+	require.Equal(t, uint64(4096), attr.Size)
+	require.Equal(t, modified, attr.Mtime)
+	require.Equal(t, created, attr.Ctime)
+	require.Equal(t, accessed, attr.Atime)
+	require.Equal(t, time.Duration(0), attr.Valid,
+		"database file attrs are not cacheable: another process can switch heads and change the size")
+}
+
+func TestWalFileAttrFallsBackToNodeTimestampsWhenModTimeMissing(t *testing.T) {
+	wm := newFakeWalStore()
+	const name = "gone.duckdb.wal"
+	wm.exists[name] = true
+	wm.sizes[name] = 4096
+	// os.IsNotExist matches a *fs.PathError wrapping ENOENT, which is what
+	// an os.Stat probe produces. In production the real WAL manager
+	// swallows not-exist errors from GetModTime, so this fallback branch
+	// is defensive-only — the fake is what makes it reachable at all.
+	wm.modTimeErr = &iofs.PathError{Op: "stat", Path: name, Err: syscall.ENOENT}
+
+	created := time.Now().Add(-3 * time.Hour)
+	modified := time.Now().Add(-2 * time.Hour)
+	accessed := time.Now().Add(-1 * time.Hour)
+
+	file := &walFile{
+		name:     name,
+		created:  created,
+		modified: modified,
+		accessed: accessed,
+		wm:       wm,
+		log:      quietLogger(),
+	}
+
+	var attr fuse.Attr
+	require.NoError(t, file.Attr(context.Background(), &attr))
+	require.Equal(t, os.FileMode(0644), attr.Mode)
+	require.Equal(t, uint64(0), attr.Size,
+		"the fallback must report size zero, not the size the store probed")
+	require.Equal(t, modified, attr.Mtime)
+	require.Equal(t, created, attr.Ctime)
+	require.Equal(t, accessed, attr.Atime)
+}
+
+func TestWalFileAttrSizeProbeErrorPropagates(t *testing.T) {
+	wm := newFakeWalStore()
+	wm.fileSizeErr = &iofs.PathError{Op: "stat", Path: "gone.duckdb.wal", Err: syscall.ENOENT}
+
+	file := &walFile{
+		name:     "gone.duckdb.wal",
+		created:  time.Now(),
+		modified: time.Now(),
+		accessed: time.Now(),
+		wm:       wm,
+		log:      quietLogger(),
+	}
+
+	var attr fuse.Attr
+	err := file.Attr(context.Background(), &attr)
+	require.ErrorIs(t, err, os.ErrNotExist,
+		"an error from the size probe must propagate, not fall back")
+}
+
+func TestDirLookupMissingDatabaseFileReturnsENOENT(t *testing.T) {
+	dir := Dir{sm: newFakeFileStore(), wm: newFakeWalStore(), log: quietLogger()}
+
+	_, err := dir.Lookup(context.Background(), "missing.duckdb")
+	require.ErrorIs(t, err, syscall.ENOENT,
+		"looking up a Database File absent from storage must surface as ENOENT")
+}
+
+func TestDirLookupInvalidExtensionReturnsENOENT(t *testing.T) {
+	dir := Dir{sm: newFakeFileStore(), wm: newFakeWalStore(), log: quietLogger()}
+
+	// Lookup rejects invalid extensions with ENOENT (not EINVAL, which
+	// Create and Remove use): to the kernel a bad name simply doesn't
+	// resolve to anything in this directory.
+	_, err := dir.Lookup(context.Background(), "notes.txt")
+	require.ErrorIs(t, err, syscall.ENOENT,
+		"looking up a name with an invalid extension must surface as ENOENT")
+}
+
+func TestDirLookupWALCompanionReturnsNode(t *testing.T) {
+	wm := newFakeWalStore()
+	const name = "db.duckdb.wal"
+	modTime := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	wm.exists[name] = true
+	wm.sizes[name] = 512
+	wm.modTimes[name] = modTime
+
+	dir := Dir{sm: newFakeFileStore(), wm: wm, log: quietLogger()}
+
+	node, err := dir.Lookup(context.Background(), name)
+	require.NoError(t, err)
+
+	file, ok := node.(*walFile)
+	require.True(t, ok, "a WAL Companion name must resolve to a walFile node")
+	require.Equal(t, modTime, file.created, "the node's created time seeds from the WAL mod time")
+	require.Equal(t, modTime, file.modified, "the node's modified time seeds from the WAL mod time")
+
+	var attr fuse.Attr
+	require.NoError(t, file.Attr(context.Background(), &attr))
+	require.Equal(t, os.FileMode(0644), attr.Mode)
+	require.Equal(t, uint64(512), attr.Size)
+	require.Equal(t, modTime, attr.Mtime)
 }
