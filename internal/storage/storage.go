@@ -29,6 +29,7 @@ type objectStore interface {
 
 type Manager struct {
 	db           *sql.DB
+	queries      *sqlc.Queries
 	log          *log.Logger
 	mu           sync.RWMutex
 	activeLayers map[uint64]*metadata.Layer
@@ -46,6 +47,7 @@ func NewManager(db *sql.DB, store objectStore, log *log.Logger) *Manager {
 
 	sm := &Manager{
 		db:           db,
+		queries:      sqlc.New(db),
 		log:          managerLog,
 		activeLayers: make(map[uint64]*metadata.Layer),
 		objectStore:  store,
@@ -175,7 +177,7 @@ func (mgr *Manager) SizeOf(ctx context.Context, filename string) (uint64, error)
 		return 0, err
 	}
 
-	layerID, _, err := mgr.resolveHeadLayerID(ctx, fileID)
+	layerID, _, err := mgr.resolveHeadLayerID(ctx, mgr.metaStore, fileID)
 	if err != nil {
 		return 0, err
 	}
@@ -203,7 +205,9 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 
 	defer tx.Rollback()
 
-	fileID, err := mgr.metaStore.GetFileIDByName(ctx, filename, metadata.WithTx(tx))
+	meta := mgr.metaStore.WithTx(tx)
+
+	fileID, err := meta.GetFileIDByName(ctx, filename)
 	if fileID == 0 {
 		mgr.log.Error("File not found", "filename", filename)
 		return nil, fmt.Errorf("file not found")
@@ -214,7 +218,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 	}
 
 	// Check if the file has a head pointer and use that version if available
-	versionedLayerID, headVersionTag, err := mgr.resolveHeadLayerID(ctx, fileID, metadata.WithTx(tx))
+	versionedLayerID, headVersionTag, err := mgr.resolveHeadLayerID(ctx, meta, fileID)
 	if err != nil {
 		mgr.log.Error("Failed to resolve head version", "filename", filename, "error", err)
 		return nil, err
@@ -235,8 +239,8 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 		activeLayerPtr = activeLayer
 	}
 
-	chunks, err := mgr.metaStore.GetAllOverlappingChunks(ctx, tx, fileID, [2]uint64{offset, offset + size},
-		activeLayerPtr, metadata.WithVersionedLayerID(versionedLayerID))
+	chunks, err := meta.VisibleChunks(ctx, fileID, versionedLayerID, [2]uint64{offset, offset + size},
+		activeLayerPtr)
 	if err != nil {
 		mgr.log.Error("Failed to get overlapping chunks", "error", err)
 		return nil, err
@@ -319,7 +323,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error) {
 	mgr.log.Debug("Inserting new file into metadata store", "name", name)
 
-	fileID, err := mgr.metaStore.InsertFile(ctx, name)
+	fileID, err := mgr.queries.InsertFile(ctx, name)
 	if err != nil {
 		mgr.log.Error("Failed to insert new file", "name", name, "error", err)
 		return 0, err
@@ -367,7 +371,9 @@ func (mgr *Manager) Clone(ctx context.Context, source, target, version string) e
 		}
 	}()
 
-	sourceID, err := mgr.metaStore.GetFileIDByName(ctx, source, metadata.WithTx(tx))
+	meta := mgr.metaStore.WithTx(tx)
+
+	sourceID, err := meta.GetFileIDByName(ctx, source)
 	if err != nil {
 		if errors.Is(err, types.ErrNotFound) {
 			return fmt.Errorf("source file %q not found", source)
@@ -376,7 +382,7 @@ func (mgr *Manager) Clone(ctx context.Context, source, target, version string) e
 		return fmt.Errorf("failed to get source file ID: %w", err)
 	}
 
-	versionID, err := mgr.metaStore.GetVersionIDByFileAndTag(ctx, tx, sourceID, version)
+	versionID, err := meta.GetVersionIDByFileAndTag(ctx, sourceID, version)
 	if err != nil {
 		if errors.Is(err, types.ErrNotFound) {
 			return fmt.Errorf("version %q not found for file %s", version, source)
@@ -385,7 +391,7 @@ func (mgr *Manager) Clone(ctx context.Context, source, target, version string) e
 		return fmt.Errorf("failed to resolve version %q: %w", version, err)
 	}
 
-	layerID, err := mgr.metaStore.GetLayerIDByFileAndVersionID(ctx, sourceID, versionID, metadata.WithTx(tx))
+	layerID, err := meta.GetLayerIDByFileAndVersionID(ctx, sourceID, versionID)
 	if err != nil {
 		if errors.Is(err, types.ErrNotFound) {
 			return fmt.Errorf("version %q not found for file %s", version, source)
@@ -394,7 +400,7 @@ func (mgr *Manager) Clone(ctx context.Context, source, target, version string) e
 		return fmt.Errorf("failed to resolve snapshot layer for version %q: %w", version, err)
 	}
 
-	targetID, err := mgr.metaStore.InsertFileTx(ctx, tx, target)
+	targetID, err := mgr.queries.WithTx(tx).InsertFile(ctx, target)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return fmt.Errorf("target file %q already exists", target)
@@ -403,7 +409,7 @@ func (mgr *Manager) Clone(ctx context.Context, source, target, version string) e
 		return fmt.Errorf("failed to create target file %q: %w", target, err)
 	}
 
-	if err := mgr.metaStore.CopyFileSnapshotLayers(ctx, tx, targetID, sourceID, layerID); err != nil {
+	if err := meta.CopyFileSnapshotLayers(ctx, targetID, sourceID, layerID); err != nil {
 		mgr.log.Error("Failed to copy snapshot layers to clone", "source", source, "target", target, "error", err)
 		return fmt.Errorf("failed to copy snapshot layers: %w", err)
 	}
@@ -423,10 +429,12 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pqErr) && pqErr.Code == "23505"
 }
 
-// resolveHeadLayerID returns the head's snapshot layer ID and version tag.
+// resolveHeadLayerID returns the head's snapshot layer ID and version tag,
+// resolving the head against the given store — the pool-backed store, or a
+// WithTx-bound copy to resolve inside the caller's transaction.
 // A zero layer ID means no head is set.
-func (mgr *Manager) resolveHeadLayerID(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) (uint64, string, error) {
-	headVersionID, headVersionTag, err := mgr.metaStore.GetHeadVersion(ctx, fileID, opts...)
+func (mgr *Manager) resolveHeadLayerID(ctx context.Context, meta *metadata.MetadataStore, fileID uint64) (uint64, string, error) {
+	headVersionID, headVersionTag, err := meta.GetHeadVersion(ctx, fileID)
 	if err != nil {
 		if err == types.ErrNotFound {
 			return 0, "", nil
@@ -434,7 +442,7 @@ func (mgr *Manager) resolveHeadLayerID(ctx context.Context, fileID uint64, opts 
 		return 0, "", fmt.Errorf("failed to check head version: %w", err)
 	}
 
-	layerID, err := mgr.metaStore.GetLayerIDByFileAndVersionID(ctx, fileID, headVersionID, opts...)
+	layerID, err := meta.GetLayerIDByFileAndVersionID(ctx, fileID, headVersionID)
 	if err != nil {
 		return 0, "", fmt.Errorf("failed to fetch layer for head version: %w", err)
 	}
@@ -532,12 +540,12 @@ func (mgr *Manager) snapshotCandidate(fileID uint64, filename, tag string, fromW
 
 // GetAllFiles returns a list of all files in the database
 func (mgr *Manager) GetAllFiles(ctx context.Context) ([]sqlc.File, error) {
-	return mgr.metaStore.GetAllFiles(ctx)
+	return mgr.queries.GetAllFiles(ctx)
 }
 
 // LoadLayersByFileID delegates to the metadata store
-func (mgr *Manager) LoadLayersByFileID(ctx context.Context, fileID uint64, opts ...metadata.QueryOpt) ([]*metadata.Layer, error) {
-	return mgr.metaStore.LoadLayersByFileID(ctx, fileID, opts...)
+func (mgr *Manager) LoadLayersByFileID(ctx context.Context, fileID uint64) ([]*metadata.Layer, error) {
+	return mgr.metaStore.LoadLayersByFileID(ctx, fileID)
 }
 
 // getChunkData retrieves chunk data from the object store using range requests
@@ -590,21 +598,23 @@ func (mgr *Manager) SetHead(ctx context.Context, filename string, version string
 		}
 	}()
 
+	meta := mgr.metaStore.WithTx(tx)
+
 	// Get the file ID
-	fileID, err := mgr.metaStore.GetFileIDByName(ctx, filename, metadata.WithTx(tx))
+	fileID, err := meta.GetFileIDByName(ctx, filename)
 	if err != nil {
 		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
-	versionID, err := mgr.metaStore.GetVersionIDByFileAndTag(ctx, tx, fileID, version)
+	versionID, err := meta.GetVersionIDByFileAndTag(ctx, fileID, version)
 	if err != nil {
 		mgr.log.Error("Failed to resolve version tag", "version", version, "error", err)
 		return fmt.Errorf("failed to resolve version tag %q: %w", version, err)
 	}
 
 	// Set the head
-	err = mgr.metaStore.SetHead(ctx, fileID, versionID, metadata.WithTx(tx))
+	err = meta.SetHead(ctx, fileID, versionID)
 	if err != nil {
 		mgr.log.Error("Failed to set head", "filename", filename, "version", version, "error", err)
 		return fmt.Errorf("failed to set head: %w", err)

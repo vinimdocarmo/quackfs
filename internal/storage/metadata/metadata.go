@@ -46,6 +46,9 @@ type Layer struct {
 	ObjectKey string
 }
 
+// MetadataStore reads and writes the filesystem's metadata. Methods run
+// against the pool the store was created with, or — on a copy returned by
+// WithTx — inside that transaction.
 type MetadataStore struct {
 	queries *sqlc.Queries
 }
@@ -56,35 +59,18 @@ func NewMetadataStore(db *sql.DB) *MetadataStore {
 	}
 }
 
-type QueryOpt func(*QueryOpts)
-
-type QueryOpts struct {
-	tx *sql.Tx
-}
-
-func WithTx(tx *sql.Tx) QueryOpt {
-	return func(opts *QueryOpts) {
-		opts.tx = tx
+// WithTx returns a copy of the store bound to tx: every method the copy
+// runs executes inside the transaction. Like sqlc's WithTx, the copy is
+// meant to live within a single transaction's lexical scope; the receiver
+// is left untouched and keeps using the pool.
+func (ms *MetadataStore) WithTx(tx *sql.Tx) *MetadataStore {
+	return &MetadataStore{
+		queries: ms.queries.WithTx(tx),
 	}
 }
 
-func (ms *MetadataStore) GetFileIDByName(ctx context.Context, name string, opts ...QueryOpt) (uint64, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var fileID uint64
-	var err error
-
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	fileID, err = queries.GetFileIDByName(ctx, name)
-
+func (ms *MetadataStore) GetFileIDByName(ctx context.Context, name string) (uint64, error) {
+	fileID, err := ms.queries.GetFileIDByName(ctx, name)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0, types.ErrNotFound
@@ -93,28 +79,6 @@ func (ms *MetadataStore) GetFileIDByName(ctx context.Context, name string, opts 
 	}
 
 	return fileID, nil
-}
-
-func (ms *MetadataStore) InsertFile(ctx context.Context, name string) (uint64, error) {
-	fileID, err := ms.queries.InsertFile(ctx, name)
-	if err != nil {
-		return 0, err
-	}
-
-	return fileID, nil
-}
-
-func (ms *MetadataStore) InsertFileTx(ctx context.Context, tx *sql.Tx, name string) (uint64, error) {
-	fileID, err := ms.queries.WithTx(tx).InsertFile(ctx, name)
-	if err != nil {
-		return 0, err
-	}
-
-	return fileID, nil
-}
-
-func (ms *MetadataStore) GetAllFiles(ctx context.Context) ([]sqlc.File, error) {
-	return ms.queries.GetAllFiles(ctx)
 }
 
 // CalcSizeOf calculates the total byte size of the DuckDB database file.
@@ -137,14 +101,7 @@ func (ms *MetadataStore) CalcSizeOf(ctx context.Context, fileID, versionedLayerI
 	return uint64(fileSize), nil
 }
 
-func (ms *MetadataStore) InsertChunk(ctx context.Context, layerID uint64, c Chunk, opts ...QueryOpt) error {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var err error
-
+func (ms *MetadataStore) InsertChunk(ctx context.Context, layerID uint64, c Chunk) error {
 	layerRange := types.Range(c.LayerRange)
 	fileRange := types.Range(c.FileRange)
 
@@ -154,13 +111,7 @@ func (ms *MetadataStore) InsertChunk(ctx context.Context, layerID uint64, c Chun
 		FileRange:       fileRange,
 	}
 
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	err = queries.InsertChunk(ctx, params)
+	err := ms.queries.InsertChunk(ctx, params)
 	if err != nil {
 		return fmt.Errorf("failed to insert chunk: %w", err)
 	}
@@ -168,22 +119,8 @@ func (ms *MetadataStore) InsertChunk(ctx context.Context, layerID uint64, c Chun
 	return nil
 }
 
-func (ms *MetadataStore) LoadLayersByFileID(ctx context.Context, fileID uint64, opts ...QueryOpt) ([]*Layer, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var rows []sqlc.GetLayersByFileIDRow
-	var err error
-
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	rows, err = queries.GetLayersByFileID(ctx, fileID)
+func (ms *MetadataStore) LoadLayersByFileID(ctx context.Context, fileID uint64) ([]*Layer, error) {
+	rows, err := ms.queries.GetLayersByFileID(ctx, fileID)
 	if err != nil {
 		return nil, err
 	}
@@ -204,17 +141,16 @@ func (ms *MetadataStore) LoadLayersByFileID(ctx context.Context, fileID uint64, 
 	return layers, nil
 }
 
-func (ms *MetadataStore) InsertVersion(ctx context.Context, tx *sql.Tx, version string) (uint64, error) {
-	queries := ms.queries.WithTx(tx)
-	versionID, err := queries.InsertVersion(ctx, version)
+func (ms *MetadataStore) InsertVersion(ctx context.Context, version string) (uint64, error) {
+	versionID, err := ms.queries.InsertVersion(ctx, version)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert new version: %w", err)
 	}
 	return versionID, nil
 }
 
-func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, versionID uint64, objectKey string) (uint64, error) {
-	layerID, err := ms.queries.WithTx(tx).InsertLayer(ctx, sqlc.InsertLayerParams{
+func (ms *MetadataStore) InsertLayer(ctx context.Context, versionID uint64, objectKey string) (uint64, error) {
+	layerID, err := ms.queries.InsertLayer(ctx, sqlc.InsertLayerParams{
 		VersionID: versionID,
 		ObjectKey: objectKey,
 	})
@@ -230,8 +166,8 @@ type CheckpointUploadKey struct {
 	Digest     [sha256.Size]byte
 }
 
-func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, key CheckpointUploadKey) (uuid.UUID, error) {
-	uploadID, err := ms.queries.WithTx(tx).FindCheckpointUploadReservation(ctx, sqlc.FindCheckpointUploadReservationParams{
+func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, key CheckpointUploadKey) (uuid.UUID, error) {
+	uploadID, err := ms.queries.FindCheckpointUploadReservation(ctx, sqlc.FindCheckpointUploadReservationParams{
 		FileID:          int64(key.FileID),
 		RequestKey:      key.RequestKey,
 		CandidateSha256: key.Digest[:],
@@ -242,8 +178,8 @@ func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, tx
 	return uploadID, err
 }
 
-func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, tx *sql.Tx, key CheckpointUploadKey) error {
-	return ms.queries.WithTx(tx).ReserveCheckpointUpload(ctx, sqlc.ReserveCheckpointUploadParams{
+func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, key CheckpointUploadKey) error {
+	return ms.queries.ReserveCheckpointUpload(ctx, sqlc.ReserveCheckpointUploadParams{
 		UploadID:        uuid.New(),
 		FileID:          int64(key.FileID),
 		RequestKey:      key.RequestKey,
@@ -251,20 +187,20 @@ func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, tx *sql.Tx
 	})
 }
 
-func (ms *MetadataStore) DeleteCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, uploadID uuid.UUID) error {
-	return ms.queries.WithTx(tx).DeleteCheckpointUploadReservation(ctx, uploadID)
+func (ms *MetadataStore) DeleteCheckpointUploadReservation(ctx context.Context, uploadID uuid.UUID) error {
+	return ms.queries.DeleteCheckpointUploadReservation(ctx, uploadID)
 }
 
-func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, tx *sql.Tx, fileID uint64) error {
-	err := ms.queries.WithTx(tx).LockFileForCheckpoint(ctx, int64(fileID))
+func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, fileID uint64) error {
+	err := ms.queries.LockFileForCheckpoint(ctx, int64(fileID))
 	if err != nil {
 		return fmt.Errorf("failed to lock file for checkpoint: %w", err)
 	}
 	return nil
 }
 
-func (ms *MetadataStore) AttachLayerToFile(ctx context.Context, tx *sql.Tx, fileID uint64, layerID uint64) error {
-	err := ms.queries.WithTx(tx).AttachLayerToFile(ctx, sqlc.AttachLayerToFileParams{
+func (ms *MetadataStore) AttachLayerToFile(ctx context.Context, fileID uint64, layerID uint64) error {
+	err := ms.queries.AttachLayerToFile(ctx, sqlc.AttachLayerToFileParams{
 		FileID:          fileID,
 		SnapshotLayerID: layerID,
 	})
@@ -274,8 +210,8 @@ func (ms *MetadataStore) AttachLayerToFile(ctx context.Context, tx *sql.Tx, file
 	return nil
 }
 
-func (ms *MetadataStore) CopyFileSnapshotLayers(ctx context.Context, tx *sql.Tx, targetFileID, sourceFileID, upToLayerID uint64) error {
-	err := ms.queries.WithTx(tx).CopyFileSnapshotLayers(ctx, sqlc.CopyFileSnapshotLayersParams{
+func (ms *MetadataStore) CopyFileSnapshotLayers(ctx context.Context, targetFileID, sourceFileID, upToLayerID uint64) error {
+	err := ms.queries.CopyFileSnapshotLayers(ctx, sqlc.CopyFileSnapshotLayersParams{
 		TargetFileID: int64(targetFileID),
 		SourceFileID: int64(sourceFileID),
 		UpToLayerID:  int64(upToLayerID),
@@ -286,8 +222,8 @@ func (ms *MetadataStore) CopyFileSnapshotLayers(ctx context.Context, tx *sql.Tx,
 	return nil
 }
 
-func (ms *MetadataStore) GetVersionIDByFileAndTag(ctx context.Context, tx *sql.Tx, fileID uint64, tag string) (uint64, error) {
-	versionID, err := ms.queries.WithTx(tx).GetVersionIDByFileAndTag(ctx, sqlc.GetVersionIDByFileAndTagParams{
+func (ms *MetadataStore) GetVersionIDByFileAndTag(ctx context.Context, fileID uint64, tag string) (uint64, error) {
+	versionID, err := ms.queries.GetVersionIDByFileAndTag(ctx, sqlc.GetVersionIDByFileAndTagParams{
 		FileID: fileID,
 		Tag:    tag,
 	})
@@ -313,18 +249,8 @@ func (ms *MetadataStore) GetObjectKey(ctx context.Context, layerID uint64) (stri
 
 // GetLayerIDByFileAndVersionID resolves the snapshot layer attached to a file
 // for the given version without loading the layer's chunks.
-func (ms *MetadataStore) GetLayerIDByFileAndVersionID(ctx context.Context, fileID, versionID uint64, opts ...QueryOpt) (uint64, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	queries := ms.queries
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	layerID, err := queries.GetLayerIDByFileAndVersionID(ctx, sqlc.GetLayerIDByFileAndVersionIDParams{
+func (ms *MetadataStore) GetLayerIDByFileAndVersionID(ctx context.Context, fileID, versionID uint64) (uint64, error) {
+	layerID, err := ms.queries.GetLayerIDByFileAndVersionID(ctx, sqlc.GetLayerIDByFileAndVersionIDParams{
 		FileID:    fileID,
 		VersionID: versionID,
 	})
@@ -373,37 +299,16 @@ func toChunk(layerID uint64, layerRange types.Range, fileRange types.Range, flus
 	}
 }
 
-type ChunkQueryOpt func(*ChunkQueryOpts)
-
-type ChunkQueryOpts struct {
-	versionedLayerID uint64
-}
-
-// WithVersionedLayerID specifies a versioned layer ID to filter chunks by
-// if 0 the value is ignored
-func WithVersionedLayerID(id uint64) ChunkQueryOpt {
-	return func(opts *ChunkQueryOpts) {
-		opts.versionedLayerID = id
-	}
-}
-
 // getOverlappingChunks retrieves chunks that overlap with a specific range for a file
-func (ms *MetadataStore) getOverlappingChunks(ctx context.Context, tx *sql.Tx, fileID uint64, offsetRange [2]uint64, opts ...ChunkQueryOpt) ([]Chunk, error) {
-	options := ChunkQueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	queries := ms.queries.WithTx(tx)
-
+func (ms *MetadataStore) getOverlappingChunks(ctx context.Context, fileID uint64, offsetRange [2]uint64, versionedLayerID uint64) ([]Chunk, error) {
 	var chunks []Chunk
 
 	params := sqlc.GetOverlappingChunksWithVersionParams{
-		VersionedLayerID: int64(options.versionedLayerID),
+		VersionedLayerID: int64(versionedLayerID),
 		FileID:           fileID,
 		Range:            types.Range(offsetRange),
 	}
-	rows, err := queries.GetOverlappingChunksWithVersion(ctx, params)
+	rows, err := ms.queries.GetOverlappingChunksWithVersion(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query chunks with version: %w", err)
 	}
@@ -416,20 +321,18 @@ func (ms *MetadataStore) getOverlappingChunks(ctx context.Context, tx *sql.Tx, f
 	return chunks, nil
 }
 
-func (ms *MetadataStore) GetAllOverlappingChunks(ctx context.Context, tx *sql.Tx, fileID uint64, offsetRange [2]uint64, activeLayer *Layer, opts ...ChunkQueryOpt) ([]Chunk, error) {
-	options := ChunkQueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	chunks, err := ms.getOverlappingChunks(ctx, tx, fileID, offsetRange, opts...)
+// VisibleChunks returns the chunks that make up a file's visible contents in
+// the requested range: all chunks in Snapshot Layers up to and including
+// upToLayerID. An upToLayerID of 0 means unversioned — every snapshot layer
+// is visible, plus the Active Layer's chunks; a non-zero upToLayerID bounds
+// the read to that layer and excludes the Active Layer.
+func (ms *MetadataStore) VisibleChunks(ctx context.Context, fileID uint64, upToLayerID uint64, offsetRange [2]uint64, activeLayer *Layer) ([]Chunk, error) {
+	chunks, err := ms.getOverlappingChunks(ctx, fileID, offsetRange, upToLayerID)
 	if err != nil {
 		return nil, err
 	}
 
-	hasVersion := options.versionedLayerID > 0
-
-	if activeLayer != nil && !hasVersion {
+	if activeLayer != nil && upToLayerID == 0 {
 		for _, chunk := range activeLayer.Chunks {
 			if RangesOverlap(chunk.FileRange, offsetRange) {
 				chunks = append(chunks, chunk)
@@ -441,20 +344,8 @@ func (ms *MetadataStore) GetAllOverlappingChunks(ctx context.Context, tx *sql.Tx
 }
 
 // SetHead sets the head pointer for a file to a specific version
-func (ms *MetadataStore) SetHead(ctx context.Context, fileID uint64, versionID uint64, opts ...QueryOpt) error {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var err error
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	err = queries.SetHead(ctx, sqlc.SetHeadParams{
+func (ms *MetadataStore) SetHead(ctx context.Context, fileID uint64, versionID uint64) error {
+	err := ms.queries.SetHead(ctx, sqlc.SetHeadParams{
 		FileID:    fileID,
 		VersionID: versionID,
 	})
@@ -465,22 +356,8 @@ func (ms *MetadataStore) SetHead(ctx context.Context, fileID uint64, versionID u
 }
 
 // GetHeadVersion gets the current version the file head is pointing to
-func (ms *MetadataStore) GetHeadVersion(ctx context.Context, fileID uint64, opts ...QueryOpt) (uint64, string, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var version sqlc.GetHeadVersionRow
-	var err error
-
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	version, err = queries.GetHeadVersion(ctx, fileID)
+func (ms *MetadataStore) GetHeadVersion(ctx context.Context, fileID uint64) (uint64, string, error) {
+	version, err := ms.queries.GetHeadVersion(ctx, fileID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0, "", types.ErrNotFound
@@ -491,20 +368,8 @@ func (ms *MetadataStore) GetHeadVersion(ctx context.Context, fileID uint64, opts
 }
 
 // DeleteHead removes the head pointer for a file
-func (ms *MetadataStore) DeleteHead(ctx context.Context, fileID uint64, opts ...QueryOpt) error {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var err error
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	err = queries.DeleteHead(ctx, fileID)
+func (ms *MetadataStore) DeleteHead(ctx context.Context, fileID uint64) error {
+	err := ms.queries.DeleteHead(ctx, fileID)
 	if err != nil {
 		return fmt.Errorf("failed to delete head: %w", err)
 	}
@@ -521,22 +386,8 @@ func (ms *MetadataStore) GetAllHeads(ctx context.Context) ([]sqlc.GetAllHeadsRow
 }
 
 // GetFileVersions returns all versions for a specific file ID
-func (ms *MetadataStore) GetFileVersions(ctx context.Context, fileID uint64, opts ...QueryOpt) ([]sqlc.Version, error) {
-	options := QueryOpts{}
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	var versions []sqlc.Version
-	var err error
-
-	queries := ms.queries
-
-	if options.tx != nil {
-		queries = ms.queries.WithTx(options.tx)
-	}
-
-	versions, err = queries.GetFileVersions(ctx, fileID)
+func (ms *MetadataStore) GetFileVersions(ctx context.Context, fileID uint64) ([]sqlc.Version, error) {
+	versions, err := ms.queries.GetFileVersions(ctx, fileID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get file versions: %w", err)
 	}

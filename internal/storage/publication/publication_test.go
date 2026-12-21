@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 	"github.com/vinimdocarmo/quackfs/internal/storage/metadata"
@@ -42,9 +43,9 @@ func setup(t *testing.T) (*sql.DB, *metadata.MetadataStore) {
 	return db, metadata.NewMetadataStore(db)
 }
 
-func insertFile(t *testing.T, metaStore *metadata.MetadataStore, name string) uint64 {
+func insertFile(t *testing.T, db *sql.DB, name string) uint64 {
 	t.Helper()
-	fileID, err := metaStore.InsertFile(context.Background(), name)
+	fileID, err := sqlc.New(db).InsertFile(context.Background(), name)
 	require.NoError(t, err)
 	return fileID
 }
@@ -174,7 +175,7 @@ func TestPublishReservesThenPublishesAcrossTwoTransactions(t *testing.T) {
 	pub := publication.New(committer, metaStore, store, logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "happy_path.duckdb")
+	fileID := insertFile(t, db, "happy_path.duckdb")
 
 	published, err := pub.Publish(ctx, candidateFor(fileID, "v1", "first", false))
 	require.NoError(t, err)
@@ -183,11 +184,11 @@ func TestPublishReservesThenPublishesAcrossTwoTransactions(t *testing.T) {
 	require.NotZero(t, published.LayerID)
 	require.Equal(t, 2, committer.begins, "the protocol runs in a reservation transaction followed by a publication transaction")
 
-	versionID, err := metaStore.GetVersionIDByFileAndTag(ctx, queryTx(t, db), fileID, "v1")
+	versionID, err := metaStore.WithTx(queryTx(t, db)).GetVersionIDByFileAndTag(ctx, fileID, "v1")
 	require.NoError(t, err)
 	require.Equal(t, published.VersionID, versionID)
 
-	layerID, err := metaStore.GetLayerIDByFileAndVersionID(ctx, fileID, published.VersionID, metadata.WithTx(queryTx(t, db)))
+	layerID, err := metaStore.WithTx(queryTx(t, db)).GetLayerIDByFileAndVersionID(ctx, fileID, published.VersionID)
 	require.NoError(t, err)
 	require.Equal(t, published.LayerID, layerID)
 
@@ -225,7 +226,7 @@ func TestPublishRetryAfterReplacementReusesReservation(t *testing.T) {
 	b := publication.New(real, metaStore, store, logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "retry_after_replacement.duckdb")
+	fileID := insertFile(t, db, "retry_after_replacement.duckdb")
 
 	candidateV1 := candidateFor(fileID, "v1", "first", false)
 	_, err := a.Publish(ctx, candidateV1)
@@ -268,7 +269,7 @@ func TestReconcileConfirmsLostReplyCommit(t *testing.T) {
 	pub := publication.New(failing, metaStore, store, logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "lost_reply.duckdb")
+	fileID := insertFile(t, db, "lost_reply.duckdb")
 
 	// A first publication succeeds normally: commits #1 (reservation) and
 	// #2 (publication).
@@ -283,7 +284,7 @@ func TestReconcileConfirmsLostReplyCommit(t *testing.T) {
 	require.True(t, pub.HasUncertainCommit(fileID), "the lost reply left an uncertain commit")
 
 	// PostgreSQL committed before the reply was lost.
-	landedVersionID, err := metaStore.GetVersionIDByFileAndTag(ctx, queryTx(t, db), fileID, "v2")
+	landedVersionID, err := metaStore.WithTx(queryTx(t, db)).GetVersionIDByFileAndTag(ctx, fileID, "v2")
 	require.NoError(t, err)
 
 	// Retrying the same request reconciles the uncertain commit inside
@@ -329,7 +330,7 @@ func TestPublishAfterReconciledUncertainCommitRepublishesUnderNewTag(t *testing.
 	pub := publication.New(failing, metaStore, store, logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "republish_after_reconcile.duckdb")
+	fileID := insertFile(t, db, "republish_after_reconcile.duckdb")
 
 	// Tag A's publication commits for real, but the reply is lost.
 	failing.loseReplyOn = 2
@@ -360,7 +361,7 @@ func TestPublishRejectsHeadPinnedFile(t *testing.T) {
 	pub := publication.New(publication.NewDBCommitter(db), metaStore, newMemObjectStore(), logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "head_pinned.duckdb")
+	fileID := insertFile(t, db, "head_pinned.duckdb")
 
 	published, err := pub.Publish(ctx, candidateFor(fileID, "v1", "first", false))
 	require.NoError(t, err)
@@ -382,7 +383,7 @@ func TestPublishRejectsDuplicateTag(t *testing.T) {
 	pub := publication.New(publication.NewDBCommitter(db), metaStore, newMemObjectStore(), logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "duplicate_tag.duckdb")
+	fileID := insertFile(t, db, "duplicate_tag.duckdb")
 
 	_, err := pub.Publish(ctx, candidateFor(fileID, "v1", "first", false))
 	require.NoError(t, err)
@@ -409,7 +410,7 @@ func TestCandidateDigestIdentifiesReservationReuse(t *testing.T) {
 	restarted := publication.New(real, metaStore, store, logger.New(os.Stderr))
 
 	ctx := context.Background()
-	fileID := insertFile(t, metaStore, "digest_identity.duckdb")
+	fileID := insertFile(t, db, "digest_identity.duckdb")
 
 	walCandidate := func(data string) publication.Candidate {
 		return candidateFor(fileID, uuid.NewString(), data, true)
