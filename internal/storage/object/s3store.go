@@ -3,12 +3,16 @@ package objectstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 type S3Store struct {
@@ -23,19 +27,35 @@ func NewS3(client *s3.Client, bucketName string) *S3Store {
 	}
 }
 
+// PutObject creates an immutable object. All writes for a key must use the same data.
 func (s *S3Store) PutObject(ctx context.Context, key string, data []byte) error {
-	r := bytes.NewReader(data)
 	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:            aws.String(s.bucketName),
 		Key:               aws.String(key),
-		Body:              r,
+		Body:              bytes.NewReader(data),
 		ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
+		IfNoneMatch:       aws.String("*"),
 	})
-	if err != nil {
-		return fmt.Errorf("failed to upload data to S3: %w", err)
+	if err == nil {
+		return nil
 	}
 
-	return nil
+	var responseErr *smithyhttp.ResponseError
+	var apiErr smithy.APIError
+	if errors.As(err, &responseErr) && responseErr.HTTPStatusCode() == http.StatusPreconditionFailed &&
+		errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+		return nil
+	}
+
+	if ctx.Err() == nil {
+		if _, headErr := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(s.bucketName),
+			Key:    aws.String(key),
+		}); headErr == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("failed to upload data to S3: %w", err)
 }
 
 func (s *S3Store) GetObject(ctx context.Context, key string, dataRange [2]uint64) ([]byte, error) {

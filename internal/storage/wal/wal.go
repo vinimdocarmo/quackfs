@@ -10,13 +10,12 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/google/uuid"
 )
 
 // DBCheckpointer is an interface that defines the methods needed by WALManager
 // to checkpoint a database file
 type DBCheckpointer interface {
-	Checkpoint(ctx context.Context, filename string, version string) error
+	CheckpointWAL(ctx context.Context, filename string) error
 }
 
 // WALManager handles operations for DuckDB WAL (Write-Ahead Log) files.
@@ -227,9 +226,8 @@ func (wm *WALManager) Remove(ctx context.Context, filename string) error {
 	}
 
 	dbFilename := wm.GetDBFilename(filename)
-	checkpointID := uuid.New().String()
 
-	if err := wm.mgr.Checkpoint(ctx, dbFilename, checkpointID); err != nil {
+	if err := wm.mgr.CheckpointWAL(ctx, dbFilename); err != nil {
 		wm.log.Error("Failed to checkpoint database", "dbFilename", dbFilename, "error", err)
 		return fmt.Errorf("failed to checkpoint database: %w", err)
 	}

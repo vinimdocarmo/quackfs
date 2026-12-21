@@ -17,18 +17,11 @@ ORDER BY
     snapshot_layers.id ASC;
 
 -- name: InsertLayer :one
-WITH allocated AS (
-    SELECT nextval(pg_get_serial_sequence('snapshot_layers', 'id')) AS id
-)
 INSERT INTO
-    snapshot_layers (id, version_id, object_key)
-SELECT
-    allocated.id,
-    $1,
-    'layers/' || allocated.id::TEXT
-FROM
-    allocated
-RETURNING id, object_key;
+    snapshot_layers (version_id, object_key)
+VALUES
+    ($1, $2)
+RETURNING id;
 
 -- name: AttachLayerToFile :exec
 INSERT INTO

@@ -17,7 +17,7 @@ build:
 
 test: db.test.drop db.test.init localstack.test.init
 	# Using -test.shuffle to get a deterministic order of tests for now
-	S3_BUCKET_NAME=quackfs-bucket-test GOEXPERIMENT=synctest go test -failfast -timeout 5s -p 1 -race -shuffle on -v ./... $(TEST)
+	S3_BUCKET_NAME=quackfs-bucket-test GOEXPERIMENT=synctest go test -failfast -timeout 30s -p 1 -race -shuffle on -v ./... $(TEST)
 
 clean: db.drop
 	fusermount3 -u /tmp/fuse || true

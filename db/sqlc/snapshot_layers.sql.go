@@ -146,28 +146,21 @@ func (q *Queries) GetObjectKey(ctx context.Context, id uint64) (string, error) {
 }
 
 const insertLayer = `-- name: InsertLayer :one
-WITH allocated AS (
-    SELECT nextval(pg_get_serial_sequence('snapshot_layers', 'id')) AS id
-)
 INSERT INTO
-    snapshot_layers (id, version_id, object_key)
-SELECT
-    allocated.id,
-    $1,
-    'layers/' || allocated.id::TEXT
-FROM
-    allocated
-RETURNING id, object_key
+    snapshot_layers (version_id, object_key)
+VALUES
+    ($1, $2)
+RETURNING id
 `
 
-type InsertLayerRow struct {
-	ID        uint64 `json:"id"`
+type InsertLayerParams struct {
+	VersionID uint64 `json:"versionId"`
 	ObjectKey string `json:"objectKey"`
 }
 
-func (q *Queries) InsertLayer(ctx context.Context, versionID uint64) (InsertLayerRow, error) {
-	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, versionID)
-	var i InsertLayerRow
-	err := row.Scan(&i.ID, &i.ObjectKey)
-	return i, err
+func (q *Queries) InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error) {
+	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.VersionID, arg.ObjectKey)
+	var id uint64
+	err := row.Scan(&id)
+	return id, err
 }
