@@ -41,12 +41,11 @@ func TestWriteBeyondFileSize(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create a FUSE file instance
-	file := &File{
+	file := &dbFile{
 		name:     filename,
 		created:  time.Now(),
 		modified: time.Now(),
 		accessed: time.Now(),
-		fileSize: uint64(len(initialContent)),
 		sm:       sm,
 		log:      log,
 	}
@@ -336,13 +335,13 @@ func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Man
 func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {
 	log := logger.New(os.Stderr)
 
-	dbFile := &File{name: "test.duckdb", log: log}
+	dbFile := &dbFile{name: "test.duckdb", log: log}
 	dbResp := &fuse.OpenResponse{}
 	_, err := dbFile.Open(context.Background(), &fuse.OpenRequest{}, dbResp)
 	require.NoError(t, err)
 	require.NotZero(t, dbResp.Flags&fuse.OpenDirectIO, "database files should bypass the kernel page cache")
 
-	walFile := &File{name: "test.duckdb.wal", log: log}
+	walFile := &walFile{name: "test.duckdb.wal", log: log}
 	walResp := &fuse.OpenResponse{}
 	_, err = walFile.Open(context.Background(), &fuse.OpenRequest{}, walResp)
 	require.NoError(t, err)
@@ -410,7 +409,7 @@ func TestWriteToHeadPinnedFileReturnsEROFS(t *testing.T) {
 	require.NoError(t, sm.Checkpoint(ctx, filename, "v1"))
 	require.NoError(t, sm.SetHead(ctx, filename, "v1"))
 
-	file := &File{
+	file := &dbFile{
 		name:     filename,
 		created:  time.Now(),
 		modified: time.Now(),
