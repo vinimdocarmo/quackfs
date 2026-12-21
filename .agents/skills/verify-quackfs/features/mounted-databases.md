@@ -16,17 +16,19 @@ Open `<mount>/items.duckdb` in DuckDB, write SQL, then run `CHECKPOINT;`. Reopen
 
 Preconditions: `qfs doctor` succeeds; `items.duckdb`, `empty.duckdb`, `notes.txt`, and `.hidden.duckdb` are absent from this run's mount.
 
-**Create and reopen.** The read-only query returns `1,100` and `2,200`.
+**Create and reopen.** The log shows one committed version. The read-only query returns `1,100` and `2,200`.
 
 ```bash
 qfs capture mounted-databases cli create -- 'duckdb "$QUACKFS_MOUNT_DIR/items.duckdb" -c "PRAGMA disable_checkpoint_on_shutdown; CREATE TABLE items (id INTEGER, amount INTEGER); INSERT INTO items VALUES (1, 100), (2, 200); CHECKPOINT;"'
+qfs capture mounted-databases cli log-initial -- 'op log -file items.duckdb -plain'
 qfs capture mounted-databases duckdb read-initial -- 'duckdb -readonly -csv -noheader "$QUACKFS_MOUNT_DIR/items.duckdb" -c "SELECT id, amount FROM items ORDER BY id;"'
 ```
 
-**Add a row and reopen.** The second query also returns `3,300`; keep both reads.
+**Add a row and reopen.** The log shows two committed versions. The second query also returns `3,300`.
 
 ```bash
 qfs capture mounted-databases cli insert -- 'duckdb "$QUACKFS_MOUNT_DIR/items.duckdb" -c "PRAGMA disable_checkpoint_on_shutdown; INSERT INTO items VALUES (3, 300); CHECKPOINT;"'
+qfs capture mounted-databases cli log-after-insert -- 'op log -file items.duckdb -plain'
 qfs capture mounted-databases duckdb read-after-insert -- 'duckdb -readonly -csv -noheader "$QUACKFS_MOUNT_DIR/items.duckdb" -c "SELECT id, amount FROM items ORDER BY id;"'
 ```
 

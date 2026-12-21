@@ -12,7 +12,7 @@ Fork a writable database from a selected committed version. The clone shares sto
 
 ## How to get to it (user POV)
 
-Checkpoint a DuckDB database and use `op log -file <name> -plain` to find the version tag. Run `op clone -source <source> -target <target> -version <tag>`. Open the target in DuckDB on the same mount or inspect its history with `op log`. A source may be pinned using interactive `op log`.
+Checkpoint a DuckDB database and use `op log -file <name> -plain` to find the version tag. Run `op clone -source <source> -target <target> -version <tag>`. Open the target in DuckDB on the same mount or inspect its history with `op log`. Use [time travel](time-travel.md) to pin the source through `op head set` or interactive `op log`.
 
 ## Driving it with control-quackfs
 
@@ -32,7 +32,7 @@ qfs capture clone-database cli clone-log -- 'op log -file clone.duckdb -plain'
 qfs capture clone-database duckdb clone-read -- 'duckdb -readonly -csv -noheader "$QUACKFS_MOUNT_DIR/clone.duckdb" -c "SELECT id, amount FROM items ORDER BY id;"'
 ```
 
-**Write on both sides, then pin only the clone.** The source reads `1,100`, `3,300`, `4,400`; the clone reads `1,100`, `2,250`, `5,500`. The source has three versions with no head. The clone has two versions with only its inherited UUID pinned, and its pinned read shows `1,100`, `2,200`. Unpin the clone before forking from it.
+**Write on both sides, then pin only the clone.** The source reads `1,100`, `3,300`, `4,400`; the clone reads `1,100`, `2,250`, `5,500`. The source has three versions with no head. The clone has two versions with only its inherited UUID pinned, and its pinned read shows `1,100`, `2,200`. Clear the clone's head to read its latest rows in the next step.
 
 ```bash
 qfs capture clone-database cli write-source -- 'duckdb "$QUACKFS_MOUNT_DIR/source.duckdb" -c "PRAGMA disable_checkpoint_on_shutdown; INSERT INTO items VALUES (4, 400); DELETE FROM items WHERE id = 2; CHECKPOINT;"'
@@ -77,7 +77,7 @@ qfs capture clone-database cli source-unpinned-log -- 'op log -file source.duckd
 **Reject invalid requests.** Each attempt exits `1` with an invalid filename, existing target, missing source, or missing version error. Compare the final mount listing and histories with the baseline immediately before the attempts. No file appears and neither source nor existing clone history or contents change.
 
 ```bash
-qfs capture clone-database mount validation-before -- 'ls -la "$QUACKFS_MOUNT_DIR"'
+qfs capture clone-database mount validation-before -- 'LC_ALL=C ls -1A "$QUACKFS_MOUNT_DIR"'
 qfs capture clone-database cli reject-extension -- 'op clone -source source.duckdb -target notes.txt -version 00000000-0000-0000-0000-000000000000'
 qfs capture clone-database cli reject-hidden -- 'op clone -source source.duckdb -target .hidden.duckdb -version 00000000-0000-0000-0000-000000000000'
 qfs capture clone-database cli reject-separator -- 'op clone -source source.duckdb -target subdir/bad.duckdb -version 00000000-0000-0000-0000-000000000000'
@@ -85,7 +85,7 @@ qfs capture clone-database cli reject-long -- 'printf -v name "%0245d.duckdb" 0;
 qfs capture clone-database cli reject-existing -- 'tag=$(op log -file source.duckdb -plain | grep -E "^[0-9a-f]{8}-" | awk "{print \$1}" | tail -n 1); op clone -source source.duckdb -target clone.duckdb -version "$tag"'
 qfs capture clone-database cli reject-missing-source -- 'op clone -source ghost.duckdb -target ghost-clone.duckdb -version 00000000-0000-0000-0000-000000000000'
 qfs capture clone-database cli reject-missing-version -- 'op clone -source source.duckdb -target bad-version.duckdb -version 00000000-0000-0000-0000-000000000000'
-qfs capture clone-database mount validation-after -- 'ls -la "$QUACKFS_MOUNT_DIR"'
+qfs capture clone-database mount validation-after -- 'LC_ALL=C ls -1A "$QUACKFS_MOUNT_DIR"'
 qfs capture clone-database cli source-after-rejections-log -- 'op log -file source.duckdb -plain'
 qfs capture clone-database cli clone-after-rejections-log -- 'op log -file clone.duckdb -plain'
 qfs capture clone-database duckdb source-after-rejections-read -- 'duckdb -readonly -csv -noheader "$QUACKFS_MOUNT_DIR/source.duckdb" -c "SELECT id, amount FROM items ORDER BY id;"'
