@@ -1,4 +1,5 @@
 .PHONY: build test clean run db.init db.drop db.test.init db.test.drop
+.PHONY: localstack.start localstack.init localstack.test.init localstack.drop
 
 .DEFAULT_GOAL := run
 
@@ -9,6 +10,7 @@ export PGPASSWORD
 # 4.14.0 is the last LocalStack image that starts without LOCALSTACK_AUTH_TOKEN.
 # The next release, 2026.3.0, exits 55 when that token is unset.
 LOCALSTACK_IMAGE := localstack/localstack:4.14.0
+LOCALSTACK_CONTAINER ?= localstack
 
 build:
 	GOEXPERIMENT=synctest go build -o quackfs.exe ./cmd/quackfs
@@ -66,46 +68,42 @@ load:
 	./duckdb.sh
 	duckdb -f ./duckdb.sql /tmp/fuse/db.duckdb
 
-localstack.init:
-	@cid=$$(docker ps -q -f name=localstack | head -n 1); \
+localstack.start:
+	@set -e; \
+	cid=$$(docker inspect --type container --format '{{.Id}}' "$(LOCALSTACK_CONTAINER)" 2>/dev/null) || cid=; \
 	if [ -z "$$cid" ]; then \
 		echo "Starting LocalStack container..."; \
 		docker run \
-			--rm -d --name localstack \
+			--rm -d --name "$(LOCALSTACK_CONTAINER)" \
 			-p 127.0.0.1:4566:4566 \
 			-p 127.0.0.1:4510-4559:4510-4559 \
 			-v /var/run/docker.sock:/var/run/docker.sock \
 			$(LOCALSTACK_IMAGE); \
-		cid=$$(docker ps -q -f name=localstack | head -n 1); \
+	elif [ "$$(docker inspect --format '{{.State.Running}}' "$$cid")" != true ]; then \
+		docker start "$$cid"; \
 	fi; \
-	if ! docker exec $$cid awslocal s3 ls | grep " quackfs-bucket$$" > /dev/null; then \
+	for attempt in $$(seq 1 60); do \
+		if timeout 2 docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 ls >/dev/null 2>&1; then exit 0; fi; \
+		sleep 0.5; \
+	done; \
+	echo "LocalStack did not become ready on localhost:4566" >&2; exit 1
+
+localstack.init: localstack.start
+	@if ! docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 ls | grep " quackfs-bucket$$" > /dev/null; then \
 		echo "Creating quackfs-bucket..."; \
-		docker exec $$cid awslocal s3 mb s3://quackfs-bucket; \
+		docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 mb s3://quackfs-bucket; \
 	else \
 		echo "quackfs-bucket already exists."; \
 	fi
 
-localstack.test.init:
-	@cid=$$(docker ps -q -f name=localstack | head -n 1); \
-	if [ -z "$$cid" ]; then \
-		echo "Starting LocalStack container for tests..."; \
-		docker run \
-			--rm -d --name localstack \
-			-p 127.0.0.1:4566:4566 \
-			-p 127.0.0.1:4510-4559:4510-4559 \
-			-v /var/run/docker.sock:/var/run/docker.sock \
-			$(LOCALSTACK_IMAGE); \
-		cid=$$(docker ps -q -f name=localstack | head -n 1); \
-	else \
-		echo "LocalStack container is already running."; \
-	fi; \
-	if [ -z "$$(docker exec $$cid awslocal s3 ls | grep quackfs-bucket-test)" ]; then \
+localstack.test.init: localstack.start
+	@if [ -z "$$(docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 ls | grep ' quackfs-bucket-test$$')" ]; then \
 		echo "Creating test bucket quackfs-bucket-test..."; \
-		docker exec $$cid awslocal s3 mb s3://quackfs-bucket-test; \
+		docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 mb s3://quackfs-bucket-test; \
 	else \
 		echo "quackfs-bucket-test already exists. Let's clean it."; \
-		docker exec $$cid awslocal s3 rm s3://quackfs-bucket-test --recursive; \
-		docker exec $$cid awslocal s3 mb s3://quackfs-bucket-test; \
+		docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 rm s3://quackfs-bucket-test --recursive; \
+		docker exec "$(LOCALSTACK_CONTAINER)" awslocal s3 mb s3://quackfs-bucket-test; \
 	fi
 
 localstack.drop:

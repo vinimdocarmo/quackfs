@@ -1,0 +1,629 @@
+#!/usr/bin/env bash
+# control-quackfs drives one isolated QuackFS verification instance.
+#
+# Run from the repository root on the host (it delegates into the Dev Container)
+# or directly inside the Dev Container. See SKILL.md for the workflow.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+
+print_usage() {
+  cat <<'EOF'
+Usage: control-quackfs [--run-id <id>] <command> [args]
+
+Commands:
+  launch                    Build, create isolated Postgres DB + S3 bucket, mount quackfs
+  doctor                    Read-only health check of the active run
+  op <args...>              Run the built `op` binary with the run's backend env
+  duckdb <args...>          Run DuckDB with cwd set to the run's mount directory
+  op-tui <feature> <entry> <name> <keys|--plain> <file>
+                            Drive `op log` in a real PTY (keys: down,up,enter,d,q;
+                            --plain checks the 60-column fallback without keys)
+  capture <feature> <entry> <name> -- <shell-command>
+                            Run a shell command with the run env and save evidence
+  cleanup                   Unmount, stop the run's quackfs, drop DB + bucket + scratch
+  current-run               Print the active run id
+
+Global option (before the command):
+  --run-id <id>             Name a new run at launch or select an existing run
+                            (defaults to QUACKFS_VERIFY_RUN_ID when set)
+EOF
+}
+
+BASE="/tmp/quackfs-verify"
+RUNS_DIR="$BASE/runs"
+CURRENT_FILE="$BASE/current"
+ARTIFACT_ROOT="$REPO_ROOT/.verify-artifacts"
+
+RUN_ID=""
+RUN_DIR=""
+DB_NAME=""
+BUCKET=""
+MOUNT_DIR=""
+WAL_HOME=""
+LOCALSTACK_CONTAINER=""
+GIT_REV=""
+GIT_DIRTY=""
+QUACKFS_SHA=""
+OP_SHA=""
+QUACKFS_PID=""
+PIDFILE=""
+LOG=""
+
+die() {
+  echo "control-quackfs: $*" >&2
+  exit 1
+}
+
+validate_run_id() {
+  local id="$1"
+  [[ "$id" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || die "invalid run id '$id' (use 1–100 letters, digits, underscores or hyphens)"
+}
+
+generate_run_id() {
+  printf '%s-%04x' "$(date -u +%Y%m%d-%H%M%S)" "$RANDOM"
+}
+
+write_state() {
+  local tmp="$STATE_FILE.tmp"
+  {
+    printf 'DB_NAME=%q\n' "$DB_NAME"
+    printf 'BUCKET=%q\n' "$BUCKET"
+    printf 'LOCALSTACK_CONTAINER=%q\n' "$LOCALSTACK_CONTAINER"
+    printf 'GIT_REV=%q\n' "$GIT_REV"
+    printf 'GIT_DIRTY=%q\n' "$GIT_DIRTY"
+    printf 'QUACKFS_SHA=%q\n' "$QUACKFS_SHA"
+    printf 'OP_SHA=%q\n' "$OP_SHA"
+    printf 'QUACKFS_PID=%q\n' "$QUACKFS_PID"
+  } > "$tmp" && mv "$tmp" "$STATE_FILE"
+}
+
+set_run_paths() {
+  RUN_ID="$1"
+  RUN_DIR="$RUNS_DIR/$RUN_ID"
+  STATE_FILE="$RUN_DIR/state.env"
+  MOUNT_DIR="$RUN_DIR/mnt"
+  WAL_HOME="$RUN_DIR/home"
+  PIDFILE="$RUN_DIR/quackfs.pid"
+  LOG="$RUN_DIR/quackfs.log"
+}
+
+lock_lifecycle() {
+  umask 077
+  mkdir -p "$RUNS_DIR"
+  exec 9>"$BASE/lifecycle.lock"
+  flock -x 9
+}
+
+resolve_run() {
+  local opt="${1:-}"
+  RUN_ID="${opt:-${QUACKFS_VERIFY_RUN_ID:-}}"
+  if [ -z "$RUN_ID" ]; then
+    RUN_ID="$(cat "$CURRENT_FILE" 2>/dev/null || true)"
+  fi
+  [ -n "$RUN_ID" ] || die "no active verification run; run control-quackfs launch"
+  validate_run_id "$RUN_ID"
+  set_run_paths "$RUN_ID"
+  [ -f "$STATE_FILE" ] || die "no run state for '$RUN_ID'; was it cleaned up?"
+  # shellcheck disable=SC1090
+  . "$STATE_FILE"
+}
+
+pg() {
+  PGPASSWORD=password PGCONNECT_TIMEOUT=5 psql -h localhost -p 5432 -U postgres -v ON_ERROR_STOP=1 "$@"
+}
+
+ensure_postgres() {
+  if ! pg_isready -h localhost -p 5432 -q >/dev/null 2>&1; then
+    sudo service postgresql start >/dev/null 2>&1 || die "failed to start PostgreSQL"
+    local i
+    for i in $(seq 1 30); do
+      pg_isready -h localhost -p 5432 -q >/dev/null 2>&1 && return 0
+      sleep 0.5
+    done
+    die "PostgreSQL did not become ready on localhost:5432"
+  fi
+}
+
+cmd_launch() {
+  local id="${1:-${QUACKFS_VERIFY_RUN_ID:-}}"
+  if [ -z "$id" ]; then
+    id="$(generate_run_id)"
+  fi
+  validate_run_id "$id"
+
+  lock_lifecycle
+  set_run_paths "$id"
+  [ ! -e "$ARTIFACT_ROOT/$RUN_ID" ] || die "run id '$RUN_ID' already has evidence; choose a fresh id"
+  mkdir "$RUN_DIR" || die "run '$RUN_ID' already exists; clean it up or choose another --run-id"
+  trap 'echo "control-quackfs: launch failed; cleaning partial run $RUN_ID" >&2; cleanup_owned_run || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  write_state
+  mkdir "$RUN_DIR/bin" "$MOUNT_DIR" "$WAL_HOME"
+
+  ensure_postgres
+  make -s -C "$REPO_ROOT" localstack.start LOCALSTACK_CONTAINER=localstack 9>&-
+  LOCALSTACK_CONTAINER="$(docker inspect --format '{{.Id}}' localstack)"
+
+  # Keep backend names independent of the user-visible run ID. Record each
+  # resource only after its create command succeeds, so rollback owns it.
+  local token db bucket
+  token="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+  db="quackfs_verify_$token"
+  bucket="quackfs-verify-$token"
+  pg -d postgres -c "CREATE DATABASE \"$db\";" >/dev/null
+  DB_NAME="$db"
+  write_state
+  pg -d "$DB_NAME" -f "$REPO_ROOT/db/schema.sql" >/dev/null
+  docker exec "$LOCALSTACK_CONTAINER" awslocal s3 mb "s3://$bucket" >/dev/null
+  BUCKET="$bucket"
+  write_state
+
+  (cd "$REPO_ROOT" && GOEXPERIMENT=synctest go build -o "$RUN_DIR/bin/quackfs.exe" ./cmd/quackfs)
+  (cd "$REPO_ROOT" && GOEXPERIMENT=synctest go build -o "$RUN_DIR/bin/op" ./cmd/op)
+
+  GIT_REV="$(cd "$REPO_ROOT" && git rev-parse HEAD 2>/dev/null || echo unknown)"
+  if [ -n "$(cd "$REPO_ROOT" && git status --porcelain 2>/dev/null || true)" ]; then
+    GIT_DIRTY="dirty"
+  else
+    GIT_DIRTY="clean"
+  fi
+  QUACKFS_SHA="$(sha256sum "$RUN_DIR/bin/quackfs.exe" | awk '{print $1}')"
+  OP_SHA="$(sha256sum "$RUN_DIR/bin/op" | awk '{print $1}')"
+  write_state
+
+  # Launch quackfs detached. HOME is private to the run, so the default WAL
+  # path (os.UserHomeDir()) keeps WAL files isolated without -wal-path.
+  (
+    export_backend_env
+    export HOME="$WAL_HOME"
+    exec setsid bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$PIDFILE" \
+      "$RUN_DIR/bin/quackfs.exe" -mount "$MOUNT_DIR"
+  ) >"$LOG" 2>&1 </dev/null 9>&- &
+
+  local pid="" i
+  for i in $(seq 1 60); do
+    if [ -s "$PIDFILE" ]; then
+      pid="$(cat "$PIDFILE")"
+      break
+    fi
+    sleep 0.05
+  done
+  [ -n "$pid" ] || { cat "$LOG" >&2 2>/dev/null || true; die "quackfs did not write a pid file"; }
+  QUACKFS_PID="$pid"
+  write_state
+
+  local ready=0
+  for i in $(seq 1 100); do
+    if ! kill -0 "$QUACKFS_PID" 2>/dev/null; then
+      break
+    fi
+    if run_mount_type >/dev/null && timeout 2 ls "$MOUNT_DIR" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$ready" != "1" ]; then
+    cat "$LOG" >&2 2>/dev/null || true
+    die "quackfs mount did not become ready at $MOUNT_DIR"
+  fi
+
+  printf '%s\n' "$RUN_ID" > "$CURRENT_FILE.tmp"
+  mv "$CURRENT_FILE.tmp" "$CURRENT_FILE"
+  trap - EXIT INT TERM
+
+  cat <<EOF
+run_id: $RUN_ID
+mount: $MOUNT_DIR
+database: $DB_NAME
+bucket: $BUCKET
+artifacts: .verify-artifacts/$RUN_ID
+log: $LOG
+EOF
+}
+
+run_process_matches() {
+  local executable
+  local args=()
+  [[ "${QUACKFS_PID:-}" =~ ^[1-9][0-9]*$ ]] || return 1
+  executable="$(readlink "/proc/$QUACKFS_PID/exe")" || return 1
+  [[ "$executable" == "$RUN_DIR/bin/quackfs.exe" || "$executable" == "$RUN_DIR/bin/quackfs.exe (deleted)" ]] || return 1
+  mapfile -d '' -t args 2>/dev/null < "/proc/$QUACKFS_PID/cmdline" || return 1
+  [[ "${args[1]:-}" == "-mount" && "${args[2]:-}" == "$MOUNT_DIR" ]]
+}
+
+run_mount_type() {
+  local source type
+  read -r source type < <(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$MOUNT_DIR") || return 1
+  [[ "$source" == "quackfs" && "$type" == fuse* ]] || return 1
+  printf '%s\n' "$type"
+}
+
+cmd_doctor() {
+  resolve_run "${1:-}"
+  local failed=0
+
+  report() {
+    local ok="$1" label="$2"
+    if [ "$ok" = "1" ]; then
+      printf 'OK    %s\n' "$label"
+    else
+      printf 'FAIL  %s\n' "$label"
+      failed=1
+    fi
+  }
+
+  report "$(test -n "$QUACKFS_PID" && echo 1 || echo 0)" "pid recorded"
+  if [ -n "$QUACKFS_PID" ] && kill -0 "$QUACKFS_PID" 2>/dev/null; then
+    report 1 "process $QUACKFS_PID is alive"
+  else
+    report 0 "process $QUACKFS_PID is alive"
+  fi
+
+  report "$(run_process_matches && echo 1 || echo 0)" "process started by this run mounts $MOUNT_DIR"
+
+  local env_ok=1
+  if [ -n "$QUACKFS_PID" ] && [ -r "/proc/$QUACKFS_PID/environ" ]; then
+    tr '\0' '\n' < "/proc/$QUACKFS_PID/environ" 2>/dev/null | grep -Fx "POSTGRES_DB=$DB_NAME" >/dev/null || env_ok=0
+    tr '\0' '\n' < "/proc/$QUACKFS_PID/environ" 2>/dev/null | grep -Fx "S3_BUCKET_NAME=$BUCKET" >/dev/null || env_ok=0
+  else
+    env_ok=0
+  fi
+  report "$env_ok" "process uses this run's database and bucket"
+
+  local running_sha="" disk_sha=""
+  if [ -n "$QUACKFS_PID" ] && [ -r "/proc/$QUACKFS_PID/exe" ]; then
+    running_sha="$(sha256sum "/proc/$QUACKFS_PID/exe" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [ -f "$RUN_DIR/bin/quackfs.exe" ]; then
+    disk_sha="$(sha256sum "$RUN_DIR/bin/quackfs.exe" 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  local sha_ok=0
+  if [ -n "$QUACKFS_SHA" ] && [ "$running_sha" = "$QUACKFS_SHA" ] && [ "$disk_sha" = "$QUACKFS_SHA" ]; then
+    sha_ok=1
+  fi
+  report "$sha_ok" "running binary matches launched build ($QUACKFS_SHA)"
+
+  local op_sha_ok=0
+  if [ -x "$RUN_DIR/bin/op" ]; then
+    local op_now
+    op_now="$(sha256sum "$RUN_DIR/bin/op" 2>/dev/null | awk '{print $1}' || true)"
+    [ -n "$OP_SHA" ] && [ "$op_now" = "$OP_SHA" ] && op_sha_ok=1
+  fi
+  report "$op_sha_ok" "op binary matches launched build ($OP_SHA)"
+
+  local fs_type=""
+  fs_type="$(run_mount_type)" || true
+  report "$(test -n "$fs_type" && echo 1 || echo 0)" "mount $MOUNT_DIR is a QuackFS FUSE mount (${fs_type:-none})"
+
+  local probe_ok=0
+  if [ -n "$fs_type" ] && timeout 5 ls "$MOUNT_DIR" >/dev/null 2>&1; then
+    probe_ok=1
+  fi
+  report "$probe_ok" "mount directory listing succeeds"
+
+  local tables=""
+  if [ -n "$DB_NAME" ]; then
+    tables="$(pg -d "$DB_NAME" -Atc \
+      "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('files','versions','snapshot_layers','file_snapshot_layers','chunks','heads');" \
+      2>/dev/null)" || true
+  fi
+  report "$([ "$tables" = "6" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the QuackFS schema (6 tables)"
+
+  local bucket_ok=0
+  if [ -n "$BUCKET" ] && timeout 5 docker exec "$LOCALSTACK_CONTAINER" awslocal s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+    bucket_ok=1
+  fi
+  report "$bucket_ok" "LocalStack bucket $BUCKET exists"
+
+  echo "run_id=$RUN_ID"
+  echo "mount=$MOUNT_DIR"
+  echo "database=$DB_NAME"
+  echo "bucket=$BUCKET"
+  echo "git_rev=$GIT_REV ($GIT_DIRTY)"
+  echo "quackfs_sha256=$QUACKFS_SHA"
+  echo "op_sha256=$OP_SHA"
+  echo "process_pid=$QUACKFS_PID"
+
+  return "$failed"
+}
+
+export_backend_env() {
+  export POSTGRES_HOST=localhost POSTGRES_PORT=5432 POSTGRES_USER=postgres
+  export POSTGRES_PASSWORD=password POSTGRES_DB="$DB_NAME"
+  export AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 S3_BUCKET_NAME="$BUCKET"
+  export PGPASSWORD=password
+}
+
+export_run_env() {
+  export_backend_env
+  export LOG_LEVEL="${LOG_LEVEL:-error}"
+  export QUACKFS_RUN_ID="$RUN_ID"
+  export QUACKFS_MOUNT_DIR="$MOUNT_DIR"
+  export QUACKFS_WAL_HOME="$WAL_HOME"
+  export QUACKFS_BUCKET="$BUCKET"
+  export QUACKFS_DB_NAME="$DB_NAME"
+  export QUACKFS_LOCALSTACK_CONTAINER="$LOCALSTACK_CONTAINER"
+  export QUACKFS_BIN_DIR="$RUN_DIR/bin"
+  export QUACKFS_OP="$RUN_DIR/bin/op"
+  export PATH="$RUN_DIR/bin:$PATH"
+}
+
+cmd_op() {
+  local opt="${1:-}"
+  shift || true
+  resolve_run "$opt"
+  export_run_env
+  cd "$REPO_ROOT"
+  exec "$RUN_DIR/bin/op" "$@"
+}
+
+cmd_duckdb() {
+  local opt="${1:-}"
+  shift || true
+  resolve_run "$opt"
+  cd "$MOUNT_DIR"
+  exec duckdb "$@"
+}
+
+reserve_artifact() {
+  local component
+  for component in "$1" "$2" "$3"; do
+    [[ "$component" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "invalid evidence name: $component"
+  done
+  ARTIFACT=".verify-artifacts/$RUN_ID/$1/$2/$3"
+  mkdir -p "$REPO_ROOT/$(dirname "$ARTIFACT")"
+  (set -o noclobber; : > "$REPO_ROOT/$ARTIFACT.txt") 2>/dev/null ||
+    die "could not create $ARTIFACT.txt; choose an unused evidence name"
+}
+
+cmd_capture() {
+  local opt="${1:-}"
+  shift || true
+  [ $# -eq 5 ] || die "usage: control-quackfs capture <feature> <entry> <name> -- '<shell-command>'"
+  local feature="$1" entry="$2" name="$3"
+  local sep="$4"
+  [ "$sep" = "--" ] || die "expected -- before the shell command"
+  shift 4
+  local command="$1"
+  [ -n "$command" ] || die "missing shell command for capture"
+
+  resolve_run "$opt"
+  reserve_artifact "$feature" "$entry" "$name"
+  local stdout_file stderr_file
+  stdout_file="$(mktemp "$RUN_DIR/capture-stdout.XXXXXX")"
+  stderr_file="$(mktemp "$RUN_DIR/capture-stderr.XXXXXX")"
+
+  local code=0
+  (
+    cd "$REPO_ROOT" || exit 1
+    export_run_env
+    bash -eo pipefail -c "$command"
+  ) >"$stdout_file" 2>"$stderr_file" || code=$?
+
+  cat "$stdout_file"
+  cat "$stderr_file" >&2
+
+  {
+    echo "run_id: $RUN_ID"
+    echo "feature: $feature"
+    echo "entry_point: $entry"
+    echo "artifact: $name"
+    echo "captured_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "command: $command"
+    echo "exit_code: $code"
+    echo "--- stdout ---"
+    cat "$stdout_file"
+    echo "--- stderr ---"
+    cat "$stderr_file"
+  } > "$REPO_ROOT/$ARTIFACT.txt"
+
+  rm -f "$stdout_file" "$stderr_file"
+  echo "evidence: $ARTIFACT.txt" >&2
+  return "$code"
+}
+
+cmd_op_tui() {
+  local opt="${1:-}"
+  shift || true
+  [ $# -eq 5 ] || die "usage: control-quackfs op-tui <feature> <entry> <name> <keys|--plain> <file>"
+  local feature="$1" entry="$2" name="$3" keys="$4" file="$5"
+
+  resolve_run "$opt"
+  reserve_artifact "$feature" "$entry" "$name"
+  local mode=(--keys "$keys")
+  if [ "$keys" = --plain ]; then
+    mode=(--plain)
+  fi
+
+  local code=0
+  (
+    cd "$REPO_ROOT" || exit 1
+    export_run_env
+    exec "$SCRIPT_DIR/op_tui.py" \
+      --output "$ARTIFACT.txt" --raw "$ARTIFACT.raw" \
+      "${mode[@]}" --file="$file" \
+      --op "$RUN_DIR/bin/op" \
+      --feature "$feature" --entry "$entry" --name "$name" \
+      --run-id "$RUN_ID"
+  ) || code=$?
+  echo "evidence: $ARTIFACT.txt" >&2
+  return "$code"
+}
+
+cmd_cleanup() {
+  lock_lifecycle
+  local id="${1:-${QUACKFS_VERIFY_RUN_ID:-}}"
+  if [ -z "$id" ]; then
+    id="$(cat "$CURRENT_FILE" 2>/dev/null || true)"
+  fi
+  if [ -z "$id" ]; then
+    echo "control-quackfs: no active run to clean up" >&2
+    return 0
+  fi
+  cleanup_run "$id"
+}
+
+stop_run_mount() {
+  if findmnt -rn --mountpoint "$MOUNT_DIR" >/dev/null; then
+    run_mount_type >/dev/null || return 1
+    timeout 10 fusermount3 -u "$MOUNT_DIR" || return 1
+  fi
+
+  # A partially started process may have written its pidfile before state.env.
+  QUACKFS_PID="${QUACKFS_PID:-$(cat "$PIDFILE" 2>/dev/null || true)}"
+  if run_process_matches; then
+    kill -TERM "$QUACKFS_PID" 2>/dev/null || true
+    local attempt
+    for attempt in $(seq 1 30); do
+      run_process_matches || break
+      sleep 0.1
+    done
+    if run_process_matches; then
+      kill -KILL "$QUACKFS_PID" 2>/dev/null || true
+    fi
+  fi
+  ! run_process_matches && ! findmnt -rn --mountpoint "$MOUNT_DIR" >/dev/null
+}
+
+drop_run_bucket() {
+  local container buckets
+  container="$(docker ps -aq --filter "id=$LOCALSTACK_CONTAINER")" || return 1
+  # This project's LocalStack has no data volume; a removed container took its bucket with it.
+  [ -n "$container" ] || return 0
+  buckets="$(docker exec "$LOCALSTACK_CONTAINER" awslocal s3api list-buckets --query 'Buckets[].Name' --output text)" || return 1
+  if grep -Fx "$BUCKET" >/dev/null <<< "${buckets//$'\t'/$'\n'}"; then
+    docker exec "$LOCALSTACK_CONTAINER" awslocal s3 rm "s3://$BUCKET" --recursive >/dev/null &&
+      docker exec "$LOCALSTACK_CONTAINER" awslocal s3 rb "s3://$BUCKET" >/dev/null
+  fi
+}
+
+cleanup_failure() {
+  echo "control-quackfs: $*; run state remains at $STATE_FILE; retry with --run-id $RUN_ID cleanup" >&2
+  return 1
+}
+
+cleanup_run() {
+  validate_run_id "$1"
+  set_run_paths "$1"
+  [ -d "$RUN_DIR" ] || return 0
+  [ -f "$STATE_FILE" ] || { cleanup_failure "missing run state"; return 1; }
+  # shellcheck disable=SC1090
+  . "$STATE_FILE" || return 1
+
+  # Older draft state used normalized run IDs as backend names and could
+  # point at another run's resources. Require the current ownership format.
+  if [[ -n "$DB_NAME" && ! "$DB_NAME" =~ ^quackfs_verify_[0-9a-f]{32}$ ]] ||
+    [[ -n "$BUCKET" && ( ! "$BUCKET" =~ ^quackfs-verify-[0-9a-f]{32}$ || ! "$LOCALSTACK_CONTAINER" =~ ^[0-9a-f]{64}$ ) ]]; then
+    cleanup_failure "cannot establish ownership of this run's backend resources"
+    return 1
+  fi
+
+  cleanup_owned_run
+}
+
+cleanup_owned_run() {
+  stop_run_mount || { cleanup_failure "could not stop mount $MOUNT_DIR"; return 1; }
+
+  if [ -n "$DB_NAME" ]; then
+    if ! pg -d postgres -q \
+      -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB_NAME';" \
+      -c "DROP DATABASE IF EXISTS \"$DB_NAME\";" >/dev/null; then
+      cleanup_failure "could not drop database $DB_NAME"
+      return 1
+    fi
+    DB_NAME=""
+    write_state || { cleanup_failure "could not update run state"; return 1; }
+  fi
+
+  if [ -n "$BUCKET" ]; then
+    drop_run_bucket || { cleanup_failure "could not remove bucket $BUCKET"; return 1; }
+    BUCKET=""
+    write_state || { cleanup_failure "could not update run state"; return 1; }
+  fi
+
+  if [ "$(cat "$CURRENT_FILE" 2>/dev/null || true)" = "$RUN_ID" ]; then
+    rm -f "$CURRENT_FILE" || return 1
+  fi
+  rm -rf -- "$RUN_DIR" || { cleanup_failure "could not remove scratch directory"; return 1; }
+  echo "Artifacts retained at: .verify-artifacts/$RUN_ID"
+}
+
+main() {
+  local run_id_opt=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id)
+        [ $# -ge 2 ] || die "--run-id requires a value"
+        run_id_opt="$2"
+        validate_run_id "$run_id_opt"
+        shift 2
+        ;;
+      --run-id=*)
+        run_id_opt="${1#*=}"
+        validate_run_id "$run_id_opt"
+        shift
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  [ $# -gt 0 ] || { print_usage >&2; exit 1; }
+  local cmd="$1"
+  shift
+
+  case "$cmd" in
+    help|-h|--help)
+      print_usage
+      return 0
+      ;;
+  esac
+  if [ "${QUACKFS_VERIFY_INNER:-0}" != "1" ] && [ ! -f /.dockerenv ]; then
+    command -v devcontainer >/dev/null || die "Dev Container CLI missing; see README.md#terminal-or-coding-agent"
+    if [ "$cmd" = launch ] && ! devcontainer exec --workspace-folder "$REPO_ROOT" true </dev/null >/dev/null 2>&1; then
+      echo "control-quackfs: starting Dev Container for $REPO_ROOT" >&2
+      TMPDIR="$(mktemp -d)" devcontainer up --workspace-folder "$REPO_ROOT" >/dev/null
+    fi
+    # Forward the selected ID explicitly; devcontainer exec does not forward host env.
+    local args=()
+    local id="${run_id_opt:-${QUACKFS_VERIFY_RUN_ID:-}}"
+    if [ -n "$id" ]; then
+      args=(--run-id "$id")
+    fi
+    exec devcontainer exec --workspace-folder "$REPO_ROOT" bash -c '
+      export QUACKFS_VERIFY_INNER=1
+      exec ./.agents/skills/verify-quackfs/scripts/control-quackfs "$@"
+    ' _ "${args[@]}" "$cmd" "$@"
+  fi
+
+  case "$cmd" in
+    launch)
+      [ $# -eq 0 ] || die "usage: control-quackfs [--run-id <id>] launch"
+      cmd_launch "$run_id_opt"
+      ;;
+    doctor) cmd_doctor "$run_id_opt" ;;
+    cleanup) cmd_cleanup "$run_id_opt" ;;
+    op) cmd_op "$run_id_opt" "$@" ;;
+    duckdb) cmd_duckdb "$run_id_opt" "$@" ;;
+    capture) cmd_capture "$run_id_opt" "$@" ;;
+    op-tui) cmd_op_tui "$run_id_opt" "$@" ;;
+    current-run)
+      resolve_run "$run_id_opt"
+      echo "$RUN_ID"
+      ;;
+    mount-dir)
+      resolve_run "$run_id_opt"
+      echo "$MOUNT_DIR"
+      ;;
+    *)
+      die "unknown command '$cmd' (run with --help)"
+      ;;
+  esac
+}
+
+main "$@"
