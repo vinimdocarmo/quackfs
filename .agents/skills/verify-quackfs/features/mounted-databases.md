@@ -43,5 +43,6 @@ qfs capture mounted-databases cli empty-log -- 'op log -file empty.duckdb -plain
 ## Gotchas
 
 - DuckDB uses a `.duckdb.wal` for uncheckpointed operations. A successful checkpoint removes it.
+- The mount's filename validator accepts the legacy bare names `duckdb` and `tmp`. Use `.duckdb` filenames for checkpoint recipes. [Clone targets](clone-database.md) follow stricter naming rules.
 - Use shell redirection for rejected names: `touch` can surface a misleading timestamp error.
 - This filesystem does not support deleting database files. Use a fresh run to repeat the recipe.

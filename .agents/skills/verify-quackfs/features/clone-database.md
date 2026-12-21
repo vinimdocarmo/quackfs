@@ -95,5 +95,7 @@ qfs capture clone-database duckdb clone-after-rejections-read -- 'duckdb -readon
 ## Gotchas
 
 - The limit is 251 bytes, leaving space for the `.wal` suffix. NUL is rejected by the filename validator but cannot be sent through OS argument vectors.
+- Quote names containing spaces to preserve them, including leading spaces. Use `-source=-name.duckdb` or `-target=-name.duckdb` for names starting with a dash.
+- Bare names such as `duckdb` and `tmp` are rejected as clone targets.
 - Uncheckpointed writes and WAL files are outside the requested committed version.
 - The expected rejection commands return nonzero. Continue to the checks after recording each failure.
