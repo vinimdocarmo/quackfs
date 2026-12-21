@@ -26,11 +26,13 @@ type FS struct {
 // Check interface satisfied
 var _ fs.FS = (*FS)(nil)
 
-func NewFS(sm *storage.Manager, log *log.Logger, walPath string) *FS {
+// NewFS returns a FUSE filesystem over already-constructed storage and WAL
+// managers: it is a thin FUSE layer, with the composition of its dependencies
+// owned by the caller (see the wiring package). The logger is prefixed for
+// fsx so its output is distinguishable from other components.
+func NewFS(sm *storage.Manager, wm *wal.WALManager, log *log.Logger) *FS {
 	l := log.With()
 	l.SetPrefix("📄 fsx")
-
-	wm := wal.NewWALManager(walPath, sm, l)
 
 	return &FS{
 		sm:  sm,

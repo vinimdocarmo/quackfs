@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
+	"github.com/vinimdocarmo/quackfs/internal/storage/wal"
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
 )
 
@@ -310,9 +311,12 @@ func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Man
 		t.Fatalf("Failed to mount FUSE: %v", err)
 	}
 
+	// The WAL manager is composed here, mirroring how main wires the FUSE layer.
+	wm := wal.NewWALManager(walDir, sm, log)
+
 	// Serve the filesystem in a goroutine
 	go func() {
-		errChan <- fs.Serve(conn, NewFS(sm, log, walDir))
+		errChan <- fs.Serve(conn, NewFS(sm, wm, log))
 	}()
 
 	// Create cleanup function
