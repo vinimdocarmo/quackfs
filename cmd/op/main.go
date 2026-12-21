@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,20 +9,15 @@ import (
 	"os"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/charmbracelet/bubbles/table"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	log "github.com/charmbracelet/log"
 	"github.com/charmbracelet/x/term"
-	_ "github.com/lib/pq"
 	"github.com/mattn/go-isatty"
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
-	objectstore "github.com/vinimdocarmo/quackfs/internal/storage/object"
+	"github.com/vinimdocarmo/quackfs/internal/wiring"
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
 )
 
@@ -534,81 +528,13 @@ func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string
 	return nil
 }
 
-// openStorageManager connects to PostgreSQL and configures S3 for command
-// execution. It is only called after command-line validation succeeds.
+// openStorageManager connects to PostgreSQL for command execution. It is only
+// called after command-line validation succeeds. The op tool is metadata-only,
+// so the Manager's object store rejects any data access.
 func openStorageManager(log *log.Logger) (versionStore, func(), error) {
-	db, err := newDB(log)
+	sm, cleanup, err := wiring.OpenMetadata(log)
 	if err != nil {
 		return nil, func() {}, err
 	}
-
-	// Set up S3 client
-	s3Endpoint := getEnvOrDefault("AWS_ENDPOINT_URL", "http://localhost:4566")
-	s3Region := getEnvOrDefault("AWS_REGION", "us-east-1")
-	s3BucketName := getEnvOrDefault("S3_BUCKET_NAME", "quackfs-bucket")
-
-	// Load AWS SDK configuration
-	cfgOptions := []func(*config.LoadOptions) error{
-		config.WithRegion(s3Region),
-	}
-
-	log.Debug("Using static credentials for LocalStack")
-	cfgOptions = append(cfgOptions,
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-			"test", "test", "test")))
-
-	cfg, err := config.LoadDefaultConfig(context.Background(), cfgOptions...)
-	if err != nil {
-		db.Close()
-		return nil, func() {}, fmt.Errorf("failed to configure AWS client: %w", err)
-	}
-
-	// Create an S3 client with custom endpoint for LocalStack
-	s3Client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(s3Endpoint)
-		o.UsePathStyle = true // Required for LocalStack
-	})
-
-	objectStore := objectstore.NewS3(s3Client, s3BucketName)
-
-	// Create a storage manager
-	sm := storage.NewManager(db, objectStore, log)
-	return sm, func() { db.Close() }, nil
-}
-
-// newDB creates a new database connection
-func newDB(log *log.Logger) (*sql.DB, error) {
-	host := getEnvOrDefault("POSTGRES_HOST", "localhost")
-	port := getEnvOrDefault("POSTGRES_PORT", "5432")
-	user := getEnvOrDefault("POSTGRES_USER", "postgres")
-	password := getEnvOrDefault("POSTGRES_PASSWORD", "password")
-	dbname := getEnvOrDefault("POSTGRES_DB", "quackfs")
-
-	log.Debug("Using env vars", "host", host, "port", port, "user", user, "dbname", dbname)
-
-	conn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, port, user, password, dbname)
-
-	db, err := sql.Open("postgres", conn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create database connection: %w", err)
-	}
-
-	// Test the connection
-	err = db.Ping()
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to connect to database: %w", err)
-	}
-
-	log.Info("Connected to PostgreSQL database")
-	return db, nil
-}
-
-// getEnvOrDefault returns the environment variable value or a default if not set
-func getEnvOrDefault(key, defaultValue string) string {
-	if value, exists := os.LookupEnv(key); exists {
-		return value
-	}
-	return defaultValue
+	return sm, cleanup, nil
 }

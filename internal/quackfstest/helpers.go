@@ -6,10 +6,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	_ "github.com/lib/pq"
 
 	"github.com/vinimdocarmo/quackfs/internal/storage"
@@ -91,25 +87,11 @@ func NewTestObjectStore(t *testing.T) ObjectStore {
 		s3BucketName = "quackfs-bucket-test"
 	}
 
-	// Load AWS SDK configuration with static credentials for LocalStack
-	cfg, err := config.LoadDefaultConfig(context.Background(),
-		config.WithRegion(s3Region),
-		// Use static credentials for LocalStack
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-			"test", "test", "test")),
-	)
+	store, err := object.NewLocalStack(s3Endpoint, s3Region, s3BucketName)
 	if err != nil {
 		t.Fatalf("Failed to configure AWS client: %v", err)
 	}
-
-	// Create S3 client with LocalStack endpoint
-	s3Client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(s3Endpoint)
-		o.UsePathStyle = true // Required for LocalStack
-		o.DisableLogOutputChecksumValidationSkipped = true
-	})
-
-	return object.NewS3(s3Client, s3BucketName)
+	return store
 }
 
 // GetTestConnectionString returns the PostgreSQL connection string for tests
