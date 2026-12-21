@@ -4,13 +4,13 @@ SELECT
 FROM
     checkpoint_upload_reservations
 WHERE
-    file_id = $1 AND candidate_sha256 = $2;
+    file_id = $1 AND request_key = $2 AND candidate_sha256 = $3;
 
 -- name: ReserveCheckpointUpload :exec
 INSERT INTO
-    checkpoint_upload_reservations (upload_id, file_id, candidate_sha256)
+    checkpoint_upload_reservations (upload_id, file_id, request_key, candidate_sha256)
 VALUES
-    (nextval(pg_get_serial_sequence('snapshot_layers', 'id')), $1, $2);
+    ($1, $2, $3, $4);
 
 -- name: DeleteCheckpointUploadReservation :exec
 DELETE FROM

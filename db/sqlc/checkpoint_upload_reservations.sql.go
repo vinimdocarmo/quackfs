@@ -7,6 +7,8 @@ package sqlc
 
 import (
 	"context"
+
+	"github.com/google/uuid"
 )
 
 const deleteCheckpointUploadReservation = `-- name: DeleteCheckpointUploadReservation :exec
@@ -16,7 +18,7 @@ WHERE
     upload_id = $1
 `
 
-func (q *Queries) DeleteCheckpointUploadReservation(ctx context.Context, uploadID int64) error {
+func (q *Queries) DeleteCheckpointUploadReservation(ctx context.Context, uploadID uuid.UUID) error {
 	_, err := q.exec(ctx, q.deleteCheckpointUploadReservationStmt, deleteCheckpointUploadReservation, uploadID)
 	return err
 }
@@ -27,34 +29,42 @@ SELECT
 FROM
     checkpoint_upload_reservations
 WHERE
-    file_id = $1 AND candidate_sha256 = $2
+    file_id = $1 AND request_key = $2 AND candidate_sha256 = $3
 `
 
 type FindCheckpointUploadReservationParams struct {
 	FileID          int64  `json:"fileId"`
+	RequestKey      string `json:"requestKey"`
 	CandidateSha256 []byte `json:"candidateSha256"`
 }
 
-func (q *Queries) FindCheckpointUploadReservation(ctx context.Context, arg FindCheckpointUploadReservationParams) (int64, error) {
-	row := q.queryRow(ctx, q.findCheckpointUploadReservationStmt, findCheckpointUploadReservation, arg.FileID, arg.CandidateSha256)
-	var upload_id int64
+func (q *Queries) FindCheckpointUploadReservation(ctx context.Context, arg FindCheckpointUploadReservationParams) (uuid.UUID, error) {
+	row := q.queryRow(ctx, q.findCheckpointUploadReservationStmt, findCheckpointUploadReservation, arg.FileID, arg.RequestKey, arg.CandidateSha256)
+	var upload_id uuid.UUID
 	err := row.Scan(&upload_id)
 	return upload_id, err
 }
 
 const reserveCheckpointUpload = `-- name: ReserveCheckpointUpload :exec
 INSERT INTO
-    checkpoint_upload_reservations (upload_id, file_id, candidate_sha256)
+    checkpoint_upload_reservations (upload_id, file_id, request_key, candidate_sha256)
 VALUES
-    (nextval(pg_get_serial_sequence('snapshot_layers', 'id')), $1, $2)
+    ($1, $2, $3, $4)
 `
 
 type ReserveCheckpointUploadParams struct {
-	FileID          int64  `json:"fileId"`
-	CandidateSha256 []byte `json:"candidateSha256"`
+	UploadID        uuid.UUID `json:"uploadId"`
+	FileID          int64     `json:"fileId"`
+	RequestKey      string    `json:"requestKey"`
+	CandidateSha256 []byte    `json:"candidateSha256"`
 }
 
 func (q *Queries) ReserveCheckpointUpload(ctx context.Context, arg ReserveCheckpointUploadParams) error {
-	_, err := q.exec(ctx, q.reserveCheckpointUploadStmt, reserveCheckpointUpload, arg.FileID, arg.CandidateSha256)
+	_, err := q.exec(ctx, q.reserveCheckpointUploadStmt, reserveCheckpointUpload,
+		arg.UploadID,
+		arg.FileID,
+		arg.RequestKey,
+		arg.CandidateSha256,
+	)
 	return err
 }

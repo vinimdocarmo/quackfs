@@ -22,10 +22,11 @@ CREATE TABLE IF NOT EXISTS snapshot_layers (
 );
 
 CREATE TABLE IF NOT EXISTS checkpoint_upload_reservations (
-    upload_id BIGINT PRIMARY KEY,
+    upload_id UUID PRIMARY KEY,
     file_id BIGINT NOT NULL REFERENCES files(id),
+    request_key TEXT NOT NULL,
     candidate_sha256 BYTEA NOT NULL CHECK (octet_length(candidate_sha256) = 32),
-    UNIQUE (file_id, candidate_sha256)
+    UNIQUE (file_id, request_key, candidate_sha256)
 );
 
 -- Create file_snapshot_layers join table

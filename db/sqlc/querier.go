@@ -6,15 +6,17 @@ package sqlc
 
 import (
 	"context"
+
+	"github.com/google/uuid"
 )
 
 type Querier interface {
 	AttachLayerToFile(ctx context.Context, arg AttachLayerToFileParams) error
 	CalcFileSize(ctx context.Context, arg CalcFileSizeParams) (int64, error)
 	CopyFileSnapshotLayers(ctx context.Context, arg CopyFileSnapshotLayersParams) error
-	DeleteCheckpointUploadReservation(ctx context.Context, uploadID int64) error
+	DeleteCheckpointUploadReservation(ctx context.Context, uploadID uuid.UUID) error
 	DeleteHead(ctx context.Context, fileID uint64) error
-	FindCheckpointUploadReservation(ctx context.Context, arg FindCheckpointUploadReservationParams) (int64, error)
+	FindCheckpointUploadReservation(ctx context.Context, arg FindCheckpointUploadReservationParams) (uuid.UUID, error)
 	GetAllFiles(ctx context.Context) ([]File, error)
 	GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error)
 	GetFileIDByName(ctx context.Context, name string) (uint64, error)
@@ -27,7 +29,7 @@ type Querier interface {
 	GetVersionIDByFileAndTag(ctx context.Context, arg GetVersionIDByFileAndTagParams) (uint64, error)
 	InsertChunk(ctx context.Context, arg InsertChunkParams) error
 	InsertFile(ctx context.Context, name string) (uint64, error)
-	InsertLayer(ctx context.Context, arg InsertLayerParams) (InsertLayerRow, error)
+	InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error)
 	InsertVersion(ctx context.Context, tag string) (uint64, error)
 	LockFileForCheckpoint(ctx context.Context, fileid int64) error
 	ReserveCheckpointUpload(ctx context.Context, arg ReserveCheckpointUploadParams) error

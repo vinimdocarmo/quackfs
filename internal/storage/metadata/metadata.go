@@ -2,11 +2,13 @@ package metadata
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/db/types"
 )
@@ -25,7 +27,7 @@ type Chunk struct {
 // data written is stored.
 //
 // On DuckDB CHECKPOINT, the WAL file is removed which will trigger a
-// Manager.Checkpoint() call. The active layer, its data and its chunks
+// Manager.CheckpointWAL() call. The active layer, its data and its chunks
 // are persisted to storage. The active layer is then reset to a new empty
 // layer and the cycle continues.
 //
@@ -211,38 +213,46 @@ func (ms *MetadataStore) InsertVersion(ctx context.Context, tx *sql.Tx, version 
 	return versionID, nil
 }
 
-func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, fileID, uploadID, versionID uint64) (uint64, string, error) {
-	layer, err := ms.queries.WithTx(tx).InsertLayer(ctx, sqlc.InsertLayerParams{
-		FileID:    int64(fileID),
-		UploadID:  int64(uploadID),
+func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, versionID uint64, objectKey string) (uint64, error) {
+	layerID, err := ms.queries.WithTx(tx).InsertLayer(ctx, sqlc.InsertLayerParams{
 		VersionID: versionID,
+		ObjectKey: objectKey,
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("failed to insert layer: %w", err)
+		return 0, fmt.Errorf("failed to insert layer: %w", err)
 	}
-	return layer.ID, layer.ObjectKey, nil
+	return layerID, nil
 }
 
-func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, fileID uint64, digest []byte) (uint64, error) {
+type CheckpointUploadKey struct {
+	FileID     uint64
+	RequestKey string
+	Digest     [sha256.Size]byte
+}
+
+func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, key CheckpointUploadKey) (uuid.UUID, error) {
 	uploadID, err := ms.queries.WithTx(tx).FindCheckpointUploadReservation(ctx, sqlc.FindCheckpointUploadReservationParams{
-		FileID:          int64(fileID),
-		CandidateSha256: digest,
+		FileID:          int64(key.FileID),
+		RequestKey:      key.RequestKey,
+		CandidateSha256: key.Digest[:],
 	})
 	if err == sql.ErrNoRows {
-		return 0, types.ErrNotFound
+		return uuid.Nil, types.ErrNotFound
 	}
-	return uint64(uploadID), err
+	return uploadID, err
 }
 
-func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, tx *sql.Tx, fileID uint64, digest []byte) error {
+func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, tx *sql.Tx, key CheckpointUploadKey) error {
 	return ms.queries.WithTx(tx).ReserveCheckpointUpload(ctx, sqlc.ReserveCheckpointUploadParams{
-		FileID:          int64(fileID),
-		CandidateSha256: digest,
+		UploadID:        uuid.New(),
+		FileID:          int64(key.FileID),
+		RequestKey:      key.RequestKey,
+		CandidateSha256: key.Digest[:],
 	})
 }
 
-func (ms *MetadataStore) DeleteCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, uploadID uint64) error {
-	return ms.queries.WithTx(tx).DeleteCheckpointUploadReservation(ctx, int64(uploadID))
+func (ms *MetadataStore) DeleteCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, uploadID uuid.UUID) error {
+	return ms.queries.WithTx(tx).DeleteCheckpointUploadReservation(ctx, uploadID)
 }
 
 func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, tx *sql.Tx, fileID uint64) error {

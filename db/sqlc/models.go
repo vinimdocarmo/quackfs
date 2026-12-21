@@ -7,13 +7,15 @@ package sqlc
 import (
 	"database/sql"
 
+	"github.com/google/uuid"
 	"github.com/vinimdocarmo/quackfs/db/types"
 )
 
 type CheckpointUploadReservation struct {
-	UploadID        int64  `json:"uploadId"`
-	FileID          int64  `json:"fileId"`
-	CandidateSha256 []byte `json:"candidateSha256"`
+	UploadID        uuid.UUID `json:"uploadId"`
+	FileID          int64     `json:"fileId"`
+	RequestKey      string    `json:"requestKey"`
+	CandidateSha256 []byte    `json:"candidateSha256"`
 }
 
 type Chunk struct {

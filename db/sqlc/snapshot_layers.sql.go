@@ -146,42 +146,21 @@ func (q *Queries) GetObjectKey(ctx context.Context, id uint64) (string, error) {
 }
 
 const insertLayer = `-- name: InsertLayer :one
-WITH published AS (
-    SELECT COALESCE(MAX(snapshot_layer_id), 0) AS latest_id
-    FROM file_snapshot_layers
-    WHERE file_id = $3::BIGINT
-), allocated AS (
-    SELECT
-        CASE WHEN $2::BIGINT > latest_id
-            THEN $2::BIGINT
-            ELSE nextval(pg_get_serial_sequence('snapshot_layers', 'id'))
-        END AS id,
-        latest_id
-    FROM published
-)
 INSERT INTO
-    snapshot_layers (id, version_id, object_key)
-SELECT
-    id, $1, 'layers/' || $2::BIGINT::TEXT
-FROM allocated
-WHERE id > latest_id
-RETURNING id, object_key
+    snapshot_layers (version_id, object_key)
+VALUES
+    ($1, $2)
+RETURNING id
 `
 
 type InsertLayerParams struct {
 	VersionID uint64 `json:"versionId"`
-	UploadID  int64  `json:"uploadId"`
-	FileID    int64  `json:"fileId"`
-}
-
-type InsertLayerRow struct {
-	ID        uint64 `json:"id"`
 	ObjectKey string `json:"objectKey"`
 }
 
-func (q *Queries) InsertLayer(ctx context.Context, arg InsertLayerParams) (InsertLayerRow, error) {
-	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.VersionID, arg.UploadID, arg.FileID)
-	var i InsertLayerRow
-	err := row.Scan(&i.ID, &i.ObjectKey)
-	return i, err
+func (q *Queries) InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error) {
+	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.VersionID, arg.ObjectKey)
+	var id uint64
+	err := row.Scan(&id)
+	return id, err
 }

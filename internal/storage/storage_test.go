@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
@@ -1371,7 +1372,9 @@ func TestCheckpointObjectKeyIsLayerScoped(t *testing.T) {
 	require.Len(t, layers, 1)
 
 	objectKey := layers[0].ObjectKey
-	assert.Equal(t, fmt.Sprintf("layers/%d", layers[0].ID), objectKey)
+	assert.True(t, strings.HasPrefix(objectKey, "layers/"), objectKey)
+	_, err = uuid.Parse(strings.TrimPrefix(objectKey, "layers/"))
+	require.NoError(t, err, "object key must contain the upload ID")
 	assert.False(t, strings.Contains(objectKey, filename), "object key must not contain the source filename")
 	assert.False(t, strings.Contains(objectKey, "unique_filename_not_in_key"))
 }

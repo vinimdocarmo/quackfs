@@ -15,12 +15,12 @@ import (
 
 // For testing purposes, we'll use a simple struct that just implements the methods we need
 type mockStorageManager struct {
-	checkpointFn func(ctx context.Context, filename, version string) error
+	checkpointFn func(ctx context.Context, filename string) error
 }
 
-func (m *mockStorageManager) Checkpoint(ctx context.Context, filename string, version string) error {
+func (m *mockStorageManager) CheckpointWAL(ctx context.Context, filename string) error {
 	if m.checkpointFn != nil {
-		return m.checkpointFn(ctx, filename, version)
+		return m.checkpointFn(ctx, filename)
 	}
 	return nil
 }
@@ -190,7 +190,7 @@ func TestWALManagerRemove(t *testing.T) {
 	checkpointCalled := false
 	checkpointError := false
 	mockSM := &mockStorageManager{
-		checkpointFn: func(ctx context.Context, filename, version string) error {
+		checkpointFn: func(ctx context.Context, filename string) error {
 			if filename == "test.duckdb" {
 				checkpointCalled = true
 				return nil
