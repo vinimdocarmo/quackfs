@@ -270,6 +270,11 @@ var _ fs.HandleWriter = (*walFile)(nil)
 var _ fs.NodeFsyncer = (*walFile)(nil)
 var _ fs.HandleReleaser = (*walFile)(nil)
 
+// Open returns the node itself as the handle, so the same method serves both
+// the handle-level and node-level FUSE_POLL dispatch in bazil.org/fuse.
+var _ fs.NodePoller = (*walFile)(nil)
+var _ fs.HandlePoller = (*walFile)(nil)
+
 func (f *walFile) Attr(ctx context.Context, a *fuse.Attr) error {
 	f.log.Debug("Getting file attributes", "name", f.name)
 
@@ -357,6 +362,12 @@ func (f *walFile) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 	return nil
 }
 
+// Poll answers FUSE_POLL with ENOSYS. This is deliberate and load-bearing:
+// see the full rationale on dbFile.Poll.
+func (f *walFile) Poll(ctx context.Context, req *fuse.PollRequest, resp *fuse.PollResponse) error {
+	return syscall.ENOSYS
+}
+
 // dbFile is a FUSE node for a database file. Its contents are assembled by the
 // storage manager; it deliberately holds no WAL manager.
 type dbFile struct {
@@ -374,6 +385,11 @@ var _ fs.HandleReader = (*dbFile)(nil)
 var _ fs.HandleWriter = (*dbFile)(nil)
 var _ fs.NodeFsyncer = (*dbFile)(nil)
 var _ fs.HandleReleaser = (*dbFile)(nil)
+
+// Open returns the node itself as the handle, so the same method serves both
+// the handle-level and node-level FUSE_POLL dispatch in bazil.org/fuse.
+var _ fs.NodePoller = (*dbFile)(nil)
+var _ fs.HandlePoller = (*dbFile)(nil)
 
 func (f *dbFile) Attr(ctx context.Context, a *fuse.Attr) error {
 	f.log.Debug("Getting file attributes", "name", f.name)
@@ -449,4 +465,27 @@ func (f *dbFile) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 	f.log.Debug("Syncing file", "name", f.name)
 
 	return nil
+}
+
+// Poll answers FUSE_POLL with ENOSYS, and it must stay that way. Do not
+// "fix" this into real poll support without understanding what it protects.
+//
+// Background: any open() of a file on this mount makes the Go runtime
+// netpoller epoll_ctl(ADD) the file. On FUSE — unlike normal filesystems,
+// where epoll_ctl fails fast with EPERM — the kernel instead sends a
+// synchronous FUSE_POLL request to this very process. If a GC stop-the-world
+// begins while a thread is parked inside that epoll_ctl, the STW waits for
+// the thread, the thread waits for a FUSE_POLL reply, and only the frozen
+// runtime could produce that reply: a permanent, self-inflicted deadlock
+// (unkillable D-state process, stale mount, leaked DB backends).
+//
+// Answering ENOSYS is the escape hatch the kernel provides: after the first
+// ENOSYS it sets the connection's no_poll flag and stops translating epoll
+// operations on FUSE files into server round-trips. bazil.org/fuse's
+// fallback (DefaultPollMask, fs/serve.go) keeps that window open forever,
+// which is why this method exists and why it returns ENOSYS and nothing
+// else. See TestCreateWithConcurrentGCDoesNotDeadlock in fsx_test.go, which
+// pins this behavior.
+func (f *dbFile) Poll(ctx context.Context, req *fuse.PollRequest, resp *fuse.PollResponse) error {
+	return syscall.ENOSYS
 }

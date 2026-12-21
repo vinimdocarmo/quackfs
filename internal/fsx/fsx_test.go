@@ -2,10 +2,12 @@ package fsx
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -266,20 +268,158 @@ func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
 	}
 }
 
-// WaitForMount attempts to create a file in the mount directory to verify mount is ready
+// TestCreateWithConcurrentGCDoesNotDeadlock pins the FUSE_POLL/netpoller/GC
+// deadlock fix. Before the fix, every open() of a file on the mount made the
+// Go runtime netpoller epoll_ctl(ADD) the fd; on FUSE the kernel turns that
+// into a synchronous FUSE_POLL request to this same process, so a GC
+// stop-the-world overlapping the epoll_ctl deadlocks permanently (STW waits
+// on the thread; the thread waits on a poll reply only the frozen runtime
+// could produce). The fix is answering FUSE_POLL with ENOSYS — see dbFile.Poll
+// and walFile.Poll in fsx.go — which makes the kernel set its no_poll flag
+// and stop issuing FUSE_POLL entirely. The GC-hammering goroutine below
+// exists to make the pre-fix race (probabilistic in the wild) fire reliably.
+// On a regression this test wedges SILENTLY: the frozen runtime cannot run
+// timers, so neither the deadline below nor go test's own timeout fires —
+// only an external kill recovers. The deadline is a safety net for non-fatal
+// hangs, not for the deadlock itself.
+func TestCreateWithConcurrentGCDoesNotDeadlock(t *testing.T) {
+	if os.Getenv("TEST_FUSE_SKIP") == "true" {
+		t.Skip("Skipping FUSE tests")
+	}
+
+	mountDir, _, cleanup, errChan := setupFuseMount(t)
+	defer cleanup()
+
+	// Hammer GC to maximize the odds of a stop-the-world landing while a
+	// thread is inside epoll_ctl on a FUSE file.
+	stopGC := make(chan struct{})
+	gcDone := make(chan struct{})
+	go func() {
+		defer close(gcDone)
+		for {
+			select {
+			case <-stopGC:
+				return
+			default:
+			}
+			runtime.GC()
+			time.Sleep(1 * time.Millisecond)
+		}
+	}()
+	defer func() {
+		close(stopGC)
+		<-gcDone
+	}()
+
+	// A single hard deadline for the whole loop, sized below the harness's
+	// go-test timeout (make test runs -timeout 30s) so this named failure
+	// can fire first. It only catches NON-fatal hangs — a runtime that is
+	// alive but stuck: the pre-fix deadlock freezes the runtime, and no
+	// timer of any kind can fire then.
+	deadline := time.After(15 * time.Second)
+
+	for i := range 100 {
+		// Unique per run and iteration: the suite executes with -shuffle on
+		// and -count > 1 in some loops. WAL files are used because the FUSE
+		// layer only supports removal (os.Remove) for WAL files.
+		path := filepath.Join(mountDir,
+			fmt.Sprintf("gc_deadlock_pin_%d_%d.duckdb.wal", time.Now().UnixNano(), i))
+
+		iterDone := make(chan error, 1)
+		go func() {
+			// os.File is used deliberately here: it is the trigger path
+			// (open → netpoller epoll_ctl → kernel FUSE_POLL).
+			f, err := os.Create(path)
+			if err != nil {
+				iterDone <- err
+				return
+			}
+			if _, err := f.WriteString("deadlock pin"); err != nil {
+				f.Close()
+				iterDone <- err
+				return
+			}
+			if err := f.Close(); err != nil {
+				iterDone <- err
+				return
+			}
+			// Removal can transiently fail with EIO under the GC hammer.
+			// The exact mechanism is unverified; the observable fact is
+			// that the remove round-trip occasionally returns EIO while
+			// runtime.GC() churns. That is a pre-existing wart of the
+			// remove path, not the property this test pins, so a bounded
+			// retry keeps it out of the way.
+			for range 5 {
+				err = os.Remove(path)
+				if err == nil || os.IsNotExist(err) {
+					iterDone <- nil
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			iterDone <- err
+		}()
+
+		select {
+		case err := <-iterDone:
+			if err != nil {
+				t.Fatalf("create/write/close/remove %s failed: %v", path, err)
+			}
+		case <-deadline:
+			// No goroutine dump here on purpose: runtime.Stack needs a
+			// stop-the-world, which is the very thing that deadlocks in
+			// the frozen-runtime case. Plain Fatalf prints fine whenever
+			// the runtime is alive at all.
+			t.Fatalf("mount I/O on %s made no progress within 15s while runtime.GC ran concurrently — possible FUSE_POLL/netpoller/STW deadlock (is the Poll ENOSYS fix from fsx.go missing?)",
+				mountDir)
+		}
+	}
+
+	// Check for any errors from the FUSE server.
+	select {
+	case err := <-errChan:
+		require.NoError(t, err, "FUSE server reported an error")
+	default:
+	}
+}
+
+// waitForMount blocks until the FUSE server answers a real request against
+// the mount. The probe is a raw syscall open/close round-trip: deliberately
+// NOT os.Create/os.Open, because os.File registers its fd with the runtime
+// netpoller (epoll_ctl), which turns a mere readiness probe into exactly the
+// FUSE_POLL/netpoller/GC-STW deadlock that the Poll methods in fsx.go
+// guard against (see dbFile.Poll). Raw syscalls keep the probe outside the
+// netpoller entirely.
 func waitForMount(mountDir string, t *testing.T) {
-	const attempts = 10
-	for range attempts {
-		testFile := filepath.Join(mountDir, "test_mount_ready.duckdb")
-		f, err := os.Create(testFile)
+	t.Helper()
+
+	const (
+		budget  = 5 * time.Second
+		retryIn = 50 * time.Millisecond
+	)
+	probe := filepath.Join(mountDir, "test_mount_ready.duckdb")
+
+	deadline := time.Now().Add(budget)
+	for {
+		// O_CREAT|O_RDWR like the old os.Create probe (O_TRUNC dropped —
+		// irrelevant, every test gets a fresh storage manager); a
+		// successful open proves the server answered a FUSE request
+		// (LOOKUP/CREATE/OPEN).
+		fd, err := syscall.Open(probe, syscall.O_CREAT|syscall.O_RDWR, 0644)
 		if err == nil {
-			f.Close()
-			os.Remove(testFile)
+			syscall.Close(fd)
+			// Removal of a .duckdb file is not supported by the FUSE layer
+			// (ENOSYS for non-WAL files); like the old probe, which ignored
+			// the os.Remove error, leaving the file behind is fine because
+			// every test gets a fresh storage manager.
+			syscall.Unlink(probe)
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("Mount point %s did not answer a probe within %s: %v", mountDir, budget, err)
+		}
+		time.Sleep(retryIn)
 	}
-	t.Fatalf("Mount point %s does not appear to be ready after %d attempts", mountDir, attempts)
 }
 
 // SetupFuseMount creates a temporary mount directory and mounts a FUSE filesystem
