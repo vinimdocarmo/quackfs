@@ -254,9 +254,7 @@ func (dir Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.C
 
 // checkValidExtension checks if the file has a valid extension (.duckdb or .duckdb.wal)
 func checkValidExtension(filename string) bool {
-	return filename == "duckdb.wal" || filename == "duckdb" || filename == "tmp" ||
-		(len(filename) > 0 && (filename[0] != '.' && (strings.HasSuffix(filename, ".duckdb") ||
-			strings.HasSuffix(filename, ".duckdb.wal"))))
+	return storage.IsValidFileName(filename)
 }
 
 type File struct {

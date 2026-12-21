@@ -53,3 +53,15 @@ INNER JOIN
     file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
 WHERE
     file_snapshot_layers.file_id = $1 AND snapshot_layers.version_id = $2;
+
+-- name: CopyFileSnapshotLayers :exec
+INSERT INTO
+    file_snapshot_layers (file_id, snapshot_layer_id)
+SELECT
+    sqlc.arg('targetFileID')::BIGINT,
+    fsl.snapshot_layer_id
+FROM
+    file_snapshot_layers fsl
+WHERE
+    fsl.file_id = sqlc.arg('sourceFileID')::BIGINT
+    AND fsl.snapshot_layer_id <= sqlc.arg('upToLayerID')::BIGINT;

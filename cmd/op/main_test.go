@@ -31,6 +31,17 @@ type fakeVersionStore struct {
 	versions      []sqlc.Version
 	head          string
 	requestedFile string
+	cloneSource   string
+	cloneTarget   string
+	cloneVersion  string
+	cloneErr      error
+}
+
+func (f *fakeVersionStore) Clone(_ context.Context, source, target, version string) error {
+	f.cloneSource = source
+	f.cloneTarget = target
+	f.cloneVersion = version
+	return f.cloneErr
 }
 
 func (f *fakeVersionStore) GetFileVersions(_ context.Context, filename string) ([]sqlc.Version, error) {
@@ -128,6 +139,96 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 			wantCode:     1,
 			wantContains: []string{"flag -file requires a filename", "Usage: op log -file"},
 		},
+		{
+			name:         "clone help",
+			args:         []string{"clone", "-h"},
+			wantCode:     0,
+			wantContains: []string{"Usage: op clone -source", "-target", "-version"},
+		},
+		{
+			name:         "clone missing all flags",
+			args:         []string{"clone"},
+			wantCode:     1,
+			wantContains: []string{"Missing required flag: -source", "Usage: op clone"},
+		},
+		{
+			name:         "clone missing target",
+			args:         []string{"clone", "-source", "source.duckdb", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Missing required flag: -target", "Usage: op clone"},
+		},
+		{
+			name:         "clone missing version",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb"},
+			wantCode:     1,
+			wantContains: []string{"Missing required flag: -version", "Usage: op clone"},
+		},
+		{
+			name:         "clone unknown flag",
+			args:         []string{"clone", "-bogus"},
+			wantCode:     1,
+			wantContains: []string{"flag provided but not defined: -bogus", "Usage: op clone"},
+		},
+		{
+			name:         "clone flag missing value",
+			args:         []string{"clone", "-source"},
+			wantCode:     1,
+			wantContains: []string{"flag needs an argument: -source", "Usage: op clone"},
+		},
+		{
+			name:         "clone flag consumed as value",
+			args:         []string{"clone", "-source", "-target", "target.duckdb", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"flag -source requires a value", "Usage: op clone"},
+		},
+		{
+			name:         "clone unexpected argument",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version", "v1", "extra"},
+			wantCode:     1,
+			wantContains: []string{"Unexpected arguments: extra", "Usage: op clone"},
+		},
+		{
+			name:         "clone rejects wal target",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb.wal", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", "target.duckdb.wal"},
+		},
+		{
+			name:         "clone rejects path in target",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "dir/target.duckdb", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", "dir/target.duckdb"},
+		},
+		{
+			name:         "clone rejects invalid extension target",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.txt", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", "target.txt"},
+		},
+		{
+			name:         "clone rejects legacy bare tmp target",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "tmp", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", `"tmp"`, "251 bytes"},
+		},
+		{
+			name:         "clone rejects legacy bare duckdb target",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "duckdb", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", `"duckdb"`},
+		},
+		{
+			name:         "clone rejects target over byte limit",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", strings.Repeat("a", 245) + ".duckdb", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", "251 bytes"},
+		},
+		{
+			name:         "clone rejects target with nul byte",
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "bad\x00.duckdb", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"Invalid target filename", "NUL"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -149,6 +250,63 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCloneInvokesStorage(t *testing.T) {
+	store := &fakeVersionStore{}
+	openCalls := 0
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		openCalls++
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version", "v1"},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 0, code)
+	assert.Equal(t, 1, openCalls)
+	assert.Equal(t, "source.duckdb", store.cloneSource)
+	assert.Equal(t, "target.duckdb", store.cloneTarget)
+	assert.Equal(t, "v1", store.cloneVersion)
+	assert.Contains(t, stdout.String(), "target.duckdb")
+	assert.Empty(t, stderr.String())
+}
+
+func TestClonePreservesLeadingSpaceTarget(t *testing.T) {
+	store := &fakeVersionStore{}
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"clone", "-source", "source.duckdb", "-target", " leading.duckdb", "-version", "v1"},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 0, code)
+	assert.Equal(t, " leading.duckdb", store.cloneTarget)
+	assert.Empty(t, stderr.String())
+}
+
+func TestCloneReportsStorageErrorsCleanly(t *testing.T) {
+	store := &fakeVersionStore{cloneErr: fmt.Errorf("target file %q already exists", "target.duckdb")}
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version", "v1"},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "already exists")
+	assert.Empty(t, stdout.String())
 }
 
 func TestPlainModePrintsFullVersionTags(t *testing.T) {

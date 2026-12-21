@@ -26,6 +26,30 @@ func (q *Queries) AttachLayerToFile(ctx context.Context, arg AttachLayerToFilePa
 	return err
 }
 
+const copyFileSnapshotLayers = `-- name: CopyFileSnapshotLayers :exec
+INSERT INTO
+    file_snapshot_layers (file_id, snapshot_layer_id)
+SELECT
+    $1::BIGINT,
+    fsl.snapshot_layer_id
+FROM
+    file_snapshot_layers fsl
+WHERE
+    fsl.file_id = $2::BIGINT
+    AND fsl.snapshot_layer_id <= $3::BIGINT
+`
+
+type CopyFileSnapshotLayersParams struct {
+	TargetFileID int64 `json:"targetFileID"`
+	SourceFileID int64 `json:"sourceFileID"`
+	UpToLayerID  int64 `json:"upToLayerID"`
+}
+
+func (q *Queries) CopyFileSnapshotLayers(ctx context.Context, arg CopyFileSnapshotLayersParams) error {
+	_, err := q.exec(ctx, q.copyFileSnapshotLayersStmt, copyFileSnapshotLayers, arg.TargetFileID, arg.SourceFileID, arg.UpToLayerID)
+	return err
+}
+
 const getLayerIDByFileAndVersionID = `-- name: GetLayerIDByFileAndVersionID :one
 SELECT
     snapshot_layers.id

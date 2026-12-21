@@ -17,7 +17,19 @@ import (
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
 )
 
+// ObjectStore is the subset of object storage used by storage.Manager.
+type ObjectStore interface {
+	PutObject(ctx context.Context, key string, data []byte) error
+	GetObject(ctx context.Context, key string, dataRange [2]uint64) ([]byte, error)
+}
+
 func SetupStorageManager(t *testing.T) (*storage.Manager, func()) {
+	return SetupStorageManagerWithObjectStore(t, nil)
+}
+
+// SetupStorageManagerWithObjectStore creates a storage manager backed by the
+// provided object store. When store is nil, the test S3 object store is used.
+func SetupStorageManagerWithObjectStore(t *testing.T, store ObjectStore) (*storage.Manager, func()) {
 	connStr := GetTestConnectionString(t)
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
@@ -27,7 +39,42 @@ func SetupStorageManager(t *testing.T) (*storage.Manager, func()) {
 	// Create a test log
 	log := logger.New(os.Stderr)
 
-	// Set up S3 client for tests
+	if store == nil {
+		store = NewTestObjectStore(t)
+	}
+
+	sm := storage.NewManager(db, store, log)
+
+	cleanup := func() {
+		t.Helper()
+		// Delete all rows in foreign-key-safe order so shuffled test runs
+		// always start from a clean database state.
+		tables := []string{
+			"heads",
+			"file_snapshot_layers",
+			"chunks",
+			"snapshot_layers",
+			"versions",
+			"files",
+		}
+		for _, table := range tables {
+			if _, err := db.Exec("DELETE FROM " + table); err != nil {
+				t.Fatalf("Failed to clean %s table: %v", table, err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Failed to close database connection: %v", err)
+		}
+	}
+
+	return sm, cleanup
+}
+
+// NewTestObjectStore creates the LocalStack-backed S3 object store used by
+// tests, allowing callers to wrap or inspect it before constructing a Manager.
+func NewTestObjectStore(t *testing.T) ObjectStore {
+	t.Helper()
+
 	s3Endpoint := os.Getenv("AWS_ENDPOINT_URL")
 	if s3Endpoint == "" {
 		s3Endpoint = "http://localhost:4566"
@@ -61,33 +108,7 @@ func SetupStorageManager(t *testing.T) (*storage.Manager, func()) {
 		o.DisableLogOutputChecksumValidationSkipped = true
 	})
 
-	objectStore := object.NewS3(s3Client, s3BucketName)
-
-	sm := storage.NewManager(db, objectStore, log)
-
-	cleanup := func() {
-		t.Helper()
-		// Delete all rows in foreign-key-safe order so shuffled test runs
-		// always start from a clean database state.
-		tables := []string{
-			"heads",
-			"file_snapshot_layers",
-			"chunks",
-			"snapshot_layers",
-			"versions",
-			"files",
-		}
-		for _, table := range tables {
-			if _, err := db.Exec("DELETE FROM " + table); err != nil {
-				t.Fatalf("Failed to clean %s table: %v", table, err)
-			}
-		}
-		if err := db.Close(); err != nil {
-			t.Fatalf("Failed to close database connection: %v", err)
-		}
-	}
-
-	return sm, cleanup
+	return object.NewS3(s3Client, s3BucketName)
 }
 
 // GetTestConnectionString returns the PostgreSQL connection string for tests

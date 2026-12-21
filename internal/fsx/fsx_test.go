@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +172,99 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 	}
 }
 
+func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
+	if os.Getenv("TEST_FUSE_SKIP") == "true" {
+		t.Skip("Skipping FUSE tests")
+	}
+
+	ctx := context.Background()
+	walDir := t.TempDir()
+	mountDir, sm, cleanup, errChan := setupFuseMountWithWALDir(t, walDir)
+	defer cleanup()
+
+	sourceName := "e2e_source.duckdb"
+	cloneName := "e2e_clone.duckdb"
+	sourcePath := filepath.Join(mountDir, sourceName)
+	clonePath := filepath.Join(mountDir, cloneName)
+
+	runDuckDB := func(dbPath, sql string) string {
+		t.Helper()
+		cmd := exec.Command("duckdb", dbPath, "-c", sql)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "duckdb command failed: %s", string(output))
+		return string(output)
+	}
+
+	queryCommitted := func(dbPath string) string {
+		t.Helper()
+		cmd := exec.Command("duckdb", dbPath, "-readonly", "-csv", "-noheader", "-c",
+			"SELECT id, value FROM items ORDER BY id;")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "duckdb query failed: %s", string(output))
+		return strings.TrimSpace(string(output))
+	}
+
+	// Create the source database and checkpoint it to produce a committed version.
+	runDuckDB(sourcePath, `
+		PRAGMA disable_checkpoint_on_shutdown;
+		CREATE TABLE items (id INTEGER, value VARCHAR);
+		INSERT INTO items VALUES (1, 'source-initial'), (2, 'shared');
+		CHECKPOINT;
+	`)
+
+	versions, err := sm.GetFileVersions(ctx, sourceName)
+	require.NoError(t, err)
+	require.NotEmpty(t, versions, "checkpoint should create a committed version")
+	sourceVersion := versions[0].Tag
+
+	require.NoError(t, sm.Clone(ctx, sourceName, cloneName, sourceVersion))
+
+	// Both files accept independent SQL writes and checkpoints over FUSE.
+	runDuckDB(sourcePath, `
+		PRAGMA disable_checkpoint_on_shutdown;
+		INSERT INTO items VALUES (3, 'source-only');
+		DELETE FROM items WHERE id = 2;
+		CHECKPOINT;
+	`)
+	runDuckDB(clonePath, `
+		PRAGMA disable_checkpoint_on_shutdown;
+		INSERT INTO items VALUES (4, 'clone-only');
+		UPDATE items SET value = 'clone-shared' WHERE id = 2;
+		CHECKPOINT;
+	`)
+
+	sourceVersionsAfter, err := sm.GetFileVersions(ctx, sourceName)
+	require.NoError(t, err)
+	require.Len(t, sourceVersionsAfter, 2, "source should have inherited and post-fork committed versions")
+	require.Equal(t, sourceVersion, sourceVersionsAfter[1].Tag)
+	sourceLatestTag := sourceVersionsAfter[0].Tag
+	require.NotEqual(t, sourceVersion, sourceLatestTag, "source post-fork checkpoint must commit a new version")
+
+	cloneVersionsAfter, err := sm.GetFileVersions(ctx, cloneName)
+	require.NoError(t, err)
+	require.Len(t, cloneVersionsAfter, 2, "clone should have inherited and post-fork committed versions")
+	require.Equal(t, sourceVersion, cloneVersionsAfter[1].Tag)
+	cloneLatestTag := cloneVersionsAfter[0].Tag
+	require.NotEqual(t, sourceVersion, cloneLatestTag, "clone post-fork checkpoint must commit a new version")
+
+	// Pin both files to their committed post-fork heads so these reads cannot
+	// pass on uncheckpointed active-layer data alone.
+	require.NoError(t, sm.SetHead(ctx, sourceName, sourceLatestTag))
+	require.NoError(t, sm.SetHead(ctx, cloneName, cloneLatestTag))
+
+	sourceRows := queryCommitted(sourcePath)
+	require.Equal(t, "1,source-initial\n3,source-only", sourceRows)
+
+	cloneRows := queryCommitted(clonePath)
+	require.Equal(t, "1,source-initial\n2,clone-shared\n4,clone-only", cloneRows)
+
+	select {
+	case err := <-errChan:
+		require.NoError(t, err, "FUSE server reported an error")
+	default:
+	}
+}
+
 // WaitForMount attempts to create a file in the mount directory to verify mount is ready
 func waitForMount(mountDir string, t *testing.T) {
 	const attempts = 10
@@ -190,6 +284,10 @@ func waitForMount(mountDir string, t *testing.T) {
 // SetupFuseMount creates a temporary mount directory and mounts a FUSE filesystem
 // It returns the mountpoint, a cleanup function, and an error status channel
 func setupFuseMount(t *testing.T) (string, *storage.Manager, func(), chan error) {
+	return setupFuseMountWithWALDir(t, "/tmp")
+}
+
+func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Manager, func(), chan error) {
 	// Create a temporary mount directory
 	mountDir, err := os.MkdirTemp("", "fusemnt")
 	if err != nil {
@@ -213,7 +311,7 @@ func setupFuseMount(t *testing.T) (string, *storage.Manager, func(), chan error)
 
 	// Serve the filesystem in a goroutine
 	go func() {
-		errChan <- fs.Serve(conn, NewFS(sm, log, "/tmp"))
+		errChan <- fs.Serve(conn, NewFS(sm, log, walDir))
 	}()
 
 	// Create cleanup function

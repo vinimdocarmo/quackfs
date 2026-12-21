@@ -102,6 +102,15 @@ func (ms *MetadataStore) InsertFile(ctx context.Context, name string) (uint64, e
 	return fileID, nil
 }
 
+func (ms *MetadataStore) InsertFileTx(ctx context.Context, tx *sql.Tx, name string) (uint64, error) {
+	fileID, err := ms.queries.WithTx(tx).InsertFile(ctx, name)
+	if err != nil {
+		return 0, err
+	}
+
+	return fileID, nil
+}
+
 func (ms *MetadataStore) GetAllFiles(ctx context.Context) ([]sqlc.File, error) {
 	return ms.queries.GetAllFiles(ctx)
 }
@@ -225,6 +234,18 @@ func (ms *MetadataStore) AttachLayerToFile(ctx context.Context, tx *sql.Tx, file
 	})
 	if err != nil {
 		return fmt.Errorf("failed to attach layer to file: %w", err)
+	}
+	return nil
+}
+
+func (ms *MetadataStore) CopyFileSnapshotLayers(ctx context.Context, tx *sql.Tx, targetFileID, sourceFileID, upToLayerID uint64) error {
+	err := ms.queries.WithTx(tx).CopyFileSnapshotLayers(ctx, sqlc.CopyFileSnapshotLayersParams{
+		TargetFileID: int64(targetFileID),
+		SourceFileID: int64(sourceFileID),
+		UpToLayerID:  int64(upToLayerID),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to copy snapshot layers: %w", err)
 	}
 	return nil
 }
