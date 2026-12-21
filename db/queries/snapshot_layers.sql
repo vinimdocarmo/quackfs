@@ -17,17 +17,25 @@ ORDER BY
     snapshot_layers.id ASC;
 
 -- name: InsertLayer :one
-WITH allocated AS (
-    SELECT nextval(pg_get_serial_sequence('snapshot_layers', 'id')) AS id
+WITH published AS (
+    SELECT COALESCE(MAX(snapshot_layer_id), 0) AS latest_id
+    FROM file_snapshot_layers
+    WHERE file_id = sqlc.arg('file_id')::BIGINT
+), allocated AS (
+    SELECT
+        CASE WHEN sqlc.arg('upload_id')::BIGINT > latest_id
+            THEN sqlc.arg('upload_id')::BIGINT
+            ELSE nextval(pg_get_serial_sequence('snapshot_layers', 'id'))
+        END AS id,
+        latest_id
+    FROM published
 )
 INSERT INTO
     snapshot_layers (id, version_id, object_key)
 SELECT
-    allocated.id,
-    $1,
-    'layers/' || allocated.id::TEXT
-FROM
-    allocated
+    id, sqlc.arg('version_id'), 'layers/' || sqlc.arg('upload_id')::BIGINT::TEXT
+FROM allocated
+WHERE id > latest_id
 RETURNING id, object_key;
 
 -- name: AttachLayerToFile :exec

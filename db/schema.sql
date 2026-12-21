@@ -1,4 +1,4 @@
-CREATE EXTENSION btree_gist;
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 -- Create files table
 CREATE TABLE IF NOT EXISTS files (
@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS snapshot_layers (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     version_id BIGINT NOT NULL UNIQUE REFERENCES versions(id),
     object_key VARCHAR(255) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoint_upload_reservations (
+    upload_id BIGINT PRIMARY KEY,
+    file_id BIGINT NOT NULL REFERENCES files(id),
+    candidate_sha256 BYTEA NOT NULL CHECK (octet_length(candidate_sha256) = 32),
+    UNIQUE (file_id, candidate_sha256)
 );
 
 -- Create file_snapshot_layers join table

@@ -2,10 +2,13 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/charmbracelet/log"
@@ -27,10 +30,20 @@ type objectStore interface {
 type Manager struct {
 	db          *sql.DB
 	log         *log.Logger
-	mu          sync.RWMutex               // Add a mutex to protect memtable
-	memtable    map[uint64]*metadata.Layer // Stores a mapping of file ids to their active layer
+	mu          sync.RWMutex
+	memtable    map[uint64]*activeLayer
 	objectStore objectStore
 	metaStore   *metadata.MetadataStore
+}
+
+type activeLayer struct {
+	metadata.Layer
+	uncertainCommit *checkpointPublication
+}
+
+type checkpointPublication struct {
+	layerID   uint64
+	versionID uint64
 }
 
 // NewManager creates (or reloads) a StorageManager using the provided metadataStore.
@@ -41,7 +54,7 @@ func NewManager(db *sql.DB, store objectStore, log *log.Logger) *Manager {
 	sm := &Manager{
 		db:          db,
 		log:         managerLog,
-		memtable:    make(map[uint64]*metadata.Layer),
+		memtable:    make(map[uint64]*activeLayer),
 		objectStore: store,
 		metaStore:   metadata.NewMetadataStore(db),
 	}
@@ -74,15 +87,21 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 		return fmt.Errorf("failed to check head version: %w", err)
 	}
 
-	activeLayer, exists := mgr.memtable[fileID]
+	if active := mgr.memtable[fileID]; active != nil && active.uncertainCommit != nil {
+		if err := mgr.reconcileCheckpointBeforeWrite(ctx, fileID); err != nil {
+			return err
+		}
+	}
+
+	active, exists := mgr.memtable[fileID]
 	if !exists {
-		activeLayer = &metadata.Layer{
+		active = &activeLayer{Layer: metadata.Layer{
 			FileID: fileID,
 			Chunks: []metadata.Chunk{},
 			Data:   []byte{},
 			Active: true,
-		}
-		mgr.memtable[fileID] = activeLayer
+		}}
+		mgr.memtable[fileID] = active
 	}
 
 	fileSize, err := mgr.calcSizeOf(ctx, fileID, 0)
@@ -98,12 +117,12 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 		// Create a buffer of zero bytes
 		zeroes := make([]byte, bytesToAdd)
 
-		appendActiveChunk(activeLayer, zeroes, [2]uint64{fileSize, fileSize + bytesToAdd})
+		appendActiveChunk(&active.Layer, zeroes, [2]uint64{fileSize, fileSize + bytesToAdd})
 	}
 
-	mgr.log.Debug("active layer info", "chunks", len(activeLayer.Chunks), "bytes", humanize.Bytes(activeLayer.Size))
+	mgr.log.Debug("active layer info", "chunks", len(active.Chunks), "bytes", humanize.Bytes(active.Size))
 
-	appendActiveChunk(activeLayer, data, [2]uint64{offset, offset + uint64(len(data))})
+	appendActiveChunk(&active.Layer, data, [2]uint64{offset, offset + uint64(len(data))})
 
 	return nil
 }
@@ -145,7 +164,7 @@ func (mgr *Manager) GetActiveLayerData(ctx context.Context, fileID uint64) []byt
 		return nil
 	}
 
-	return l.Data
+	return slices.Clone(l.Data)
 }
 
 func (mgr *Manager) SizeOf(ctx context.Context, filename string) (uint64, error) {
@@ -214,7 +233,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 	activeLayer, exists := mgr.memtable[fileID]
 	var activeLayerPtr *metadata.Layer
 	if exists {
-		activeLayerPtr = activeLayer
+		activeLayerPtr = &activeLayer.Layer
 	}
 
 	chunks, err := mgr.metaStore.GetAllOverlappingChunks(ctx, tx, fileID, [2]uint64{offset, offset + size},
@@ -462,39 +481,35 @@ func (mgr *Manager) calcSizeOf(ctx context.Context, fileID, versionedLayerID uin
 
 // Checkpoint persists the active layer to storage and creates a new version
 func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version string) error {
-	mgr.mu.Lock()         // Lock before accessing activeLayers
-	defer mgr.mu.Unlock() // Ensure unlock when function returns
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
 
+	for {
+		reserved, err := mgr.checkpointTransaction(ctx, filename, version)
+		if err != nil || !reserved {
+			return err
+		}
+	}
+}
+
+// checkpointTransaction reports whether it committed a new upload reservation
+// and the caller must retry under a fresh transaction before uploading.
+func (mgr *Manager) checkpointTransaction(ctx context.Context, filename string, version string) (bool, error) {
 	tx, err := mgr.db.BeginTx(ctx, nil)
 	if err != nil {
 		mgr.log.Error("Failed to begin transaction", "error", err)
-		return err
+		return false, err
 	}
-
-	committed := false
-	// Setup deferred rollback in case of error or panic
-	defer func() {
-		if p := recover(); p != nil {
-			if rbErr := tx.Rollback(); rbErr != nil {
-				mgr.log.Error("Failed to rollback transaction after panic", "error", rbErr)
-			}
-			// Re-panic after rollback
-			panic(p)
-		} else if !committed {
-			if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
-				mgr.log.Error("Failed to rollback transaction", "error", rbErr)
-			}
-		}
-	}()
+	defer tx.Rollback()
 
 	fileID, err := mgr.metaStore.GetFileIDByName(ctx, filename, metadata.WithTx(tx))
 	if err != nil {
 		if err == types.ErrNotFound {
 			mgr.log.Warn("File not found, nothing to checkpoint", "filename", filename)
-			return nil
+			return false, nil
 		}
 		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
-		return fmt.Errorf("failed to get file ID: %w", err)
+		return false, fmt.Errorf("failed to get file ID: %w", err)
 	}
 
 	// Serialize checkpoints for the same file at the database transaction
@@ -502,17 +517,22 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 	err = mgr.metaStore.LockFileForCheckpoint(ctx, tx, fileID)
 	if err != nil {
 		mgr.log.Error("Failed to lock file for checkpoint", "filename", filename, "error", err)
-		return fmt.Errorf("failed to lock file for checkpoint: %w", err)
+		return false, err
+	}
+
+	published, err := mgr.reconcileCheckpoint(ctx, tx, fileID)
+	if err != nil || published {
+		return false, err
 	}
 
 	// Check if file has a head pointer, if so it's in read-only mode
 	_, _, err = mgr.metaStore.GetHeadVersion(ctx, fileID, metadata.WithTx(tx))
 	if err == nil {
 		mgr.log.Error("Cannot checkpoint file with head pointing to version", "filename", filename)
-		return fmt.Errorf("cannot checkpoint file: %s is in read-only mode because a head is set, use DeleteHead first", filename)
+		return false, fmt.Errorf("cannot checkpoint file: %s is in read-only mode because a head is set, use DeleteHead first", filename)
 	} else if err != types.ErrNotFound {
 		mgr.log.Error("Failed to check head version", "filename", filename, "error", err)
-		return fmt.Errorf("failed to check head version: %w", err)
+		return false, fmt.Errorf("failed to check head version: %w", err)
 	}
 
 	// Reject duplicate version tags within the same file while allowing
@@ -520,65 +540,138 @@ func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version str
 	_, err = mgr.metaStore.GetVersionIDByFileAndTag(ctx, tx, fileID, version)
 	if err == nil {
 		mgr.log.Error("Version tag already exists for file", "filename", filename, "tag", version)
-		return fmt.Errorf("version tag %q already exists for file %s", version, filename)
+		return false, fmt.Errorf("version tag %q already exists for file %s", version, filename)
 	}
 	if err != types.ErrNotFound {
 		mgr.log.Error("Failed to check existing version tag", "tag", version, "error", err)
-		return fmt.Errorf("failed to check existing version tag: %w", err)
+		return false, fmt.Errorf("failed to check existing version tag: %w", err)
 	}
 
-	activeLayer, exists := mgr.memtable[fileID]
-	if !exists || len(activeLayer.Data) == 0 {
+	active := mgr.memtable[fileID]
+	if active == nil || len(active.Data) == 0 {
 		mgr.log.Warn("No active layer or data to checkpoint", "filename", filename)
-		return nil // No active layer means no changes to checkpoint
+		return false, nil
+	}
+
+	digest := active.checkpointDigest()
+	uploadID, err := mgr.metaStore.FindCheckpointUploadReservation(ctx, tx, fileID, digest[:])
+	if err == types.ErrNotFound {
+		if err := mgr.metaStore.ReserveCheckpointUpload(ctx, tx, fileID, digest[:]); err != nil {
+			return false, fmt.Errorf("failed to reserve checkpoint upload: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("failed to commit checkpoint reservation: %w", err)
+		}
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to find checkpoint reservation: %w", err)
 	}
 
 	versionID, err := mgr.metaStore.InsertVersion(ctx, tx, version)
 	if err != nil {
 		mgr.log.Error("Failed to insert new version", "tag", version, "error", err)
-		return fmt.Errorf("failed to insert new version: %w", err)
+		return false, fmt.Errorf("failed to insert new version: %w", err)
 	}
 
-	// Object keys are scoped to the immutable layer rather than the source
-	// filename or file ID so shared layers remain addressable independently.
-	layerID, objectKey, err := mgr.metaStore.InsertLayer(ctx, tx, versionID)
+	layerID, objectKey, err := mgr.metaStore.InsertLayer(ctx, tx, fileID, uploadID, versionID)
 	if err != nil {
 		mgr.log.Error("Failed to insert layer", "error", err)
-		return fmt.Errorf("failed to insert layer: %w", err)
+		return false, err
 	}
 
-	err = mgr.objectStore.PutObject(ctx, objectKey, activeLayer.Data)
+	err = mgr.objectStore.PutObject(ctx, objectKey, active.Data)
 	if err != nil {
 		mgr.log.Error("Failed to upload data to object store", "error", err)
-		return fmt.Errorf("failed to upload data to object store: %w", err)
+		return false, fmt.Errorf("failed to upload data to object store: %w", err)
 	}
 
 	err = mgr.metaStore.AttachLayerToFile(ctx, tx, fileID, layerID)
 	if err != nil {
 		mgr.log.Error("Failed to attach layer to file", "error", err)
-		return fmt.Errorf("failed to attach layer to file: %w", err)
+		return false, fmt.Errorf("failed to attach layer to file: %w", err)
 	}
 
-	for _, c := range activeLayer.Chunks {
+	for _, c := range active.Chunks {
 		err = mgr.metaStore.InsertChunk(ctx, layerID, c, metadata.WithTx(tx))
 		if err != nil {
 			mgr.log.Error("Failed to commit layer's chunks", "error", err)
-			return fmt.Errorf("failed to commit layer's chunks: %w", err)
+			return false, fmt.Errorf("failed to commit layer's chunks: %w", err)
 		}
+	}
+
+	if err := mgr.metaStore.DeleteCheckpointUploadReservation(ctx, tx, uploadID); err != nil {
+		return false, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
 	}
 
 	err = tx.Commit()
 	if err != nil {
+		active.uncertainCommit = &checkpointPublication{layerID: layerID, versionID: versionID}
 		mgr.log.Error("Failed to commit transaction", "error", err)
-		return fmt.Errorf("failed to commit transaction: %w", err)
+		return false, fmt.Errorf("failed to commit transaction: %w", err)
 	}
-	committed = true
 
 	delete(mgr.memtable, fileID)
 
 	mgr.log.Debug("Checkpoint successful", "layerID", layerID, "objectKey", objectKey)
 
-	return nil
+	return false, nil
+}
+
+func (active *activeLayer) checkpointDigest() [sha256.Size]byte {
+	hash := sha256.New()
+	var spans [32]byte
+
+	binary.BigEndian.PutUint64(spans[:8], uint64(len(active.Data)))
+	hash.Write(spans[:8])
+	hash.Write(active.Data)
+	for _, chunk := range active.Chunks {
+		binary.BigEndian.PutUint64(spans[:8], chunk.LayerRange[0])
+		binary.BigEndian.PutUint64(spans[8:16], chunk.LayerRange[1])
+		binary.BigEndian.PutUint64(spans[16:24], chunk.FileRange[0])
+		binary.BigEndian.PutUint64(spans[24:], chunk.FileRange[1])
+		hash.Write(spans[:])
+	}
+
+	var digest [sha256.Size]byte
+	hash.Sum(digest[:0])
+	return digest
+}
+
+func (mgr *Manager) reconcileCheckpointBeforeWrite(ctx context.Context, fileID uint64) error {
+	tx, err := mgr.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin checkpoint reconciliation: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := mgr.metaStore.LockFileForCheckpoint(ctx, tx, fileID); err != nil {
+		return err
+	}
+	_, err = mgr.reconcileCheckpoint(ctx, tx, fileID)
+	return err
+}
+
+// reconcileCheckpoint requires both mgr.mu and the per-file advisory lock.
+func (mgr *Manager) reconcileCheckpoint(ctx context.Context, tx *sql.Tx, fileID uint64) (bool, error) {
+	active := mgr.memtable[fileID]
+	if active == nil || active.uncertainCommit == nil {
+		return false, nil
+	}
+
+	// The version ID distinguishes our commit from another manager publishing
+	// the same reserved candidate after our transaction rolled back.
+	pending := active.uncertainCommit
+	layerID, err := mgr.metaStore.GetLayerIDByFileAndVersionID(ctx, fileID, pending.versionID, metadata.WithTx(tx))
+	if err != nil && err != types.ErrNotFound {
+		return false, fmt.Errorf("failed to reconcile checkpoint: %w", err)
+	}
+	if layerID == pending.layerID {
+		delete(mgr.memtable, fileID)
+		return true, nil
+	}
+	active.uncertainCommit = nil
+	return false, nil
 }
 
 // GetAllFiles returns a list of all files in the database

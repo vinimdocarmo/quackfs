@@ -55,6 +55,7 @@ func SetupStorageManagerWithObjectStore(t *testing.T, store ObjectStore) (*stora
 			"chunks",
 			"snapshot_layers",
 			"versions",
+			"checkpoint_upload_reservations",
 			"files",
 		}
 		for _, table := range tables {

@@ -33,8 +33,14 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.copyFileSnapshotLayersStmt, err = db.PrepareContext(ctx, copyFileSnapshotLayers); err != nil {
 		return nil, fmt.Errorf("error preparing query CopyFileSnapshotLayers: %w", err)
 	}
+	if q.deleteCheckpointUploadReservationStmt, err = db.PrepareContext(ctx, deleteCheckpointUploadReservation); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteCheckpointUploadReservation: %w", err)
+	}
 	if q.deleteHeadStmt, err = db.PrepareContext(ctx, deleteHead); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteHead: %w", err)
+	}
+	if q.findCheckpointUploadReservationStmt, err = db.PrepareContext(ctx, findCheckpointUploadReservation); err != nil {
+		return nil, fmt.Errorf("error preparing query FindCheckpointUploadReservation: %w", err)
 	}
 	if q.getAllFilesStmt, err = db.PrepareContext(ctx, getAllFiles); err != nil {
 		return nil, fmt.Errorf("error preparing query GetAllFiles: %w", err)
@@ -81,6 +87,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.lockFileForCheckpointStmt, err = db.PrepareContext(ctx, lockFileForCheckpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query LockFileForCheckpoint: %w", err)
 	}
+	if q.reserveCheckpointUploadStmt, err = db.PrepareContext(ctx, reserveCheckpointUpload); err != nil {
+		return nil, fmt.Errorf("error preparing query ReserveCheckpointUpload: %w", err)
+	}
 	if q.setHeadStmt, err = db.PrepareContext(ctx, setHead); err != nil {
 		return nil, fmt.Errorf("error preparing query SetHead: %w", err)
 	}
@@ -104,9 +113,19 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing copyFileSnapshotLayersStmt: %w", cerr)
 		}
 	}
+	if q.deleteCheckpointUploadReservationStmt != nil {
+		if cerr := q.deleteCheckpointUploadReservationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteCheckpointUploadReservationStmt: %w", cerr)
+		}
+	}
 	if q.deleteHeadStmt != nil {
 		if cerr := q.deleteHeadStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing deleteHeadStmt: %w", cerr)
+		}
+	}
+	if q.findCheckpointUploadReservationStmt != nil {
+		if cerr := q.findCheckpointUploadReservationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing findCheckpointUploadReservationStmt: %w", cerr)
 		}
 	}
 	if q.getAllFilesStmt != nil {
@@ -184,6 +203,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing lockFileForCheckpointStmt: %w", cerr)
 		}
 	}
+	if q.reserveCheckpointUploadStmt != nil {
+		if cerr := q.reserveCheckpointUploadStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing reserveCheckpointUploadStmt: %w", cerr)
+		}
+	}
 	if q.setHeadStmt != nil {
 		if cerr := q.setHeadStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing setHeadStmt: %w", cerr)
@@ -226,53 +250,59 @@ func (q *Queries) queryRow(ctx context.Context, stmt *sql.Stmt, query string, ar
 }
 
 type Queries struct {
-	db                                  DBTX
-	tx                                  *sql.Tx
-	attachLayerToFileStmt               *sql.Stmt
-	calcFileSizeStmt                    *sql.Stmt
-	copyFileSnapshotLayersStmt          *sql.Stmt
-	deleteHeadStmt                      *sql.Stmt
-	getAllFilesStmt                     *sql.Stmt
-	getAllHeadsStmt                     *sql.Stmt
-	getFileIDByNameStmt                 *sql.Stmt
-	getFileVersionsStmt                 *sql.Stmt
-	getHeadVersionStmt                  *sql.Stmt
-	getLayerIDByFileAndVersionIDStmt    *sql.Stmt
-	getLayersByFileIDStmt               *sql.Stmt
-	getObjectKeyStmt                    *sql.Stmt
-	getOverlappingChunksWithVersionStmt *sql.Stmt
-	getVersionIDByFileAndTagStmt        *sql.Stmt
-	insertChunkStmt                     *sql.Stmt
-	insertFileStmt                      *sql.Stmt
-	insertLayerStmt                     *sql.Stmt
-	insertVersionStmt                   *sql.Stmt
-	lockFileForCheckpointStmt           *sql.Stmt
-	setHeadStmt                         *sql.Stmt
+	db                                    DBTX
+	tx                                    *sql.Tx
+	attachLayerToFileStmt                 *sql.Stmt
+	calcFileSizeStmt                      *sql.Stmt
+	copyFileSnapshotLayersStmt            *sql.Stmt
+	deleteCheckpointUploadReservationStmt *sql.Stmt
+	deleteHeadStmt                        *sql.Stmt
+	findCheckpointUploadReservationStmt   *sql.Stmt
+	getAllFilesStmt                       *sql.Stmt
+	getAllHeadsStmt                       *sql.Stmt
+	getFileIDByNameStmt                   *sql.Stmt
+	getFileVersionsStmt                   *sql.Stmt
+	getHeadVersionStmt                    *sql.Stmt
+	getLayerIDByFileAndVersionIDStmt      *sql.Stmt
+	getLayersByFileIDStmt                 *sql.Stmt
+	getObjectKeyStmt                      *sql.Stmt
+	getOverlappingChunksWithVersionStmt   *sql.Stmt
+	getVersionIDByFileAndTagStmt          *sql.Stmt
+	insertChunkStmt                       *sql.Stmt
+	insertFileStmt                        *sql.Stmt
+	insertLayerStmt                       *sql.Stmt
+	insertVersionStmt                     *sql.Stmt
+	lockFileForCheckpointStmt             *sql.Stmt
+	reserveCheckpointUploadStmt           *sql.Stmt
+	setHeadStmt                           *sql.Stmt
 }
 
 func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 	return &Queries{
-		db:                                  tx,
-		tx:                                  tx,
-		attachLayerToFileStmt:               q.attachLayerToFileStmt,
-		calcFileSizeStmt:                    q.calcFileSizeStmt,
-		copyFileSnapshotLayersStmt:          q.copyFileSnapshotLayersStmt,
-		deleteHeadStmt:                      q.deleteHeadStmt,
-		getAllFilesStmt:                     q.getAllFilesStmt,
-		getAllHeadsStmt:                     q.getAllHeadsStmt,
-		getFileIDByNameStmt:                 q.getFileIDByNameStmt,
-		getFileVersionsStmt:                 q.getFileVersionsStmt,
-		getHeadVersionStmt:                  q.getHeadVersionStmt,
-		getLayerIDByFileAndVersionIDStmt:    q.getLayerIDByFileAndVersionIDStmt,
-		getLayersByFileIDStmt:               q.getLayersByFileIDStmt,
-		getObjectKeyStmt:                    q.getObjectKeyStmt,
-		getOverlappingChunksWithVersionStmt: q.getOverlappingChunksWithVersionStmt,
-		getVersionIDByFileAndTagStmt:        q.getVersionIDByFileAndTagStmt,
-		insertChunkStmt:                     q.insertChunkStmt,
-		insertFileStmt:                      q.insertFileStmt,
-		insertLayerStmt:                     q.insertLayerStmt,
-		insertVersionStmt:                   q.insertVersionStmt,
-		lockFileForCheckpointStmt:           q.lockFileForCheckpointStmt,
-		setHeadStmt:                         q.setHeadStmt,
+		db:                                    tx,
+		tx:                                    tx,
+		attachLayerToFileStmt:                 q.attachLayerToFileStmt,
+		calcFileSizeStmt:                      q.calcFileSizeStmt,
+		copyFileSnapshotLayersStmt:            q.copyFileSnapshotLayersStmt,
+		deleteCheckpointUploadReservationStmt: q.deleteCheckpointUploadReservationStmt,
+		deleteHeadStmt:                        q.deleteHeadStmt,
+		findCheckpointUploadReservationStmt:   q.findCheckpointUploadReservationStmt,
+		getAllFilesStmt:                       q.getAllFilesStmt,
+		getAllHeadsStmt:                       q.getAllHeadsStmt,
+		getFileIDByNameStmt:                   q.getFileIDByNameStmt,
+		getFileVersionsStmt:                   q.getFileVersionsStmt,
+		getHeadVersionStmt:                    q.getHeadVersionStmt,
+		getLayerIDByFileAndVersionIDStmt:      q.getLayerIDByFileAndVersionIDStmt,
+		getLayersByFileIDStmt:                 q.getLayersByFileIDStmt,
+		getObjectKeyStmt:                      q.getObjectKeyStmt,
+		getOverlappingChunksWithVersionStmt:   q.getOverlappingChunksWithVersionStmt,
+		getVersionIDByFileAndTagStmt:          q.getVersionIDByFileAndTagStmt,
+		insertChunkStmt:                       q.insertChunkStmt,
+		insertFileStmt:                        q.insertFileStmt,
+		insertLayerStmt:                       q.insertLayerStmt,
+		insertVersionStmt:                     q.insertVersionStmt,
+		lockFileForCheckpointStmt:             q.lockFileForCheckpointStmt,
+		reserveCheckpointUploadStmt:           q.reserveCheckpointUploadStmt,
+		setHeadStmt:                           q.setHeadStmt,
 	}
 }

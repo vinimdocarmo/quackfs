@@ -211,12 +211,38 @@ func (ms *MetadataStore) InsertVersion(ctx context.Context, tx *sql.Tx, version 
 	return versionID, nil
 }
 
-func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, versionID uint64) (uint64, string, error) {
-	row, err := ms.queries.WithTx(tx).InsertLayer(ctx, versionID)
+func (ms *MetadataStore) InsertLayer(ctx context.Context, tx *sql.Tx, fileID, uploadID, versionID uint64) (uint64, string, error) {
+	layer, err := ms.queries.WithTx(tx).InsertLayer(ctx, sqlc.InsertLayerParams{
+		FileID:    int64(fileID),
+		UploadID:  int64(uploadID),
+		VersionID: versionID,
+	})
 	if err != nil {
 		return 0, "", fmt.Errorf("failed to insert layer: %w", err)
 	}
-	return row.ID, row.ObjectKey, nil
+	return layer.ID, layer.ObjectKey, nil
+}
+
+func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, fileID uint64, digest []byte) (uint64, error) {
+	uploadID, err := ms.queries.WithTx(tx).FindCheckpointUploadReservation(ctx, sqlc.FindCheckpointUploadReservationParams{
+		FileID:          int64(fileID),
+		CandidateSha256: digest,
+	})
+	if err == sql.ErrNoRows {
+		return 0, types.ErrNotFound
+	}
+	return uint64(uploadID), err
+}
+
+func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, tx *sql.Tx, fileID uint64, digest []byte) error {
+	return ms.queries.WithTx(tx).ReserveCheckpointUpload(ctx, sqlc.ReserveCheckpointUploadParams{
+		FileID:          int64(fileID),
+		CandidateSha256: digest,
+	})
+}
+
+func (ms *MetadataStore) DeleteCheckpointUploadReservation(ctx context.Context, tx *sql.Tx, uploadID uint64) error {
+	return ms.queries.WithTx(tx).DeleteCheckpointUploadReservation(ctx, int64(uploadID))
 }
 
 func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, tx *sql.Tx, fileID uint64) error {

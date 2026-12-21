@@ -10,6 +10,12 @@ import (
 	"github.com/vinimdocarmo/quackfs/db/types"
 )
 
+type CheckpointUploadReservation struct {
+	UploadID        int64  `json:"uploadId"`
+	FileID          int64  `json:"fileId"`
+	CandidateSha256 []byte `json:"candidateSha256"`
+}
+
 type Chunk struct {
 	ID              int64        `json:"id"`
 	SnapshotLayerID uint64       `json:"snapshotLayerId"`
