@@ -30,6 +30,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.calcFileSizeStmt, err = db.PrepareContext(ctx, calcFileSize); err != nil {
 		return nil, fmt.Errorf("error preparing query CalcFileSize: %w", err)
 	}
+	if q.copyFileSnapshotLayersStmt, err = db.PrepareContext(ctx, copyFileSnapshotLayers); err != nil {
+		return nil, fmt.Errorf("error preparing query CopyFileSnapshotLayers: %w", err)
+	}
 	if q.deleteHeadStmt, err = db.PrepareContext(ctx, deleteHead); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteHead: %w", err)
 	}
@@ -94,6 +97,11 @@ func (q *Queries) Close() error {
 	if q.calcFileSizeStmt != nil {
 		if cerr := q.calcFileSizeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing calcFileSizeStmt: %w", cerr)
+		}
+	}
+	if q.copyFileSnapshotLayersStmt != nil {
+		if cerr := q.copyFileSnapshotLayersStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing copyFileSnapshotLayersStmt: %w", cerr)
 		}
 	}
 	if q.deleteHeadStmt != nil {
@@ -222,6 +230,7 @@ type Queries struct {
 	tx                                  *sql.Tx
 	attachLayerToFileStmt               *sql.Stmt
 	calcFileSizeStmt                    *sql.Stmt
+	copyFileSnapshotLayersStmt          *sql.Stmt
 	deleteHeadStmt                      *sql.Stmt
 	getAllFilesStmt                     *sql.Stmt
 	getAllHeadsStmt                     *sql.Stmt
@@ -247,6 +256,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		tx:                                  tx,
 		attachLayerToFileStmt:               q.attachLayerToFileStmt,
 		calcFileSizeStmt:                    q.calcFileSizeStmt,
+		copyFileSnapshotLayersStmt:          q.copyFileSnapshotLayersStmt,
 		deleteHeadStmt:                      q.deleteHeadStmt,
 		getAllFilesStmt:                     q.getAllFilesStmt,
 		getAllHeadsStmt:                     q.getAllHeadsStmt,

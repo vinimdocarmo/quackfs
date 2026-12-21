@@ -3,12 +3,14 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
 
 	"github.com/charmbracelet/log"
 	"github.com/dustin/go-humanize"
+	"github.com/lib/pq"
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/storage/metadata"
@@ -307,6 +309,100 @@ func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error)
 
 	mgr.log.Debug("File inserted successfully", "name", name, "fileID", fileID)
 	return fileID, nil
+}
+
+// Clone creates a new writable file that shares all committed snapshot layers
+// from source up to and including the requested version. It copies only
+// metadata associations in a single transaction and never writes to the object
+// store. Uncommitted active data and WAL files are not part of a clone.
+func (mgr *Manager) Clone(ctx context.Context, source, target, version string) error {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+
+	if err := ValidateDatabaseFilename(target); err != nil {
+		return err
+	}
+	if source == "" {
+		return fmt.Errorf("source filename must not be empty")
+	}
+	if version == "" {
+		return fmt.Errorf("version must not be empty")
+	}
+
+	tx, err := mgr.db.BeginTx(ctx, nil)
+	if err != nil {
+		mgr.log.Error("Failed to begin clone transaction", "error", err)
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+
+	committed := false
+	defer func() {
+		if p := recover(); p != nil {
+			if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
+				mgr.log.Error("Failed to rollback transaction after panic", "error", rbErr)
+			}
+			panic(p)
+		} else if !committed {
+			if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
+				mgr.log.Error("Failed to rollback transaction", "error", rbErr)
+			}
+		}
+	}()
+
+	sourceID, err := mgr.metaStore.GetFileIDByName(ctx, source, metadata.WithTx(tx))
+	if err != nil {
+		if errors.Is(err, types.ErrNotFound) {
+			return fmt.Errorf("source file %q not found", source)
+		}
+		mgr.log.Error("Failed to get source file ID", "source", source, "error", err)
+		return fmt.Errorf("failed to get source file ID: %w", err)
+	}
+
+	versionID, err := mgr.metaStore.GetVersionIDByFileAndTag(ctx, tx, sourceID, version)
+	if err != nil {
+		if errors.Is(err, types.ErrNotFound) {
+			return fmt.Errorf("version %q not found for file %s", version, source)
+		}
+		mgr.log.Error("Failed to resolve source version", "source", source, "version", version, "error", err)
+		return fmt.Errorf("failed to resolve version %q: %w", version, err)
+	}
+
+	layerID, err := mgr.metaStore.GetLayerIDByFileAndVersionID(ctx, sourceID, versionID, metadata.WithTx(tx))
+	if err != nil {
+		if errors.Is(err, types.ErrNotFound) {
+			return fmt.Errorf("version %q not found for file %s", version, source)
+		}
+		mgr.log.Error("Failed to resolve source layer", "source", source, "version", version, "error", err)
+		return fmt.Errorf("failed to resolve snapshot layer for version %q: %w", version, err)
+	}
+
+	targetID, err := mgr.metaStore.InsertFileTx(ctx, tx, target)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return fmt.Errorf("target file %q already exists", target)
+		}
+		mgr.log.Error("Failed to create clone target file", "target", target, "error", err)
+		return fmt.Errorf("failed to create target file %q: %w", target, err)
+	}
+
+	if err := mgr.metaStore.CopyFileSnapshotLayers(ctx, tx, targetID, sourceID, layerID); err != nil {
+		mgr.log.Error("Failed to copy snapshot layers to clone", "source", source, "target", target, "error", err)
+		return fmt.Errorf("failed to copy snapshot layers: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		mgr.log.Error("Failed to commit clone transaction", "error", err)
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	committed = true
+
+	mgr.log.Info("File cloned successfully", "source", source, "target", target, "version", version)
+	return nil
+}
+
+func isUniqueViolation(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "23505"
 }
 
 // resolveHeadLayerID returns the head's snapshot layer ID and version tag.

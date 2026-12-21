@@ -11,6 +11,7 @@ import (
 type Querier interface {
 	AttachLayerToFile(ctx context.Context, arg AttachLayerToFileParams) error
 	CalcFileSize(ctx context.Context, arg CalcFileSizeParams) (int64, error)
+	CopyFileSnapshotLayers(ctx context.Context, arg CopyFileSnapshotLayersParams) error
 	DeleteHead(ctx context.Context, fileID uint64) error
 	GetAllFiles(ctx context.Context) ([]File, error)
 	GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error)

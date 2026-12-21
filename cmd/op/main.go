@@ -42,12 +42,13 @@ const (
 
 var errTerminalTooNarrow = errors.New("terminal is too narrow to display full version tags")
 
-// versionStore is the subset of storage.Manager used by the log command.
+// versionStore is the subset of storage.Manager used by the op commands.
 type versionStore interface {
 	GetFileVersions(ctx context.Context, filename string) ([]sqlc.Version, error)
 	GetHead(ctx context.Context, filename string) (string, error)
 	SetHead(ctx context.Context, filename string, version string) error
 	DeleteHead(ctx context.Context, filename string) error
+	Clone(ctx context.Context, source, target, version string) error
 }
 
 type storageOpener func(*log.Logger) (versionStore, func(), error)
@@ -81,6 +82,8 @@ func run(args []string, stdout, stderr io.Writer, interactive bool, terminalWidt
 		return 0
 	case "log":
 		return runLog(args[1:], stdout, stderr, interactive, terminalWidth, log, open)
+	case "clone":
+		return runClone(args[1:], stdout, stderr, log, open)
 	default:
 		fmt.Fprintf(stdout, "Unknown command: %s\n\n", command)
 		printUsage(stdout)
@@ -93,13 +96,16 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: op <command> [options]")
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  log        - List all versions for a specific file and indicate head pointer")
+	fmt.Fprintln(w, "  clone      - Create a new file sharing committed layers up to a version")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "For detailed command usage:")
 	fmt.Fprintln(w, "  op log -h")
+	fmt.Fprintln(w, "  op clone -h")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  op log -file myfile.txt")
 	fmt.Fprintln(w, "  op log -file myfile.txt -plain")
+	fmt.Fprintln(w, "  op clone -source source.duckdb -target clone.duckdb -version v1")
 }
 
 func newLogFlagSet() (*flag.FlagSet, *string, *bool) {
@@ -145,6 +151,116 @@ func validateLogArgs(args []string) error {
 		}
 	}
 	return nil
+}
+
+func newCloneFlagSet() (*flag.FlagSet, *string, *string, *string) {
+	cloneCmd := flag.NewFlagSet("clone", flag.ContinueOnError)
+	cloneCmd.SetOutput(io.Discard)
+	cloneCmd.Usage = func() {}
+	source := cloneCmd.String("source", "", "Source file to clone from")
+	target := cloneCmd.String("target", "", "New target file to create")
+	version := cloneCmd.String("version", "", "Version tag to clone up to")
+	return cloneCmd, source, target, version
+}
+
+func printCloneUsage(w io.Writer) {
+	cloneCmd, _, _, _ := newCloneFlagSet()
+	fmt.Fprintln(w, "Usage: op clone -source <file> -target <file> -version <tag>")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Options:")
+	cloneCmd.SetOutput(w)
+	cloneCmd.PrintDefaults()
+}
+
+// validateCloneArgs rejects flag-looking tokens as values for clone flags so
+// that e.g. `op clone -source -target clone.duckdb` reports usage instead of
+// treating -target as a filename. Values starting with '-' can still be passed
+// with the -flag=value syntax.
+func validateCloneArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return nil
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return nil
+		}
+		name := strings.TrimLeft(arg, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		switch name {
+		case "source", "target", "version":
+			if i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
+				value := args[i+1]
+				return fmt.Errorf("flag -%s requires a value, got flag %q; use -%s=%s for values starting with '-'", name, value, name, value)
+			}
+			i++
+		}
+	}
+	return nil
+}
+
+func runClone(args []string, stdout, stderr io.Writer, log *log.Logger, open storageOpener) int {
+	cloneCmd, source, target, version := newCloneFlagSet()
+
+	if err := validateCloneArgs(args); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printCloneUsage(stderr)
+		return 1
+	}
+
+	if err := cloneCmd.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printCloneUsage(stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printCloneUsage(stderr)
+		return 1
+	}
+
+	for _, required := range []struct {
+		name  string
+		value string
+	}{
+		{"source", *source},
+		{"target", *target},
+		{"version", *version},
+	} {
+		if required.value == "" {
+			fmt.Fprintf(stderr, "Error: Missing required flag: -%s\n", required.name)
+			printCloneUsage(stderr)
+			return 1
+		}
+	}
+
+	if cloneCmd.NArg() > 0 {
+		fmt.Fprintf(stderr, "Error: Unexpected arguments: %s\n\n", strings.Join(cloneCmd.Args(), " "))
+		printCloneUsage(stderr)
+		return 1
+	}
+
+	if err := storage.ValidateDatabaseFilename(*target); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printCloneUsage(stderr)
+		return 1
+	}
+
+	sm, cleanup, err := open(log)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: Failed to initialize storage: %v\n", err)
+		return 1
+	}
+	defer cleanup()
+
+	if err := sm.Clone(context.Background(), *source, *target, *version); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "Cloned %s at version %s to %s\n", *source, *version, *target)
+	return 0
 }
 
 func shouldUsePlainOutput(plain, interactive bool, terminalWidth int) bool {

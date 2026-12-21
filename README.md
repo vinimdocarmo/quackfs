@@ -86,6 +86,18 @@ $ duckdb /tmp/fuse/db.duckdb -c "CREATE TABLE test (id INTEGER, data TEXT); INSE
 
 You should now see two versions listed in the logs. Keep in mind that you won't be able to checkpoint new writes to the database while time traveling.
 
+### Cloning
+
+You can create a new writable database file from a specific point in time with zero-copy sharing of committed snapshot layers:
+
+```bash
+$ LOG_LEVEL=error go run cmd/op/main.go clone -source db.duckdb -target db-clone.duckdb -version <tag>
+```
+
+`-source`, `-target`, and `-version` are all required. The clone shares all committed snapshot layers up to and including the requested version and starts writable with no head set. Uncommitted writes and WAL files are not included. Both the source and clone (and clones of clones) can be written to and checkpointed independently, and `op log` on a clone shows both inherited and post-fork versions.
+
+Clone targets must be non-hidden `.duckdb` filenames without path separators or NUL bytes and at most 251 bytes long, so DuckDB's companion `.wal` file fits within the 255-byte filename limit. Leading spaces in target names are preserved verbatim when passed as a quoted argument. Legacy bare names such as `tmp` and `duckdb` remain readable if they already exist, but cannot be used as clone targets.
+
 ## Status
 
 This project is currently in development. Some of planned features are:
@@ -93,7 +105,7 @@ This project is currently in development. Some of planned features are:
 - [x] Use PostgreSQL for metadata and data persistence
 - [x] Use S3 for data storage instead of Postgres
 - [x] Time travel: be able to query the database from old versions
-- [ ] Creating new databases from a specific point in time (sharing data with zero copy)
+- [x] Creating new databases from a specific point in time (sharing data with zero copy)
 - [ ] Merging of snapshot layers
 - [ ] Garbage collection of snapshot layers
 - [x] Add proper database indexing
