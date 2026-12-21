@@ -26,47 +26,27 @@ func (q *Queries) AttachLayerToFile(ctx context.Context, arg AttachLayerToFilePa
 	return err
 }
 
-const getLayerByVersion = `-- name: GetLayerByVersion :one
+const getLayerIDByFileAndVersionID = `-- name: GetLayerIDByFileAndVersionID :one
 SELECT
-    snapshot_layers.id,
-    file_snapshot_layers.file_id,
-    snapshot_layers.version_id,
-    versions.tag,
-    snapshot_layers.object_key
+    snapshot_layers.id
 FROM
     snapshot_layers
 INNER JOIN
     file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
-INNER JOIN
-    versions ON versions.id = snapshot_layers.version_id
 WHERE
-    file_snapshot_layers.file_id = $1 AND versions.tag = $2
+    file_snapshot_layers.file_id = $1 AND snapshot_layers.version_id = $2
 `
 
-type GetLayerByVersionParams struct {
-	FileID uint64 `json:"fileId"`
-	Tag    string `json:"tag"`
-}
-
-type GetLayerByVersionRow struct {
-	ID        uint64 `json:"id"`
+type GetLayerIDByFileAndVersionIDParams struct {
 	FileID    uint64 `json:"fileId"`
 	VersionID uint64 `json:"versionId"`
-	Tag       string `json:"tag"`
-	ObjectKey string `json:"objectKey"`
 }
 
-func (q *Queries) GetLayerByVersion(ctx context.Context, arg GetLayerByVersionParams) (GetLayerByVersionRow, error) {
-	row := q.queryRow(ctx, q.getLayerByVersionStmt, getLayerByVersion, arg.FileID, arg.Tag)
-	var i GetLayerByVersionRow
-	err := row.Scan(
-		&i.ID,
-		&i.FileID,
-		&i.VersionID,
-		&i.Tag,
-		&i.ObjectKey,
-	)
-	return i, err
+func (q *Queries) GetLayerIDByFileAndVersionID(ctx context.Context, arg GetLayerIDByFileAndVersionIDParams) (uint64, error) {
+	row := q.queryRow(ctx, q.getLayerIDByFileAndVersionIDStmt, getLayerIDByFileAndVersionID, arg.FileID, arg.VersionID)
+	var id uint64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getLayersByFileID = `-- name: GetLayersByFileID :many

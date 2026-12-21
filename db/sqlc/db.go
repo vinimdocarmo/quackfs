@@ -48,11 +48,8 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getHeadVersionStmt, err = db.PrepareContext(ctx, getHeadVersion); err != nil {
 		return nil, fmt.Errorf("error preparing query GetHeadVersion: %w", err)
 	}
-	if q.getLayerByVersionStmt, err = db.PrepareContext(ctx, getLayerByVersion); err != nil {
-		return nil, fmt.Errorf("error preparing query GetLayerByVersion: %w", err)
-	}
-	if q.getLayerChunksStmt, err = db.PrepareContext(ctx, getLayerChunks); err != nil {
-		return nil, fmt.Errorf("error preparing query GetLayerChunks: %w", err)
+	if q.getLayerIDByFileAndVersionIDStmt, err = db.PrepareContext(ctx, getLayerIDByFileAndVersionID); err != nil {
+		return nil, fmt.Errorf("error preparing query GetLayerIDByFileAndVersionID: %w", err)
 	}
 	if q.getLayersByFileIDStmt, err = db.PrepareContext(ctx, getLayersByFileID); err != nil {
 		return nil, fmt.Errorf("error preparing query GetLayersByFileID: %w", err)
@@ -129,14 +126,9 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getHeadVersionStmt: %w", cerr)
 		}
 	}
-	if q.getLayerByVersionStmt != nil {
-		if cerr := q.getLayerByVersionStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getLayerByVersionStmt: %w", cerr)
-		}
-	}
-	if q.getLayerChunksStmt != nil {
-		if cerr := q.getLayerChunksStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getLayerChunksStmt: %w", cerr)
+	if q.getLayerIDByFileAndVersionIDStmt != nil {
+		if cerr := q.getLayerIDByFileAndVersionIDStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getLayerIDByFileAndVersionIDStmt: %w", cerr)
 		}
 	}
 	if q.getLayersByFileIDStmt != nil {
@@ -236,8 +228,7 @@ type Queries struct {
 	getFileIDByNameStmt                 *sql.Stmt
 	getFileVersionsStmt                 *sql.Stmt
 	getHeadVersionStmt                  *sql.Stmt
-	getLayerByVersionStmt               *sql.Stmt
-	getLayerChunksStmt                  *sql.Stmt
+	getLayerIDByFileAndVersionIDStmt    *sql.Stmt
 	getLayersByFileIDStmt               *sql.Stmt
 	getObjectKeyStmt                    *sql.Stmt
 	getOverlappingChunksWithVersionStmt *sql.Stmt
@@ -262,8 +253,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getFileIDByNameStmt:                 q.getFileIDByNameStmt,
 		getFileVersionsStmt:                 q.getFileVersionsStmt,
 		getHeadVersionStmt:                  q.getHeadVersionStmt,
-		getLayerByVersionStmt:               q.getLayerByVersionStmt,
-		getLayerChunksStmt:                  q.getLayerChunksStmt,
+		getLayerIDByFileAndVersionIDStmt:    q.getLayerIDByFileAndVersionIDStmt,
 		getLayersByFileIDStmt:               q.getLayersByFileIDStmt,
 		getObjectKeyStmt:                    q.getObjectKeyStmt,
 		getOverlappingChunksWithVersionStmt: q.getOverlappingChunksWithVersionStmt,

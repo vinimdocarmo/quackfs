@@ -6,7 +6,9 @@ FROM
 INNER JOIN 
     file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
 WHERE 
-    fsl.file_id = $1 AND
+    -- if versionedLayerID is 0, then we don't filter by layer ID
+    (sqlc.arg('versionedLayerID')::BIGINT = 0 OR e.snapshot_layer_id <= sqlc.arg('versionedLayerID')::BIGINT) AND
+    fsl.file_id = sqlc.arg('fileID') AND
     NOT isempty(e.file_range)
 ORDER BY 
     UPPER(e.file_range) DESC
@@ -17,17 +19,6 @@ INSERT INTO
     chunks (snapshot_layer_id, layer_range, file_range) 
 VALUES 
     ($1, $2, $3);
-
--- name: GetLayerChunks :many
-SELECT 
-    layer_range, 
-    file_range
-FROM 
-    chunks
-WHERE 
-    snapshot_layer_id = $1
-ORDER BY 
-    id ASC;
 
 -- name: GetOverlappingChunksWithVersion :many
 SELECT 
