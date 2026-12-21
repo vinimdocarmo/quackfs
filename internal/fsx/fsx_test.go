@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -391,6 +392,30 @@ func TestMountedFileReflectsExternalHeadSwitch(t *testing.T) {
 	_, err = file.ReadAt(buf, 0)
 	require.NoError(t, err)
 	require.Equal(t, "newer", string(buf))
+}
+
+func TestWriteToHeadPinnedFileReturnsEROFS(t *testing.T) {
+	sm, log, cleanup := setupTestEnvironment(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	filename := "head_pinned_write.duckdb"
+	_, err := sm.InsertFile(ctx, filename)
+	require.NoError(t, err)
+	require.NoError(t, sm.WriteFile(ctx, filename, []byte("initial"), 0))
+	require.NoError(t, sm.Checkpoint(ctx, filename, "v1"))
+	require.NoError(t, sm.SetHead(ctx, filename, "v1"))
+
+	file := &File{
+		name:     filename,
+		created:  time.Now(),
+		modified: time.Now(),
+		accessed: time.Now(),
+		sm:       sm,
+		log:      log,
+	}
+	err = file.Write(ctx, &fuse.WriteRequest{Data: []byte("more"), Offset: 0}, &fuse.WriteResponse{})
+	require.ErrorIs(t, err, syscall.EROFS, "writes to a head-pinned file should surface as a read-only filesystem error")
 }
 
 // setupTestEnvironment creates a storage manager and logger for testing
