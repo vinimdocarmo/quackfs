@@ -43,3 +43,11 @@ _Avoid_: version number, revision
 **Snapshot Layer**:
 An immutable layer of a file's contents attached to one or more **Publications**. Reads assemble **Snapshot Layers** plus the **Active Layer**.
 _Avoid_: chunk set, file version data
+
+**Database File**:
+A `.duckdb` file in the mount whose contents are assembled from **Snapshot Layers** plus the **Active Layer**.
+_Avoid_: db file, main file
+
+**WAL Companion**:
+The `.duckdb.wal` file DuckDB writes alongside a **Database File**; DuckDB CHECKPOINT removes it, which triggers a **Checkpoint**.
+_Avoid_: WAL sidecar, journal
