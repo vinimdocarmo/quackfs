@@ -4,5 +4,5 @@ Set up the `qfs` command and pass `doctor` using the [verification skill](../SKI
 
 - [Mounted databases](mounted-databases.md): create, write, reopen, list, and validate filenames through FUSE.
 - [Version history](version-history.md): checkpoint history, plain and interactive listings, and missing or empty history.
-- [Time travel](time-travel.md): pin an older version, try a checkpoint while pinned, and resume writes after unpinning.
+- [Time travel](time-travel.md): set and clear the head with `op head`, check historical reads, and try a checkpoint while pinned.
 - [Clone database](clone-database.md): fork a committed version, check zero-copy, and verify independent rows, histories, and heads.

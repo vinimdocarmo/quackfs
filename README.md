@@ -72,7 +72,7 @@ For other commands, check the Makefile.
 
 ### Time Travel
 
-To time travel, you can use the `log` command to see the version history of a file and select a version to time travel to by pressing `Enter` on a version row.
+To time travel, you can use the `log` command to see the version history of a file and select a version to time travel to by pressing `Enter` on a version row. Press `d` to clear the head pointer and return to the latest version.
 
 ```bash
 $ LOG_LEVEL=error go run cmd/op/main.go log -file db.duckdb
@@ -85,6 +85,15 @@ $ duckdb /tmp/fuse/db.duckdb -c "CREATE TABLE test (id INTEGER, data TEXT); INSE
 ```
 
 You should now see two versions listed in the logs. Keep in mind that you won't be able to checkpoint new writes to the database while time traveling.
+
+You can also set or clear the head pointer from scripts, without the interactive UI:
+
+```bash
+$ LOG_LEVEL=error go run cmd/op/main.go head set -file db.duckdb -version <tag>
+$ LOG_LEVEL=error go run cmd/op/main.go head clear -file db.duckdb
+```
+
+Use `op log -file db.duckdb -plain` to list version tags. `head set` pins the mounted file to the selected version and blocks new checkpoints. `head clear` restores the latest writable version.
 
 ### Cloning
 
