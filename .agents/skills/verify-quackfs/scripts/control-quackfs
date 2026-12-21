@@ -308,10 +308,13 @@ cmd_doctor() {
   local tables=""
   if [ -n "$DB_NAME" ]; then
     tables="$(pg -d "$DB_NAME" -Atc \
-      "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('files','versions','snapshot_layers','file_snapshot_layers','chunks','heads');" \
+      "SELECT count(*) FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+         AND table_name IN ('files', 'versions', 'snapshot_layers', 'file_snapshot_layers',
+                            'chunks', 'heads', 'checkpoint_upload_reservations');" \
       2>/dev/null)" || true
   fi
-  report "$([ "$tables" = "6" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the QuackFS schema (6 tables)"
+  report "$([ "$tables" = "7" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 7 required tables, including checkpoint_upload_reservations"
 
   local bucket_ok=0
   if [ -n "$BUCKET" ] && timeout 5 docker exec "$LOCALSTACK_CONTAINER" awslocal s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
