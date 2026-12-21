@@ -58,8 +58,8 @@ type Committer interface {
 
 // Tx is a transaction begun by a Committer.
 //
-// SQLTx exposes the underlying *sql.Tx because the metadata store's API
-// needs the concrete transaction for its WithTx and positional-tx calls.
+// SQLTx exposes the underlying *sql.Tx so the metadata store can bind a
+// copy of itself to the transaction via WithTx.
 type Tx interface {
 	Commit() error
 	Rollback() error
@@ -193,9 +193,9 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 	}
 	defer tx.Rollback()
 
-	sqlTx := tx.SQLTx()
+	meta := p.meta.WithTx(tx.SQLTx())
 
-	confirmed, err := p.lockAndReconcile(ctx, sqlTx, candidate.FileID)
+	confirmed, err := p.lockAndReconcile(ctx, meta, candidate.FileID)
 	if err != nil {
 		return false, nil, err
 	}
@@ -204,7 +204,7 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 	}
 
 	// Check if file has a head pointer, if so it's in read-only mode
-	_, headTag, err := p.meta.GetHeadVersion(ctx, candidate.FileID, metadata.WithTx(sqlTx))
+	_, headTag, err := meta.GetHeadVersion(ctx, candidate.FileID)
 	if err == nil {
 		p.log.Error("Cannot publish file with head pointing to version", "filename", candidate.Filename, "fileID", candidate.FileID, "tag", headTag)
 		return false, nil, fmt.Errorf("cannot checkpoint file: %w, use DeleteHead first", &types.ReadOnlyError{Filename: candidate.Filename, Head: headTag})
@@ -214,7 +214,7 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, nil, fmt.Errorf("failed to check head version: %w", err)
 	}
 
-	_, err = p.meta.GetVersionIDByFileAndTag(ctx, sqlTx, candidate.FileID, candidate.Tag)
+	_, err = meta.GetVersionIDByFileAndTag(ctx, candidate.FileID, candidate.Tag)
 	if err == nil {
 		name := candidate.Filename
 		if name == "" {
@@ -238,9 +238,9 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		RequestKey: req.reservationKey(),
 		Digest:     candidateDigest(candidate),
 	}
-	uploadID, err := p.meta.FindCheckpointUploadReservation(ctx, sqlTx, key)
+	uploadID, err := meta.FindCheckpointUploadReservation(ctx, key)
 	if err == types.ErrNotFound {
-		if err := p.meta.ReserveCheckpointUpload(ctx, sqlTx, key); err != nil {
+		if err := meta.ReserveCheckpointUpload(ctx, key); err != nil {
 			return false, nil, fmt.Errorf("failed to reserve checkpoint upload: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -252,14 +252,14 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, nil, fmt.Errorf("failed to find checkpoint reservation: %w", err)
 	}
 
-	versionID, err := p.meta.InsertVersion(ctx, sqlTx, candidate.Tag)
+	versionID, err := meta.InsertVersion(ctx, candidate.Tag)
 	if err != nil {
 		p.log.Error("Failed to insert new version", "tag", candidate.Tag, "error", err)
 		return false, nil, fmt.Errorf("failed to insert new version: %w", err)
 	}
 
 	objectKey := "layers/" + uploadID.String()
-	layerID, err := p.meta.InsertLayer(ctx, sqlTx, versionID, objectKey)
+	layerID, err := meta.InsertLayer(ctx, versionID, objectKey)
 	if err != nil {
 		p.log.Error("Failed to insert layer", "error", err)
 		return false, nil, err
@@ -271,21 +271,21 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, nil, fmt.Errorf("failed to upload data to object store: %w", err)
 	}
 
-	err = p.meta.AttachLayerToFile(ctx, sqlTx, candidate.FileID, layerID)
+	err = meta.AttachLayerToFile(ctx, candidate.FileID, layerID)
 	if err != nil {
 		p.log.Error("Failed to attach layer to file", "error", err)
 		return false, nil, fmt.Errorf("failed to attach layer to file: %w", err)
 	}
 
 	for _, c := range candidate.Chunks {
-		err = p.meta.InsertChunk(ctx, layerID, c, metadata.WithTx(sqlTx))
+		err = meta.InsertChunk(ctx, layerID, c)
 		if err != nil {
 			p.log.Error("Failed to commit layer's chunks", "error", err)
 			return false, nil, fmt.Errorf("failed to commit layer's chunks: %w", err)
 		}
 	}
 
-	if err := p.meta.DeleteCheckpointUploadReservation(ctx, sqlTx, uploadID); err != nil {
+	if err := meta.DeleteCheckpointUploadReservation(ctx, uploadID); err != nil {
 		return false, nil, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
 	}
 
@@ -313,14 +313,14 @@ func (p *Publisher) Reconcile(ctx context.Context, fileID uint64) (*Publication,
 
 	defer tx.Rollback()
 
-	return p.lockAndReconcile(ctx, tx.SQLTx(), fileID)
+	return p.lockAndReconcile(ctx, p.meta.WithTx(tx.SQLTx()), fileID)
 }
 
 // lockAndReconcile takes the file's advisory lock and resolves any uncertain
-// commit for the file. It runs inside the caller's transaction and holds the
-// file lock until that transaction ends.
-func (p *Publisher) lockAndReconcile(ctx context.Context, tx *sql.Tx, fileID uint64) (*Publication, error) {
-	if err := p.meta.LockFileForCheckpoint(ctx, tx, fileID); err != nil {
+// commit for the file. It runs inside the caller's transaction (through the
+// WithTx-bound store) and holds the file lock until that transaction ends.
+func (p *Publisher) lockAndReconcile(ctx context.Context, meta *metadata.MetadataStore, fileID uint64) (*Publication, error) {
+	if err := meta.LockFileForCheckpoint(ctx, fileID); err != nil {
 		return nil, err
 	}
 	uncertain, ok := p.uncertainCommits[fileID]
@@ -330,7 +330,7 @@ func (p *Publisher) lockAndReconcile(ctx context.Context, tx *sql.Tx, fileID uin
 
 	// The layer ID distinguishes our commit from another manager publishing
 	// the same reserved candidate after our transaction rolled back.
-	layerID, err := p.meta.GetLayerIDByFileAndVersionID(ctx, fileID, uncertain.VersionID, metadata.WithTx(tx))
+	layerID, err := meta.GetLayerIDByFileAndVersionID(ctx, fileID, uncertain.VersionID)
 	if err != nil && err != types.ErrNotFound {
 		return nil, fmt.Errorf("failed to reconcile checkpoint: %w", err)
 	}

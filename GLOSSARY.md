@@ -44,6 +44,10 @@ _Avoid_: version number, revision
 An immutable layer of a file's contents attached to one or more **Publications**. Reads assemble **Snapshot Layers** plus the **Active Layer**.
 _Avoid_: chunk set, file version data
 
+**Visible Chunks**:
+The set of chunks a read assembles: all chunks in **Snapshot Layers** up to and including a bounding layer — or, when the read is unversioned, every **Snapshot Layer** plus the **Active Layer**'s chunks.
+_Avoid_: overlapping chunks, visible layers
+
 **Database File**:
 A `.duckdb` file in the mount whose contents are assembled from **Snapshot Layers** plus the **Active Layer**.
 _Avoid_: db file, main file
