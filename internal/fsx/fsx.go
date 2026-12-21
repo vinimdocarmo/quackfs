@@ -2,9 +2,9 @@ package fsx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"syscall"
 	"time"
 
@@ -402,7 +402,8 @@ func (f *File) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.Wri
 	if err != nil {
 		f.log.Error("Failed to write data", "name", f.name, "error", err)
 		// Check if this is a read-only error due to head being set
-		if strings.Contains(err.Error(), "read-only mode because a head is set") {
+		var readOnlyErr *types.ReadOnlyError
+		if errors.As(err, &readOnlyErr) {
 			return syscall.EROFS // Return read-only filesystem error
 		}
 		return fmt.Errorf("failed to write data: %v", err)

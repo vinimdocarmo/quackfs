@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
@@ -617,12 +618,14 @@ func TestGetDataRangeWithVersion(t *testing.T) {
 	// Try to write to file with head set - should fail
 	err = mgr.WriteFile(ctx, filename, []byte("this should fail"), 0)
 	require.Error(t, err, "Expected error when writing to file with head set")
-	assert.Contains(t, err.Error(), "read-only mode", "Error should mention read-only mode")
+	var writeReadOnlyErr *types.ReadOnlyError
+	require.ErrorAs(t, err, &writeReadOnlyErr, "Write to head-pinned file should return a typed read-only error")
 
 	// Try to checkpoint file with head set - should fail
 	err = mgr.Checkpoint(ctx, filename, "new-version")
 	require.Error(t, err, "Expected error when checkpointing file with head set")
-	assert.Contains(t, err.Error(), "read-only mode", "Error should mention read-only mode")
+	var checkpointReadOnlyErr *types.ReadOnlyError
+	require.ErrorAs(t, err, &checkpointReadOnlyErr, "Checkpoint of head-pinned file should return a typed read-only error")
 
 	// Change to a different version
 	err = mgr.SetHead(ctx, filename, v2Tag)
@@ -1240,12 +1243,14 @@ func TestHeadReadOnlyMode(t *testing.T) {
 	// Try to write - should fail due to read-only mode
 	err = mgr.WriteFile(ctx, filename, []byte("New content"), 0)
 	require.Error(t, err, "Writing should fail when head is set")
-	assert.Contains(t, err.Error(), "read-only mode", "Error should mention read-only mode")
+	var writeReadOnlyErr *types.ReadOnlyError
+	require.ErrorAs(t, err, &writeReadOnlyErr, "Write to head-pinned file should return a typed read-only error")
 
 	// Try to checkpoint - should fail due to read-only mode
 	err = mgr.Checkpoint(ctx, filename, "v2")
 	require.Error(t, err, "Checkpointing should fail when head is set")
-	assert.Contains(t, err.Error(), "read-only mode", "Error should mention read-only mode")
+	var checkpointReadOnlyErr *types.ReadOnlyError
+	require.ErrorAs(t, err, &checkpointReadOnlyErr, "Checkpoint of head-pinned file should return a typed read-only error")
 
 	// Remove head to restore write access
 	err = mgr.DeleteHead(ctx, filename)
