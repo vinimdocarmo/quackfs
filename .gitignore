@@ -22,4 +22,5 @@ go.work
 # sqlite
 *.sqlite
 
-.cursor
+# Verification proof artifacts (see .agents/skills/verify-quackfs)
+.verify-artifacts/
