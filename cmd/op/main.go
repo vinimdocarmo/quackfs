@@ -78,6 +78,8 @@ func run(args []string, stdout, stderr io.Writer, interactive bool, terminalWidt
 		return runLog(args[1:], stdout, stderr, interactive, terminalWidth, log, open)
 	case "clone":
 		return runClone(args[1:], stdout, stderr, log, open)
+	case "head":
+		return runHead(args[1:], stdout, stderr, log, open)
 	default:
 		fmt.Fprintf(stdout, "Unknown command: %s\n\n", command)
 		printUsage(stdout)
@@ -91,15 +93,19 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  log        - List all versions for a specific file and indicate head pointer")
 	fmt.Fprintln(w, "  clone      - Create a new file sharing committed layers up to a version")
+	fmt.Fprintln(w, "  head       - Set or clear a file's head pointer for time travel")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "For detailed command usage:")
 	fmt.Fprintln(w, "  op log -h")
 	fmt.Fprintln(w, "  op clone -h")
+	fmt.Fprintln(w, "  op head -h")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  op log -file myfile.txt")
 	fmt.Fprintln(w, "  op log -file myfile.txt -plain")
 	fmt.Fprintln(w, "  op clone -source source.duckdb -target clone.duckdb -version v1")
+	fmt.Fprintln(w, "  op head set -file db.duckdb -version v1")
+	fmt.Fprintln(w, "  op head clear -file db.duckdb")
 }
 
 func newLogFlagSet() (*flag.FlagSet, *string, *bool) {
@@ -254,6 +260,134 @@ func runClone(args []string, stdout, stderr io.Writer, log *log.Logger, open sto
 	}
 
 	fmt.Fprintf(stdout, "Cloned %s at version %s to %s\n", *source, *version, *target)
+	return 0
+}
+
+func printHeadUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: op head <action> [options]")
+	fmt.Fprintln(w, "Actions:")
+	fmt.Fprintln(w, "  set        - Point a file at a specific version for time travel")
+	fmt.Fprintln(w, "  clear      - Remove a file's head pointer, returning it to the latest version")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "For detailed action usage:")
+	fmt.Fprintln(w, "  op head set -h")
+	fmt.Fprintln(w, "  op head clear -h")
+}
+
+// validateHeadArgs rejects separate flag-looking values for the string flags.
+// The -flag=value syntax still accepts values that start with '-'.
+func validateHeadArgs(args []string, flags *flag.FlagSet) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+			return nil
+		}
+		name := strings.TrimLeft(arg, "-")
+		if flags.Lookup(name) != nil {
+			if i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
+				value := args[i+1]
+				return fmt.Errorf("flag -%s requires a value, got flag %q; use -%s=%s for values starting with '-'", name, value, name, value)
+			}
+			i++
+		}
+	}
+	return nil
+}
+
+func runHead(args []string, stdout, stderr io.Writer, log *log.Logger, open storageOpener) int {
+	if len(args) < 1 {
+		printHeadUsage(stderr)
+		return 1
+	}
+
+	action := args[0]
+	switch action {
+	case "-h", "--help", "help":
+		printHeadUsage(stdout)
+		return 0
+	case "set", "clear":
+		return runHeadAction(action, args[1:], stdout, stderr, log, open)
+	default:
+		fmt.Fprintf(stderr, "Unknown head action: %s\n\n", action)
+		printHeadUsage(stderr)
+		return 1
+	}
+}
+
+func runHeadAction(action string, args []string, stdout, stderr io.Writer, log *log.Logger, open storageOpener) int {
+	cmd := flag.NewFlagSet("head "+action, flag.ContinueOnError)
+	cmd.SetOutput(io.Discard)
+	cmd.Usage = func() {}
+	fileName := cmd.String("file", "", "Target file")
+	usage := "Usage: op head " + action + " -file <filename>"
+	var version string
+	if action == "set" {
+		cmd.StringVar(&version, "version", "", "Version tag to set as head")
+		usage += " -version <tag>"
+	}
+	printUsage := func(w io.Writer) {
+		fmt.Fprintln(w, usage)
+		fmt.Fprintln(w, "\nOptions:")
+		cmd.SetOutput(w)
+		cmd.PrintDefaults()
+	}
+
+	if err := validateHeadArgs(args, cmd); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printUsage(stderr)
+		return 1
+	}
+
+	if err := cmd.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printUsage(stderr)
+		return 1
+	}
+
+	if *fileName == "" {
+		fmt.Fprintln(stderr, "Error: Missing required flag: -file")
+		printUsage(stderr)
+		return 1
+	}
+	if action == "set" && version == "" {
+		fmt.Fprintln(stderr, "Error: Missing required flag: -version")
+		printUsage(stderr)
+		return 1
+	}
+
+	if cmd.NArg() > 0 {
+		fmt.Fprintf(stderr, "Error: Unexpected arguments: %s\n\n", strings.Join(cmd.Args(), " "))
+		printUsage(stderr)
+		return 1
+	}
+
+	sm, cleanup, err := open(log)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: Failed to initialize storage: %v\n", err)
+		return 1
+	}
+	defer cleanup()
+
+	ctx := context.Background()
+	if action == "set" {
+		err = sm.SetHead(ctx, *fileName, version)
+	} else {
+		err = sm.DeleteHead(ctx, *fileName)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+
+	if action == "set" {
+		fmt.Fprintf(stdout, "Set head for %s to version %s\n", *fileName, version)
+	} else {
+		fmt.Fprintf(stdout, "Cleared head for %s\n", *fileName)
+	}
 	return 0
 }
 

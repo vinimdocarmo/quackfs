@@ -28,13 +28,20 @@ const (
 var testLogger = charmlog.NewWithOptions(io.Discard, charmlog.Options{})
 
 type fakeVersionStore struct {
-	versions      []sqlc.Version
-	head          string
-	requestedFile string
-	cloneSource   string
-	cloneTarget   string
-	cloneVersion  string
-	cloneErr      error
+	versions       []sqlc.Version
+	head           string
+	requestedFile  string
+	cloneSource    string
+	cloneTarget    string
+	cloneVersion   string
+	cloneErr       error
+	setHeadCalls   int
+	setHeadFile    string
+	setHeadVersion string
+	setHeadErr     error
+	clearHeadCalls int
+	clearHeadFile  string
+	clearHeadErr   error
 }
 
 func (f *fakeVersionStore) Clone(_ context.Context, source, target, version string) error {
@@ -53,12 +60,17 @@ func (f *fakeVersionStore) GetHead(context.Context, string) (string, error) {
 	return f.head, nil
 }
 
-func (f *fakeVersionStore) SetHead(context.Context, string, string) error {
-	return nil
+func (f *fakeVersionStore) SetHead(_ context.Context, filename string, version string) error {
+	f.setHeadCalls++
+	f.setHeadFile = filename
+	f.setHeadVersion = version
+	return f.setHeadErr
 }
 
-func (f *fakeVersionStore) DeleteHead(context.Context, string) error {
-	return nil
+func (f *fakeVersionStore) DeleteHead(_ context.Context, filename string) error {
+	f.clearHeadCalls++
+	f.clearHeadFile = filename
+	return f.clearHeadErr
 }
 
 func testVersions() []sqlc.Version {
@@ -229,6 +241,102 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", "NUL"},
 		},
+		{
+			name:         "head help",
+			args:         []string{"head", "-h"},
+			wantCode:     0,
+			wantContains: []string{"Usage: op head <action>", "op head set -h", "op head clear -h"},
+		},
+		{
+			name:         "head without action",
+			args:         []string{"head"},
+			wantCode:     1,
+			wantContains: []string{"Usage: op head <action>"},
+		},
+		{
+			name:         "head unknown action",
+			args:         []string{"head", "bogus"},
+			wantCode:     1,
+			wantContains: []string{"Unknown head action: bogus", "Usage: op head <action>"},
+		},
+		{
+			name:         "head set help",
+			args:         []string{"head", "set", "-h"},
+			wantCode:     0,
+			wantContains: []string{"Usage: op head set -file", "-version"},
+		},
+		{
+			name:         "head set missing all flags",
+			args:         []string{"head", "set"},
+			wantCode:     1,
+			wantContains: []string{"Missing required flag: -file", "Usage: op head set"},
+		},
+		{
+			name:         "head set missing version",
+			args:         []string{"head", "set", "-file", "db.duckdb"},
+			wantCode:     1,
+			wantContains: []string{"Missing required flag: -version", "Usage: op head set"},
+		},
+		{
+			name:         "head set unknown flag",
+			args:         []string{"head", "set", "-bogus"},
+			wantCode:     1,
+			wantContains: []string{"flag provided but not defined: -bogus", "Usage: op head set"},
+		},
+		{
+			name:         "head set flag missing value",
+			args:         []string{"head", "set", "-file"},
+			wantCode:     1,
+			wantContains: []string{"flag needs an argument: -file", "Usage: op head set"},
+		},
+		{
+			name:         "head set file flag consumed as value",
+			args:         []string{"head", "set", "-file", "-version", "v1"},
+			wantCode:     1,
+			wantContains: []string{"flag -file requires a value", "Usage: op head set"},
+		},
+		{
+			name:         "head set version flag consumed as value",
+			args:         []string{"head", "set", "-file", "db.duckdb", "-version", "-plain"},
+			wantCode:     1,
+			wantContains: []string{"flag -version requires a value", "Usage: op head set"},
+		},
+		{
+			name:         "head set unexpected argument",
+			args:         []string{"head", "set", "-file", "db.duckdb", "-version", "v1", "extra"},
+			wantCode:     1,
+			wantContains: []string{"Unexpected arguments: extra", "Usage: op head set"},
+		},
+		{
+			name:         "head clear help",
+			args:         []string{"head", "clear", "-h"},
+			wantCode:     0,
+			wantContains: []string{"Usage: op head clear -file"},
+		},
+		{
+			name:         "head clear missing file",
+			args:         []string{"head", "clear"},
+			wantCode:     1,
+			wantContains: []string{"Missing required flag: -file", "Usage: op head clear"},
+		},
+		{
+			name:         "head clear unknown flag",
+			args:         []string{"head", "clear", "-bogus"},
+			wantCode:     1,
+			wantContains: []string{"flag provided but not defined: -bogus", "Usage: op head clear"},
+		},
+		{
+			name:         "head clear help flag consumed as file value",
+			args:         []string{"head", "clear", "-file", "-h"},
+			wantCode:     1,
+			wantContains: []string{"flag -file requires a value", "Usage: op head clear"},
+		},
+		{
+			name:         "head clear unexpected argument",
+			args:         []string{"head", "clear", "-file", "db.duckdb", "extra"},
+			wantCode:     1,
+			wantContains: []string{"Unexpected arguments: extra", "Usage: op head clear"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -306,6 +414,90 @@ func TestCloneReportsStorageErrorsCleanly(t *testing.T) {
 
 	require.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "already exists")
+	assert.Empty(t, stdout.String())
+}
+
+func TestHeadSetInvokesStorage(t *testing.T) {
+	store := &fakeVersionStore{}
+	openCalls := 0
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		openCalls++
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"head", "set", "-file", "db.duckdb", "-version", headTag},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 0, code)
+	assert.Equal(t, 1, openCalls)
+	assert.Equal(t, 1, store.setHeadCalls, "SetHead must be called exactly once")
+	assert.Equal(t, "db.duckdb", store.setHeadFile)
+	assert.Equal(t, headTag, store.setHeadVersion)
+	assert.Equal(t, 0, store.clearHeadCalls)
+	assert.Contains(t, stdout.String(), "db.duckdb")
+	assert.Contains(t, stdout.String(), headTag)
+	assert.Empty(t, stderr.String())
+}
+
+func TestHeadClearInvokesStorage(t *testing.T) {
+	store := &fakeVersionStore{}
+	openCalls := 0
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		openCalls++
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"head", "clear", "-file", "db.duckdb"},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 0, code)
+	assert.Equal(t, 1, openCalls)
+	assert.Equal(t, 1, store.clearHeadCalls, "DeleteHead must be called exactly once")
+	assert.Equal(t, "db.duckdb", store.clearHeadFile)
+	assert.Equal(t, 0, store.setHeadCalls)
+	assert.Contains(t, stdout.String(), "db.duckdb")
+	assert.Empty(t, stderr.String())
+}
+
+func TestHeadSetReportsStorageErrorsCleanly(t *testing.T) {
+	store := &fakeVersionStore{setHeadErr: fmt.Errorf("failed to resolve version tag %q", "v1")}
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"head", "set", "-file", "db.duckdb", "-version", "v1"},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 1, code)
+	assert.Equal(t, 1, store.setHeadCalls)
+	assert.Contains(t, stderr.String(), "failed to resolve version tag")
+	assert.Empty(t, stdout.String())
+}
+
+func TestHeadClearReportsStorageErrorsCleanly(t *testing.T) {
+	store := &fakeVersionStore{clearHeadErr: fmt.Errorf("failed to get file ID")}
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		return store, func() {}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(
+		[]string{"head", "clear", "-file", "db.duckdb"},
+		&stdout, &stderr, false, 0, testLogger, open,
+	)
+
+	require.Equal(t, 1, code)
+	assert.Equal(t, 1, store.clearHeadCalls)
+	assert.Contains(t, stderr.String(), "failed to get file ID")
 	assert.Empty(t, stdout.String())
 }
 
