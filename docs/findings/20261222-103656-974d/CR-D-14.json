@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "id": "CR-D-14",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "op log combines version history with a Head absent from it (torn read across two uncoordinated queries)",
+  "cause": "runLog reads the file's version history (GetFileVersions, cmd/op/main.go:438) and its head (GetHead, cmd/op/main.go:449) in two independent, uncoordinated database transactions; the in-process mutex is released between them and nothing pins the pair to one snapshot, so a concurrent process that publishes and pins a new version inside the gap yields a history list that does not contain the current head.",
+  "trigger": "While a reader runs `op log -file <f> -plain`, a second process completes Checkpoint(<new tag>) followed by SetHead(<new tag>) for the same file between the reader's two queries (the file's head must be absent at publish time, which publication itself enforces).",
+  "consequence": "The op log output for that invocation lists a stale history with no head marker and omits the current head version entirely, so a user or script parsing `op log -plain` (the documented scriptable interface) wrongly concludes no head is pinned while the file is in fact pinned read-only to a version they cannot see.",
+  "sites": [
+    "cmd/op/main.go:438",
+    "cmd/op/main.go:449",
+    "cmd/op/main.go:472"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "Two processes share the PostgreSQL metadata store (per-Manager mutexes do not coordinate across processes); publication requires the head to be absent, so the concurrent publish+pin sequence is a legal writer schedule.",
+    "The reader's inter-query gap must stretch (scheduler/GC pause or DB latency variance) for the whole publish+pin span to fit inside it; the schedule is reachable but timing-sensitive, so the reproduction pins it with the CLI's own storageOpener seam (Level 1 timing assistance, no source change).",
+    "No downstream guard re-checks consistency between the history list and the head before printing, and no mechanism re-emits a corrected listing for the affected invocation."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {",
+      "end": "\t\tfmt.Fprintf(w, \"%-*s %-*s %s\\n\", versionColumnWidth, version.Tag, timestampColumnWidth, formatTimestamp(version), headIndicator)",
+      "sha256": "89bb2be08d0104e8a9051ea03c91949a44540a7a2975664dacc95be2e6fdca0f"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) GetHead(ctx context.Context, filename string) (string, error) {",
+      "end": "\treturn versions, nil",
+      "sha256": "8980fb36ef85d00ddf68f33da86096228e2966e32d491acdd3608c0536902a44"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "sha256": "fd826ee8ef76d50af45db2de231047291e9346f2a3d785873ac433129afc80f8"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-14.md",
+      "path": "spec/persistent-findings/evidence/CR-D-14/spec/finding-confirmation/CR-D-14.md",
+      "sha256": "8b3a19f6accbe0d9ccaa97347cf09977166b3b7d85781a13e396270a710f5099"
+    },
+    {
+      "original": "confirmation/CR-D-14/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-14/confirmation/CR-D-14/investigation.md",
+      "sha256": "71dd5fc2759d40fd6728001a9c0c43f6ec1cdb6fd66d179ca7dfbd5da7c15d68"
+    },
+    {
+      "original": "confirmation/CR-D-14/repro-run.log",
+      "path": "spec/persistent-findings/evidence/CR-D-14/confirmation/CR-D-14/repro-run.log",
+      "sha256": "7e2e1773ee8663e754a334e98e4c092ad9e5a1b7f8d265f3585071d9f2fad90e"
+    },
+    {
+      "original": "repro/test_bugCR-D-14_log_head_skew.go",
+      "path": "spec/persistent-findings/evidence/CR-D-14/repro/test_bugCR-D-14_log_head_skew.go",
+      "sha256": "0be75601b24a63cacdead8e8c4e3e1db08194fcaefc3c78e9f277f2b3896cb38"
+    }
+  ]
+}

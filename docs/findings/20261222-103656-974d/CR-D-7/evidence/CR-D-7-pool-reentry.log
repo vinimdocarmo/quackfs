@@ -1,0 +1,40 @@
+=== RUN   TestCRD7Control_UncappedPool_CommittedReadSucceeds
+    pool_reentry_test.go:132: setup: file "crd7-control-uncapped.duckdb" written and checkpointed (chunk is committed/Flushed) under MaxOpenConns=0
+    pool_reentry_test.go:142: CONTROL OK (uncapped pool, shipped wiring config): ReadFile returned the committed bytes
+--- PASS: TestCRD7Control_UncappedPool_CommittedReadSucceeds (0.05s)
+=== RUN   TestCRD7Control_CappedPool_ActiveLayerReadSucceeds
+    pool_reentry_test.go:148: setup: file "crd7-control-active.duckdb" written, NOT checkpointed (chunk lives in the active layer) under MaxOpenConns=1
+    pool_reentry_test.go:158: CONTROL OK (MaxOpenConns=1, active-layer chunk): ReadFile returned from memory without re-entering the pool
+--- PASS: TestCRD7Control_CappedPool_ActiveLayerReadSucceeds (0.03s)
+=== RUN   TestCRD7_CappedPool_CommittedChunkReadParksIndefinitely
+    pool_reentry_test.go:171: setup: file "crd7-bug-capped.duckdb" written and checkpointed (chunk is committed/Flushed) under MaxOpenConns=1
+    pool_reentry_test.go:198: BUG REPRODUCED: ReadFile has not returned after 8.000166458s; pool stats: MaxOpenConns=1 Open=1 InUse=1 Idle=0 WaitCount=1
+    pool_reentry_test.go:204: goroutine stacks of the parked quackfs/database-sql goroutines:
+        1 @ 0x102f3bbcc 0x102f79414 0x103065a14 0x103065840 0x103062f2c 0x103301cd8 0x1033026d4 0x10300fe74 0x102f82824
+        #	0x103065a13	runtime/pprof.writeRuntimeProfile+0xb3										/opt/homebrew/Cellar/go/1.24.1/libexec/src/runtime/pprof/pprof.go:796
+        #	0x10306583f	runtime/pprof.writeGoroutine+0x4f										/opt/homebrew/Cellar/go/1.24.1/libexec/src/runtime/pprof/pprof.go:755
+        #	0x103062f2b	runtime/pprof.(*Profile).WriteTo+0x14b										/opt/homebrew/Cellar/go/1.24.1/libexec/src/runtime/pprof/pprof.go:377
+        #	0x103301cd7	github.com/vinimdocarmo/quackfs/repro_crd7.dumpQuackfsGoroutines+0x57						/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/repro_crd7/pool_reentry_test.go:115
+        #	0x1033026d3	github.com/vinimdocarmo/quackfs/repro_crd7.TestCRD7_CappedPool_CommittedChunkReadParksIndefinitely+0x3a3	/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/repro_crd7/pool_reentry_test.go:204
+        #	0x10300fe73	testing.tRunner+0xe3												/opt/homebrew/Cellar/go/1.24.1/libexec/src/testing/testing.go:1792
+        
+        1 @ 0x102f7a688 0x102f59694 0x10307edb0 0x102f82824
+        #	0x10307edaf	database/sql.(*DB).connectionOpener+0x7f	/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1261
+        
+        1 @ 0x102f7a688 0x102f59694 0x10307f73c 0x103081820 0x103081764 0x103080b2c 0x1030816b4 0x1030820bc 0x10318acac 0x10318b258 0x10318c578 0x1031919f0 0x10319089c 0x103302bc4 0x102f82824
+        #	0x10307f73b	database/sql.(*DB).conn+0x49b											/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1369
+        #	0x10308181f	database/sql.(*DB).query+0x3f											/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1759
+        #	0x103081763	database/sql.(*DB).QueryContext.func1+0x53									/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1742
+        #	0x103080b2b	database/sql.(*DB).retry+0x4b											/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1576
+        #	0x1030816b3	database/sql.(*DB).QueryContext+0x93										/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1741
+        #	0x1030820bb	database/sql.(*DB).QueryRowContext+0x2b										/opt/homebrew/Cellar/go/1.24.1/libexec/src/database/sql/sql.go:1842
+        #	0x10318acab	github.com/vinimdocarmo/quackfs/db/sqlc.(*Queries).queryRow+0xbb						/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/db/sqlc/db.go:248
+        #	0x10318b257	github.com/vinimdocarmo/quackfs/db/sqlc.(*Queries).GetObjectKey+0x97						/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/db/sqlc/snapshot_layers.sql.go:142
+        #	0x10318c577	github.com/vinimdocarmo/quackfs/internal/storage/metadata.(*MetadataStore).GetObjectKey+0x27			/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/internal/storage/metadata/metadata.go:240
+        #	0x1031919ef	github.com/vinimdocarmo/quackfs/internal/storage.(*Manager).getChunkData+0x2f					/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/internal/storage/storage.go:553
+        #	0x10319089b	github.com/vinimdocarmo/quackfs/internal/storage.(*Manager).ReadFile+0x9cb					/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/internal/storage/storage.go:271
+        #	0x103302bc3	github.com/vinimdocarmo/quackfs/repro_crd7.TestCRD7_CappedPool_CommittedChunkReadParksIndefinitely.func1+0x43	/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree/repro_crd7/pool_reentry_test.go:183
+    pool_reentry_test.go:217: blast radius: a second ReadFile also parked for 3s+ (blocked at BeginTx: the pool has no free connection)
+    pool_reentry_test.go:230: blast radius: WriteFile also parked for 3s+ (blocked on mgr.mu: the parked reader holds the RLock)
+    pool_reentry_test.go:233: final goroutine stacks (all parked goroutines):
+        1 @ 0x102f3bbcc 0x102f79414 0x103065a14 0x103065840 0x103062f2c 0x103301cd8 0x1033029b8 0x10300fe74 0x102f82824

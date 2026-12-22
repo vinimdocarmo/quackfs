@@ -1,0 +1,14 @@
+=== RUN   TestReproCRD10ReadFileMisreportsLookupFailureAsNotFound
+    test_bugCR-D-10_readfile_misreport_test.go:165: control read OK: "hello " — the file exists and reads fine
+    test_bugCR-D-10_readfile_misreport_test.go:179: fault injected: ACCESS EXCLUSIVE lock held on `files` (migration scenario)
+14:35:00 ERRO 💽 storage: File not found filename=repro-crd10.duckdb
+    test_bugCR-D-10_readfile_misreport_test.go:188: ReadFile during fault: err="file not found" after 2.015375958s
+    test_bugCR-D-10_readfile_misreport_test.go:199: BUG REPRODUCED: ReadFile returned "file not found" for an existing file; the real cause (statement timeout, SQLSTATE 57014) is hidden
+    test_bugCR-D-10_readfile_misreport_test.go:204: SizeOf during the same fault: err=pq: canceling statement due to statement timeout
+    test_bugCR-D-10_readfile_misreport_test.go:221: read after fault cleared: "hello " — the file existed all along
+--- PASS: TestReproCRD10ReadFileMisreportsLookupFailureAsNotFound (4.06s)
+=== RUN   TestReproCRD10Level1UserAbortedRead
+    test_bugCR-D-10_readfile_misreport_test.go:276: LEVEL 1 HIT: cancelling the read context ~0s into the call made ReadFile return "file not found" for an existing file; a control read immediately after succeeds
+--- PASS: TestReproCRD10Level1UserAbortedRead (0.02s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	4.299s

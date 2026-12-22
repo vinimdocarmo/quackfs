@@ -1,0 +1,19 @@
+=== RUN   TestMC1RetryUnlinksNewerWALGeneration
+12:53:00 ERRO 📤 publication: Failed to commit transaction error="driver: bad connection"
+12:53:00 ERRO 📝 WAL: Failed to checkpoint database dbFilename=main.duckdb error="failed to commit transaction: driver: bad connection"
+    mc1_repro_test.go:287: first wm.Remove error (Postgres committed; reply lost): failed to checkpoint database: failed to commit transaction: driver: bad connection
+    mc1_repro_test.go:296: gen-1 publication landed: 1 version(s), tag "95da1173-23ab-43af-9bd9-e063c5145e34"
+    mc1_repro_test.go:313: companion now holds "R1R2"; active layer still "gen1"
+12:53:00 INFO 📝 WAL: WAL file removed successfully filename=main.duckdb.wal
+    mc1_repro_test.go:323: BUG MC-1: retry wm.Remove returned nil while the companion held unpublished generation 2
+    mc1_repro_test.go:327: BUG MC-1: companion unlinked; the acknowledged-durable R2 record is gone from disk
+    mc1_repro_test.go:335: BUG MC-1: versions=1 objects=1 activeLayer="" — generation 2 exists nowhere
+    mc1_repro_test.go:345: BUG MC-1 REPRODUCED: fresh manager reads "gen1" — the acknowledged-durable generation-2 record is unrecoverable
+--- PASS: TestMC1RetryUnlinksNewerWALGeneration (0.33s)
+=== RUN   TestMC1Level0ControlNoFault
+12:53:01 INFO 📝 WAL: WAL file removed successfully filename=main.duckdb.wal
+12:53:01 INFO 📝 WAL: WAL file removed successfully filename=main.duckdb.wal
+    mc1_repro_test.go:399: Level 0 control: no anomaly — both removals published their generation (versions=2)
+--- PASS: TestMC1Level0ControlNoFault (0.23s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	0.567s

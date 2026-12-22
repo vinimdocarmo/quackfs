@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "id": "CR-D-11",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "dbFile.modified is read in Attr and stored in Write with no synchronization: FUSE attribute requests race writes on a node's mtime",
+  "cause": "dbFile.modified (fsx.go:399) is a plain time.Time field. dbFile.Attr reads it at fsx.go:428 and dbFile.Write stores it at fsx.go:475, but the storage Manager's mutex only covers the sm.SizeOf / sm.WriteFile calls and is released before those lines run, so the two accesses have no happens-before edge. bazil.org/fuse dispatches every FUSE request in its own goroutine (fs/serve.go:519-523), so a concurrent FUSE_GETATTR and FUSE_WRITE (or two FUSE_WRITEs) on the same node execute the races: read-vs-write and write-vs-write on f.modified.",
+  "trigger": "One client writes to a database file on the mount (FUSE_WRITE -> dbFile.Write stores f.modified) while another process or thread stats the same file (FUSE_GETATTR -> dbFile.Attr reads f.modified), or two writer threads issue concurrent FUSE_WRITEs. Reproduced: real storage stack (PostgreSQL + S3/LocalStack), production node construction (NewFS -> Root -> Lookup), concurrent Attr/Write dispatched one-goroutine-per-request exactly as bazil.org/fuse's Server.Serve does, under go test -race (Level 1 of the escalation ladder; the Level-0 kernel-mount variant also runs when /dev/fuse is available).",
+  "consequence": "The Go race detector reports a DATA RACE at fsx.go:475 vs fsx.go:428 (and 475 vs 475), which fails the project's own CI bar (make test runs go test -race, Makefile:20); per the Go memory model the racy program has undefined behavior, and a torn multi-word time.Time can surface as a garbage modification time in the FUSE_GETATTR reply (stat(2)/ls -l/backup tools read a.Mtime). Layer selection and file bytes are unaffected.",
+  "sites": [
+    "internal/fsx/fsx.go:428",
+    "internal/fsx/fsx.go:475"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "bazil.org/fuse v0.0.0-20230120002735-62a210ff1fd5 serves each FUSE request in a per-request goroutine (fs/serve.go:519-523), so GETATTR and WRITE handlers on the same cached node can run concurrently.",
+    "The storage Manager lock covers only SizeOf/WriteFile internals and is released before fsx.go:428 and fsx.go:475 execute; no other lock, atomic, or caller-side guard protects the node's modified field.",
+    "No existing test exercises concurrent node operations against dbFile (fsx_test.go's fakeFileStore is documented single-goroutine), so the project's -race test gate never sees this pair."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "type dbFile struct {",
+      "end": "func (f *dbFile) Release(ctx context.Context, req *fuse.ReleaseRequest) error {",
+      "sha256": "b4920b4a57d654f48ebd94ea0f9ccceca2ab3903b07fc5c50d020a397b33dbc0"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "func (mgr *Manager) GetActiveLayerSize(ctx context.Context, fileID uint64) uint64 {",
+      "sha256": "f21472039f0b71d7b25e3ee89e3d3f1d43efc82c55ffe42b3d525c0c2078b2ca"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) SizeOf(ctx context.Context, filename string) (uint64, error) {",
+      "end": "// ReadFile returns a slice of data from the given offset up to size bytes.",
+      "sha256": "1808dc984627afd09fca0365517a233e7b6817fd3d0bd21a5772fd93770dde93"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-11.md",
+      "path": "spec/persistent-findings/evidence/CR-D-11/spec/finding-confirmation/CR-D-11.md",
+      "sha256": "daf75bd032818f5850890cc8820826ec025026f08a76e4154d3b4ab8cfc27960"
+    },
+    {
+      "original": "confirmation/CR-D-11/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-11/confirmation/CR-D-11/investigation.md",
+      "sha256": "dd87f40562d54cad1d9b23f698241dbaf6e28af3c41fcf6e16dfe898934e08ad"
+    },
+    {
+      "original": "repro/test_bugCR-D-11_mtime_race.go",
+      "path": "spec/persistent-findings/evidence/CR-D-11/repro/test_bugCR-D-11_mtime_race.go",
+      "sha256": "ffbe066aea9954247d5a989b41fd3d28695d32ca310a1f24ab15cc760ed66cd6"
+    },
+    {
+      "original": "repro/CR-D-11_mtime_race.log",
+      "path": "spec/persistent-findings/evidence/CR-D-11/repro/CR-D-11_mtime_race.log",
+      "sha256": "93cb6102877191445632182f78b7f519d81be79c1471a05214ef3ebaf79a6962"
+    }
+  ]
+}

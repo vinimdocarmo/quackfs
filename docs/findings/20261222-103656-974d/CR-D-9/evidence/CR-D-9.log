@@ -1,0 +1,14 @@
+=== RUN   TestCRD9RangeReadDownloadsWholeChunk
+    crd9_repro_test.go:153: CR-D-9 phase A: read request = 4096 bytes at offset 0
+    crd9_repro_test.go:154: CR-D-9 phase A: S3 range GET span = 67108864 bytes (bytes=0-67108863), bytes returned = 67108864
+    crd9_repro_test.go:156: CR-D-9 phase A: heap allocated during the read = 460660016 bytes (439.3 MiB)
+    crd9_repro_test.go:158: CR-D-9 phase A: returned slice len=4096 cap=67108864 (64.0 MiB backing array handed to the caller)
+    crd9_repro_test.go:166: CR-D-9 phase A: download amplification = 16384x (got 67108864 bytes for 4096 requested)
+    crd9_repro_test.go:186: CR-D-9 control: read of the 22-byte chunk issued a 21-byte range GET (small chunk, small GET)
+    crd9_repro_test.go:223: CR-D-9 phase B: 8 concurrent readers requested 32768 bytes total; S3 GETs issued = 8
+    crd9_repro_test.go:225: CR-D-9 phase B: downloaded = 536870912 bytes (512.0 MiB) for 32768 bytes requested
+    crd9_repro_test.go:227: CR-D-9 phase B: heap allocated = 3685353032 bytes (3514.6 MiB) for 32768 bytes requested
+    crd9_repro_test.go:243: CR-D-9 phase B: 32768 bytes of requested data pin 536756224 bytes (511.9 MiB) of backing arrays via slice capacity
+--- PASS: TestCRD9RangeReadDownloadsWholeChunk (3.74s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	3.979s

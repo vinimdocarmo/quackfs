@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "id": "CR-D-15",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "op log interactive pin is skipped when the UI's cached head matches the selected tag but another process changed or cleared the store head",
+  "cause": "Model.Update's enter handler (cmd/op/main.go:526) compares the selected version tag against m.headVersion, a value cached once when the UI opened (cmd/op/main.go:449) and never re-read. When another process clears or re-points the head via the public `op head set` / `op head clear` commands while the UI is open, and the user presses Enter on the row the UI still shows as head, the equality holds and SetHead is never called, so the requested pin is silently dropped.",
+  "trigger": "Terminal A: `op log -file db.duckdb` opens the interactive UI, caching head=v2 and rendering v2 with the head marker and cursor. Terminal B (or a script) runs `op head clear -file db.duckdb` (or `op head set -file db.duckdb -version v1`). Terminal A's user presses Enter on the v2 row - the row the UI still presents as the pinned head. SetHead is skipped with no error and no visible change; the store head remains cleared / points at the other process's version.",
+  "consequence": "The operator believes the file is pinned to v2 while the PostgreSQL heads table has no head (or the other process's head). Downstream consumers of the head then behave wrongly: Manager.ReadFile resolves reads from the store's head version (internal/storage/storage.go:221), so FUSE reads serve the latest or wrong version instead of the requested one, and Manager.WriteFile's read-only guard (internal/storage/storage.go:76-80) permits writes to a file the operator believes is time-travel pinned. The divergence is permanent until a human notices and re-pins; nothing re-syncs the UI cache.",
+  "sites": [
+    "cmd/op/main.go:524",
+    "cmd/op/main.go:526"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "The op tool is multi-process by construction: every invocation opens its own connection to the shared PostgreSQL heads table (wiring.OpenMetadata).",
+    "`op head set` and `op head clear` (commit 61c9c73 / PR #27) are public commands intended for scripts and other terminals to change the head without the interactive UI, making concurrent head mutation documented usage (README.md:89-96).",
+    "Model.headVersion is written only by runBubbleteaUI's construction and the UI's own successful SetHead/DeleteHead handlers; there is no polling, refresh, or store notification that would re-read the head while the UI is open.",
+    "Manager.SetHead is an idempotent upsert (ON CONFLICT (file_id) DO UPDATE, db/queries/heads.sql), so always calling SetHead on Enter - or re-reading GetHead before comparing - is safe; the cache check is only a round-trip optimization valid only with a single writer.",
+    "The Enter keypress on the row marked as head is a legitimate user action: the UI help promises 'enter: Set as head' and the cursor starts on the cached head's row."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {",
+      "end": "func printPlainVersions(w io.Writer, fileName string, versions []sqlc.Version, headVersion string) {",
+      "sha256": "e0ea5d86556c29116db5f18561f8374833914469ea04468f87ae38627fd54608"
+    },
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "func runHeadAction(action string, args []string, stdout, stderr io.Writer, log *log.Logger, open storageOpener) int {",
+      "end": "func shouldUsePlainOutput(plain, interactive bool, terminalWidth int) bool {",
+      "sha256": "f79c234430cf0aba2dba6e5a7cf9ecf8aeb02accb144f944c4bdd33863919525"
+    },
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {",
+      "end": "func (m Model) View() string {",
+      "sha256": "0f2767c839a78c5a66362d371d6fa1c128d6a9bb09a13c3acbe7b1ac32f342cc"
+    },
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string, sm versionStore) error {",
+      "end": "// openStorageManager connects to PostgreSQL for command execution. It is only",
+      "sha256": "8618889cd99c37d59bbdc3294193add11cfc9602d647274c3b6b5c5ff642a38f"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "\tif mgr.publisher.HasUncertainCommit(fileID) {",
+      "sha256": "efa1bd05b14f2866f37d6598cdb6ee4d8fc8a9f92a42898db1ae9ec983ce8fee"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "func (mgr *Manager) calcSizeOf(ctx context.Context, fileID, versionedLayerID uint64) (uint64, error) {",
+      "sha256": "b2cd149cc7b1cdee9860826ec4707df9ae65ead8f9068bf034817fe3ae06a153"
+    },
+    {
+      "root": "source",
+      "path": "db/queries/heads.sql",
+      "sha256": "cc7e334cf3018a54744d1e1353ad56af8218c711ab916478f0cd7f1d3cff13c0"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-15.md",
+      "path": "spec/persistent-findings/evidence/CR-D-15/spec/finding-confirmation/CR-D-15.md",
+      "sha256": "7106e55cdb8a2420934149ba483a55cdbc393558ce4bde1c3bb071adba636ae0"
+    },
+    {
+      "original": "confirmation/CR-D-15/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-15/confirmation/CR-D-15/investigation.md",
+      "sha256": "08e31a5e411623b3d2198ce31ca4a52907d016c6b21bc0aeb2781a820c8cd980"
+    },
+    {
+      "original": "repro/test_bugCR-D-15_stale_head_pin_skip.sh",
+      "path": "spec/persistent-findings/evidence/CR-D-15/repro/test_bugCR-D-15_stale_head_pin_skip.sh",
+      "sha256": "355caabc3774bb418beb11090208a999953551785eebfe75eca294f0f86dc900"
+    },
+    {
+      "original": "repro/test_bugCR-D-15_stale_head_pin_skip.go",
+      "path": "spec/persistent-findings/evidence/CR-D-15/repro/test_bugCR-D-15_stale_head_pin_skip.go",
+      "sha256": "a98739fde2f2d15624761b76c6ef925d6fa6c26032943742816babff2cd48a47"
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+=== CR-D-6 reproduction: S3 adapter rejects one-byte chunk ranges ===
+postgres=postgres://postgres:postgres@127.0.0.1:5439/quackfs_test?sslmode=disable endpoint=http://127.0.0.1:4571 bucket=quackfs-bucket-test
+
+[PASS] A: control — 2-byte chunk version reads back through the S3 adapter
+       data="AB" err=<nil>
+[PASS] B0: one-byte chunk reads fine from the active layer before publication
+       data="A" err=<nil>
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [0 0]"
+[PASS] B1: BUG — 1-byte read of the published one-byte chunk fails
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [0 0]
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [0 0]"
+[PASS] B2: BUG — a larger read of the same version also fails
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [0 0]
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [0 0]"
+[PASS] B3: BUG — sparse write with a 1-byte zero-fill chunk also fails to read
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [0 0]
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [5 5]"
+[PASS] C1: BUG — full-range read over a version containing one 1-byte chunk fails
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [5 5]
+[PASS] C2: disjoint read (not overlapping the 1-byte chunk) still succeeds
+       data="hello" err=<nil>
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [5 5]"
+[PASS] D1: BUG — after publishing v2, a read still fails on v1's 1-byte chunk
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [5 5]
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [5 5]"
+[PASS] D2: BUG — time-travel read pinned to v2 still fails
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [5 5]
+14:16:49 ERRO 💽 storage: Failed to get chunk data error="error retrieving data from object store: invalid data range: [5 5]"
+[PASS] D3: BUG — time-travel read pinned to v1 still fails
+       err=failed to get chunk data: error retrieving data from object store: invalid data range: [5 5]
+[PASS] D4: disjoint read under a pinned head still succeeds
+       data="hello" err=<nil>
+[PASS] E: raw GET bytes=0-0 for layers/91fc667a-351d-4eac-aabd-03e077270a88 served by the S3 endpoint
+       contentRange="bytes 0-0/2" body="A"
+[PASS] E: raw GET bytes=0-0 for layers/2de90f79-bc27-498d-a13f-5108d1fbc485 served by the S3 endpoint
+       contentRange="bytes 0-0/1" body="A"
+[PASS] E: raw GET bytes=0-0 for layers/c032e3b7-f631-44c6-9363-10d515402e48 served by the S3 endpoint
+       contentRange="bytes 0-0/2" body="\x00"
+[PASS] E: raw GET bytes=0-0 for layers/db6ddc23-d643-48e1-a6e0-eb3708460cf8 served by the S3 endpoint
+       contentRange="bytes 0-0/6" body="h"
+[PASS] E: raw GET bytes=0-0 for layers/d3b4a23f-4f99-41ff-80a9-50da54a22a4c served by the S3 endpoint
+       contentRange="bytes 0-0/4" body="A"
+[PASS] E: every published object serves the one-byte range the adapter refuses to ask for
+       S3 itself accepts bytes=0-0; s3store.go:67 rejects it before issuing the GET
+
+RESULT: BUG REPRODUCED — published versions containing a one-byte chunk are unreadable
+through the real S3 adapter (Level 0, public APIs only).

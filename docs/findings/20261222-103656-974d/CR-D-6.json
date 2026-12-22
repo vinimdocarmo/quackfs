@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "id": "CR-D-6",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "S3 adapter rejects one-byte chunk ranges, making published versions containing a one-byte chunk unreadable",
+  "cause": "S3Store.GetObject guards the inclusive object range with dataRange[0] < dataRange[1] (strict, s3store.go:67), rejecting the valid one-byte range {X, X} client-side with 'invalid data range' before issuing any GET; getChunkData (storage.go:563) derives exactly that {X, X} range for any one-byte chunk (LayerRange [X, X+1)), so reads of published one-byte chunks can never reach the object store.",
+  "trigger": "WriteFile with a one-byte payload (or a one-byte sparse zero-fill gap created by writing past EOF) followed by Checkpoint; every subsequent ReadFile whose range overlaps that byte fails, including full-range reads of later versions and time-travel reads pinned to any version at or after the chunk's layer.",
+  "consequence": "Every read overlapping the committed one-byte chunk returns an error ('invalid data range: [X X]'), so a fully published version \u2014 and every later version or time-travel pin for overlapping ranges \u2014 is unreadable through the real S3 adapter, even though the object is durably stored and the S3 endpoint itself serves the one-byte range bytes=X-X (verified with 206 Partial Content). The FUSE read path propagates the error to userspace readers.",
+  "sites": [
+    "internal/storage/object/s3store.go:67",
+    "internal/storage/storage.go:563"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "A one-byte write is a normal public-API/FUSE operation; nothing in Manager.WriteFile or the FUSE layer restricts write sizes to more than one byte.",
+    "The production wiring always reads data through the LocalStack-backed S3 adapter (wiring.Open), so the guard applies to every real read of published data.",
+    "GetOverlappingChunksWithVersion returns every overlapping chunk from every visible layer (no topmost-layer filter), so the one-byte chunk keeps being fetched \u2014 and failing reads \u2014 in later versions and in head-pinned time-travel reads; only disjoint ranges remain readable.",
+    "S3's HTTP range grammar accepts one-byte ranges (bytes=X-X); a real S3-compatible endpoint serves them, so the client-side guard is the only blocker.",
+    "The in-repo test fakes (memObjectStore, recordingObjectStore) accept start==end ranges, which is why the existing suite does not catch this defect."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/object/s3store.go",
+      "start": "func (s *S3Store) GetObject(ctx context.Context, key string, dataRange [2]uint64) ([]byte, error) {",
+      "end": "\treturn data, nil",
+      "sha256": "604306bc5ea614c2781ba9334fb96d35ad132db750b8a8c87d10078d0c34719f"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "\tappendActiveChunk(active, data, [2]uint64{offset, offset + uint64(len(data))})",
+      "sha256": "e70576ca89fa70c12fe7401e23622b8ab5c28086fc924179098f7b90a20ecc09"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func appendActiveChunk(activeLayer *metadata.Layer, data []byte, fileRange [2]uint64) {",
+      "end": "\tactiveLayer.Size = layerStart + uint64(len(data))",
+      "sha256": "01c42d6e4305efc6a851d5aaa802cd9dc94b29ca27399cd87ae99e0e5c24eb97"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "\treturn buf, nil",
+      "sha256": "7ef0b38a6f33b12ad4d241f0ac73fe5d5ff1ff3dd3900f5f193fa3af70a61248"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) getChunkData(ctx context.Context, c metadata.Chunk) ([]byte, error) {",
+      "end": "\treturn data, nil",
+      "sha256": "b8db42c788f5ab89a2b6d50dca29c229ae2dae79d44967fa72ed02423660d8eb"
+    },
+    {
+      "root": "source",
+      "path": "internal/wiring/wiring.go",
+      "start": "\tstore, err := objectstore.NewLocalStack(s3Endpoint, s3Region, s3BucketName)",
+      "end": "\tsm := storage.NewManager(db, store, log)",
+      "sha256": "608ad9dc51a99ef5b608a9f8173e059d92f6839d493195ec81f337b1e6abf9fa"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-6.md",
+      "path": "spec/persistent-findings/evidence/CR-D-6/spec/finding-confirmation/CR-D-6.md",
+      "sha256": "228c0125a96b76376927ee68d2f1a5eaa777a341c59a184b5bd8cd5b4d582eb1"
+    },
+    {
+      "original": "confirmation/CR-D-6/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-6/confirmation/CR-D-6/investigation.md",
+      "sha256": "1ad4ac5592e162ac2e301b15ac70dfe3c304253bf26010ac5a5259778bed29a2"
+    },
+    {
+      "original": "repro/test_bugCR-D-6_s3_one_byte_chunk.go",
+      "path": "spec/persistent-findings/evidence/CR-D-6/repro/test_bugCR-D-6_s3_one_byte_chunk.go",
+      "sha256": "9a66afe0ed361ef59b2221ddeb7963576f0cf6b820bf5040f22396257e94e2fb"
+    },
+    {
+      "original": "repro/CR-D-6.log",
+      "path": "spec/persistent-findings/evidence/CR-D-6/repro/CR-D-6.log",
+      "sha256": "89c60967d1fa4f29f9f2d8866ea7378363547ea8868b7b721fd0eeb21183bf96"
+    }
+  ]
+}

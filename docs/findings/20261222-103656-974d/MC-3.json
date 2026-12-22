@@ -1,0 +1,128 @@
+{
+  "version": 1,
+  "id": "MC-3",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": false,
+  "title": "A checkpoint becomes visible after Head is pinned",
+  "cause": "Publication checks Head inside its transaction while holding the per-file PostgreSQL advisory lock, but Manager.SetHead commits the pin in its own transaction without taking that lock. The pin can therefore commit between the publication's Head check (publication.go:207) and its commit (publication.go:292), and the publication still commits.",
+  "trigger": "Start Checkpoint(v2) on one storage.Manager (its publication transaction holds pg_advisory_xact_lock and uploads the object inside the transaction). While that transaction is between its Head check and its commit, call SetHead(v1) for the same file on a second Manager sharing the database: SetHead commits immediately (no advisory lock), then the publication commits successfully and v2 becomes visible on the pinned file.",
+  "consequence": "GetFileVersions (storage.go:699, surfaced by `op log` at cmd/op/main.go:438) lists v2 although Head is pinned to v1 and the file is supposed to be read-only; the documented contract 'head set ... blocks new checkpoints' (README.md:96) is violated and the state is durable because no version GC exists. Head-bounded time-travel reads themselves stay at v1; the defect is the escaped publication, not torn data.",
+  "sites": [
+    "internal/storage/publication/publication.go:207",
+    "internal/storage/publication/publication.go:292",
+    "internal/storage/storage.go:617",
+    "internal/storage/storage.go:623",
+    "cmd/op/main.go:438"
+  ],
+  "actions": [],
+  "invariants": [
+    "NoPublicationWhilePinned"
+  ],
+  "premises": [
+    "Independent storage Managers use the same PostgreSQL database and object store, but their process-local mutexes are distinct (FUSE daemon vs `op` CLI process).",
+    "A pin makes the file read-only, including preventing a new checkpoint from publishing while the pin is installed.",
+    "The trace's committed file links correspond to the versions exposed by GetFileVersions. A normal pinned data read remains bounded to v1.",
+    "This record confirms the implementation behavior with a Level 0 natural race between two real Managers and cites the counterexample; it does not fingerprint the model sources for automatic reuse."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "sha256": "fd826ee8ef76d50af45db2de231047291e9346f2a3d785873ac433129afc80f8"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "// Checkpoint persists the active layer to storage and creates a new version",
+      "end": "// GetAllFiles returns a list of all files in the database",
+      "sha256": "4931ed3ce6af652f5341fa1080d35a8f29cb15c1d75c3b2a832926c5d2c0bf64"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "// SetHead sets the head pointer for a file to a specific version",
+      "end": "// close closes the database.",
+      "sha256": "c49b4e93536ed9792a08406cd3376bac5ae97a17e21ca75545282bb1e7eadbeb"
+    },
+    {
+      "root": "source",
+      "path": "db/queries/files.sql",
+      "sha256": "fee5865633c6fbec4509b38ad16113a58deea78a2319826aba02f9c6076d2ae1"
+    },
+    {
+      "root": "source",
+      "path": "db/queries/heads.sql",
+      "sha256": "cc7e334cf3018a54744d1e1353ad56af8218c711ab916478f0cd7f1d3cff13c0"
+    },
+    {
+      "root": "source",
+      "path": "db/queries/versions.sql",
+      "sha256": "b59527cdc8508bd24f80dcf1759627ef272f52982cf34e81a455b2f615273f50"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/metadata/metadata.go",
+      "sha256": "877ae64d2ea8a7c852a6a1a4f8372c5e45c391434d613c8e85166716c204fc88"
+    },
+    {
+      "root": "source",
+      "path": "GLOSSARY.md",
+      "sha256": "a066905107f4d51c93471b7ce06cb115d4c4954435b2ba083261e31674436741"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-3.md",
+      "path": "spec/persistent-findings/evidence/MC-3/spec/finding-confirmation/MC-3.md",
+      "sha256": "0efda7f228a5e530843162a8d26bc3862b4f4790c0dd76743b63ba2303bc9af9"
+    },
+    {
+      "original": "confirmation/MC-3/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/investigation.md",
+      "sha256": "71b70b5d75c47203dc788c782c5fd0477ed5c86c1da4f4b4177605eb604f4464"
+    },
+    {
+      "original": "confirmation/MC-3/repro-control.log",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/repro-control.log",
+      "sha256": "6692fbac211193892cdec3e07fc7aa2d13f540b3afb5d7768da6d3c45647e2e1"
+    },
+    {
+      "original": "confirmation/MC-3/repro-level0.log",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/repro-level0.log",
+      "sha256": "754b48a06a59484120bf1da116f4b98dd23a1a83de3764657c40c620d43501c6"
+    },
+    {
+      "original": "confirmation/MC-3/repro-level1.log",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/repro-level1.log",
+      "sha256": "3f7482bd5ee10194c9eeaa52c3081eb272a47b7e07fc8bcd1567aa47c34cd211"
+    },
+    {
+      "original": "confirmation/MC-3/repro-stability.log",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/repro-stability.log",
+      "sha256": "2c64cf30e8ff0c3b9366478a4b840299917efa4a224d65c5c56d45fea27485dc"
+    },
+    {
+      "original": "confirmation/MC-3/negative-control.log",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/negative-control.log",
+      "sha256": "aa9958ffed6be8f3dbc11eae2f73b4a82de22ba94995ee8961eeb5d6ea7ae586"
+    },
+    {
+      "original": "confirmation/MC-3/suite-MC-3.log",
+      "path": "spec/persistent-findings/evidence/MC-3/confirmation/MC-3/suite-MC-3.log",
+      "sha256": "c0c8b1d39c283e2106c3134c6441472b1e29baa59585b152f6d27c11eeef6f03"
+    },
+    {
+      "original": "repro/test_bugMC-3_sethead_during_publication_test.go",
+      "path": "spec/persistent-findings/evidence/MC-3/repro/test_bugMC-3_sethead_during_publication_test.go",
+      "sha256": "a19a71b18d68d28ad8bd422eccb818b1c949206c65df3e548a4533d03fd760e9"
+    },
+    {
+      "original": "spec/output/trace-NoPublicationWhilePinned.out",
+      "path": "spec/persistent-findings/evidence/MC-3/spec/output/trace-NoPublicationWhilePinned.out",
+      "sha256": "71c46f4f1757f86434ed0f373b32d98ca439c06cdca30029622aec090bd5117d"
+    }
+  ]
+}

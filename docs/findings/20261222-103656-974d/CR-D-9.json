@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "id": "CR-D-9",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "Range reads allocate and download whole large chunks (read cost scales with chunk size, not request size)",
+  "cause": "Manager.ReadFile sizes its output buffer to the end of the farthest overlapping chunk (maxEndOffset-offset) before clipping to the request size, and getChunkData issues an object-store range GET covering the entire chunk (LayerRange), which S3Store.GetObject materializes in full via io.ReadAll. Nothing clips either the buffer or the GET to the requested window, and chunk size is unbounded: WriteFile materializes an entire write-past-EOF gap as one zero-filled chunk.",
+  "trigger": "Write a small buffer far past EOF (normal sparse-write shape; WriteFile materializes the whole gap as one chunk), checkpoint so the chunk is flushed to S3, then read a small range (e.g. a 4 KiB FUSE-sized read) at/near the start of that chunk.",
+  "consequence": "Every small read of a large-chunk file allocates and downloads the whole chunk: measured 16384x download amplification (64 MiB GET for a 4 KiB read), ~439 MiB of heap churn per small read, and concurrent readers compound it (8 readers: 512 MiB downloaded, 3.5 GiB allocated for 32 KiB requested, 512 MiB pinned via returned-slice capacity). Under memory pressure or with large chunks this exhausts memory and wastes object-store bandwidth; reads remain byte-correct.",
+  "sites": [
+    "internal/storage/storage.go:249",
+    "internal/storage/storage.go:563",
+    "internal/storage/object/s3store.go:79"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "Chunk size is unbounded: no code path splits chunks, and WriteFile materializes an entire gap past EOF as one zero-filled chunk (storage.go:114-126).",
+    "Reads of flushed chunks always fetch the whole chunk (getChunkData uses the chunk's full LayerRange); there is no read-through cache or coalescing that would mask repeated downloads.",
+    "The FUSE layer (dbFile.Read) passes kernel-sized read requests straight to Manager.ReadFile with no clamping of the buffer or range.",
+    "Reproduction used LocalStack S3 and PostgreSQL, the same services the project's own test suite targets; measured spans and byte counts come from a wrapper around the real S3Store."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "func (mgr *Manager) GetActiveLayerSize(ctx context.Context, fileID uint64) uint64 {",
+      "sha256": "f21472039f0b71d7b25e3ee89e3d3f1d43efc82c55ffe42b3d525c0c2078b2ca"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "func (mgr *Manager) InsertFile(ctx context.Context, name string) (uint64, error) {",
+      "sha256": "852e543ee8eb9317ee1611891532b87c932542b9c99ac14afaed31cb5e2d6594"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) getChunkData(ctx context.Context, c metadata.Chunk) ([]byte, error) {",
+      "end": "func (mgr *Manager) SetHead(ctx context.Context, filename string, version string) error {",
+      "sha256": "9e826d5dc14a4d497345f31f79c4d0f15750f2e2dd5af19c760e02dea4f25fe1"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/object/s3store.go",
+      "sha256": "c5b10a13221d2afb4fc724ce36ed5ab31154fe03489e313d8c87a4f77c9f0e18"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (f *dbFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {",
+      "end": "func (f *dbFile) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {",
+      "sha256": "c9ef918dd0ab05a18ed58f19dca2c6eee58d71f3d114748fcea9d88ade5cc6e1"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-9.md",
+      "path": "spec/persistent-findings/evidence/CR-D-9/spec/finding-confirmation/CR-D-9.md",
+      "sha256": "f68e53583f13134d0ad40c271d516577bfdae2ce0ba3d94b6bf0fba3753f6f6c"
+    },
+    {
+      "original": "confirmation/CR-D-9/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-9/confirmation/CR-D-9/investigation.md",
+      "sha256": "a38f0200826f240fc509d90b7a50f89d3d46ee5131bb5c3ba4d17299f943ede9"
+    },
+    {
+      "original": "repro/test_bugCR-D-9_range_read_whole_chunk.go",
+      "path": "spec/persistent-findings/evidence/CR-D-9/repro/test_bugCR-D-9_range_read_whole_chunk.go",
+      "sha256": "597bc6e6946b220f22c44c13c3b5f5122de370b77f481692e17cbeab2fd4cbab"
+    },
+    {
+      "original": "repro/test_bugCR-D-9_range_read_whole_chunk.log",
+      "path": "spec/persistent-findings/evidence/CR-D-9/repro/test_bugCR-D-9_range_read_whole_chunk.log",
+      "sha256": "a6f4e7f6c1f543d7fe0a9e0c47a88a119173d3978cc13e9a915f5003f4a0a815"
+    }
+  ]
+}

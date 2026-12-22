@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "id": "CR-D-5",
+  "status": "MASKED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "Restart replay of a retained WAL generation can publish a second version",
+  "cause": "WALManager.Remove publishes before unlinking the WAL: CheckpointWAL commits a full publication and consumes the 'wal' upload reservation, then os.Remove runs. The publication path is not idempotent across a restart: a fresh Manager has no record that the retained WAL generation was already published (uncertainCommits is in-memory only, CheckpointWAL mints a fresh uuid tag, and the consumed reservation is re-reserved), so a restart replay that re-emits the generation's main-file writes publishes a second complete version for the same WAL generation.",
+  "trigger": "Daemon crash in the window between the publication commit (publication.go tx.Commit) and the WAL unlink (wal.go os.Remove), leaving the companion WAL on disk; after restart, a client replays the retained WAL and unlinks it again with nonempty main-file writes.",
+  "consequence": "A second complete version (Postgres versions row plus S3 layer object) is published for the same WAL generation; with a dirty replay the re-applied rows are baked into the published version, and read-only and time-travel readers observe double-applied data.",
+  "sites": [
+    "internal/storage/wal/wal.go:230",
+    "internal/storage/storage.go:494",
+    "internal/storage/publication/publication.go:288"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "The crash window between publication commit and WAL unlink is reachable: proved with a Level-3 hook plus kill -9 at the exact window (publication committed, reservation consumed, WAL retained on disk).",
+    "MASK (proven to fire): DuckDB 1.2.1, the pinned client, appends a CHECKPOINT flag entry (WALType 99, byte 0x63) to the WAL and flushes it BEFORE the unlink that triggers the QuackFS publication (src/storage/checkpoint_manager.cpp), and its replay discards a clean-flagged WAL without re-applying (src/storage/wal_replay.cpp, IsCheckpointClean). Ordinary DuckDB therefore emits an EMPTY candidate on replay at this window and the empty-candidate no-op (publication.go:231) suppresses the second publication \u2014 proven end-to-end by the Level-3 crash control (versions stay 2, rows stay 1,2) and byte-level (crash-retained WAL = pre-checkpoint WAL + CHECKPOINT + WAL_FLUSH entries).",
+    "The mask lives entirely in the client: a DuckDB version without the pre-unlink flag discipline, or any other WAL-writing client that unlinks an unflagged dirty WAL at this window, triggers the duplicate publication (demonstrated by the Level-2 state-injection control: 3 versions for 2 generations, published rows 1,2,2)."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/wal/wal.go",
+      "start": "func (wm *WALManager) Remove(ctx context.Context, filename string) error {",
+      "end": "\twm.log.Info(\"WAL file removed successfully\", \"filename\", filename)",
+      "sha256": "d815e2bbe017c28a0eaf0a464b0fc48436a9426b54cf155c7fb8858e1740cece"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) CheckpointWAL(ctx context.Context, filename string) error {",
+      "end": "\tpublished, err := mgr.publisher.Publish(ctx, mgr.snapshotCandidate(fileID, filename, tag, fromWAL))",
+      "sha256": "2443fd9c35777fad58038ea8be5e80bb345d8f351780c3b866f0a94ea66e63f4"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, published *Publication, err error) {",
+      "end": "\tp.log.Debug(\"Publication successful\", \"layerID\", layerID, \"objectKey\", objectKey)",
+      "sha256": "e761799b27ececb529724340d53fb2306e0d360941847d77c0c830e942529f93"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-5.md",
+      "path": "spec/persistent-findings/evidence/CR-D-5/spec/finding-confirmation/CR-D-5.md",
+      "sha256": "825785e933891ae14c2840b4cd069b7005f53487f28b9c87577684a87b227212"
+    },
+    {
+      "original": "confirmation/CR-D-5/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-5/confirmation/CR-D-5/investigation.md",
+      "sha256": "a948ae2cadad70690ad25f5eaed556b84d840a213152533cbfd6ff230dd1bd29"
+    },
+    {
+      "original": "repro/test_bugCR-D-5_wal_restart_replay.sh",
+      "path": "spec/persistent-findings/evidence/CR-D-5/repro/test_bugCR-D-5_wal_restart_replay.sh",
+      "sha256": "e638283faf6371a961ee7eb71bc9f6bbf827c9da53a2df81c0bd779f792fc089"
+    },
+    {
+      "original": "repro/CR-D-5-run.log",
+      "path": "spec/persistent-findings/evidence/CR-D-5/repro/CR-D-5-run.log",
+      "sha256": "d5259087788a57a180cd7768d28ae21cea30a8264c63ddaf1951f3413c33bc1e"
+    }
+  ]
+}

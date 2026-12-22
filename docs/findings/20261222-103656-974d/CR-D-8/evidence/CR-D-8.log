@@ -1,0 +1,60 @@
+== CR-D-8 reproduction ==
+worktree: /Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-8/worktree
+b8375291f49b0cf6568994d9fe366b5e2ed91be32e44bbb746dcb56af741bd67
+a8b797e40a1561e3127c0b28934e6251459e73b15a0404ce013eda6739992151
+01e40ea517489ab8cad4c1726f15e780101a1a50324dcf78feb3f5392c8b6fb1
+== initializing metadata database (schema + clean state) ==
+== infrastructure ready (crd8-postgres, crd8-localstack on network crd8net) ==
+fusermount3: fusermount3 version: 3.14.0
+duckdb: v1.2.0 5f5512b827
+built quackfs + op from worktree
+quackfs mounted (pid 3812): quackfs /mnt/quackfs fuse rw,nosuid,nodev,relatime,user_id=0,group_id=0 0 0
+
+==================================================================
+== PHASE A (bug): legacy-named database 'duckdb' via real DuckDB client
+==================================================================
+
+### A1: create table + insert rows (WAL left on disk via disable_checkpoint_on_shutdown)
+┌─────────┐
+│ Success │
+│ boolean │
+├─────────┤
+│ 0 rows  │
+└─────────┘
+A1 exit code: 0
+
+### A1-obs: mount listing / WAL dir listing / files table
+total 0
+-rw-r--r-- 1 root root 12288 Dec 22 13:28 duckdb
+-rw-r--r-- 1 root root   256 Dec 22 13:28 duckdb.wal
+-- waldir:
+total 8
+drwxr-xr-x 2 root root 4096 Dec 22 13:28 .
+drwxr-xr-x 1 root root 4096 Dec 22 13:28 ..
+-- files table:
+1|duckdb
+2|duckdb.wal
+
+### A2: DuckDB CHECKPOINT (flushes pages to the main file, then unlinks its WAL companion)
+A2 exit code: 0
+A2 output: FATAL Error: Failed to create checkpoint because of error: Could not remove file "/mnt/quackfs/duckdb.wal": Function not implemented
+
+### A2-obs: mount listing / WAL dir / files table
+total 0
+-rw-r--r-- 1 root root 536576 Dec 22 13:28 duckdb
+-rw-r--r-- 1 root root    305 Dec 22 13:28 duckdb.wal
+-- waldir:
+total 8
+drwxr-xr-x 2 root root 4096 Dec 22 13:28 .
+drwxr-xr-x 1 root root 4096 Dec 22 13:28 ..
+
+### A3: remove the legacy companion through the mount (rm duckdb.wal)
+rm: cannot remove '/mnt/quackfs/duckdb.wal': Function not implemented
+A3 exit code: 1
+
+### A4: time-travel consumer: op log -file duckdb (version publication check)
+13:28:50 INFO Using PostgreSQL for metadata host=crd8-postgres
+No versions found for file: duckdb
+A4 exit code: 0
+
+### A4-obs: published versions in metadata (join files->layers->versions)

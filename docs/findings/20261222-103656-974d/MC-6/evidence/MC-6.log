@@ -1,0 +1,18 @@
+# MC-6 reproduction log — finding: Failed checkpoint reconciliation leaves a stale active overlay
+# date: 2026-12-22T13:13:45Z
+# canonical test: .specular-output/repro/test_bugMC-6_stale_active_overlay.go
+# executed as: internal/storage/repro_mc6_test.go (byte-identical copy; Go requires the _test.go suffix)
+# source: quackfs rev 61c9c73b247d5ce1f007cc971a166d2a8436ee03 (worktree copy, unmodified production logic)
+# infra: postgres:16 container mc3-postgres @127.0.0.1:5433 (db quackfs_test, schema from db/schema.sql); localstack 4.14.0 container mc3-localstack @127.0.0.1:4567 (bucket quackfs-bucket-test)
+# cmd: cd worktree && POSTGRES_TEST_CONN=postgres://postgres:password@localhost:5433/quackfs_test?sslmode=disable AWS_ENDPOINT_URL=http://localhost:4567 S3_BUCKET_NAME=quackfs-bucket-test GOEXPERIMENT=synctest go test -count=1 -timeout 200s -v -run TestMC6 ./internal/storage/
+# ------------------------------------------------------------------
+=== RUN   TestMC6StaleActiveOverlayAfterFailedReconciliation
+    repro_mc6_test.go:317: read through manager A: "AAAA" (committed latest content: "BBBB")
+    repro_mc6_test.go:329: read through manager B after A republished the stale layer as v3: "AAAA"
+--- PASS: TestMC6StaleActiveOverlayAfterFailedReconciliation (0.13s)
+=== RUN   TestMC6WriteFileCannotRecoverAfterMarkerConsumed
+    repro_mc6_test.go:363: read through manager A after write: "CCAA"
+--- PASS: TestMC6WriteFileCannotRecoverAfterMarkerConsumed (0.07s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	0.407s
+# exit: 0

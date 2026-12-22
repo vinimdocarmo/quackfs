@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "id": "MC-2",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "A pinned DuckDB reader replays WAL outside the selected version",
+  "cause": "The head pin is enforced only on main-file writes (storage.Manager.WriteFile) and on publication (Publisher.publishTransaction), never on the WAL companion: fsx.Dir.Lookup (internal/fsx/fsx.go:106) resolves the companion and walFile.Read (internal/fsx/fsx.go:342) serves its current bytes regardless of head state, and walFile.Write accepts new companion records under a pin. Any checkpoint of a pinned file therefore fails (EROFS on the main file; ReadOnlyError from the publication head guard), and WALManager.Remove (internal/storage/wal/wal.go:230) returns before os.Remove whenever CheckpointWAL fails, so the companion with post-pin records is retained on disk.",
+  "trigger": "1) duckdb creates a table, inserts row 1 and CHECKPOINTs, publishing version V1 (companion removed on the unlink). 2) `op head set` pins the file to V1. 3) A read-write DuckDB session inserts row 2: the record lands in the companion (no head check on the WAL path) and its CHECKPOINT fails with 'Read-only file system' on the pinned main file, so the companion is retained (also via the direct unlink route: wm.Remove fails at wal.go:230 because CheckpointWAL rejects the pinned file). 4) A fresh `duckdb -readonly` process opens the pinned file: it replays the retained companion over the pinned main file.",
+  "consequence": "A time-travel reader pinned to version V1 observes row 2, which exists in no publication: committed history stays {V1} and the head pin never moved, yet the DuckDB view returned by the real engine gains an extra row. The polluted pinned view persists for the life of the pin (nothing auto-resolves it; only `op head clear` plus a new checkpoint would, which abandons the time-travel read).",
+  "sites": [
+    "internal/fsx/fsx.go:106",
+    "internal/fsx/fsx.go:342",
+    "internal/storage/wal/wal.go:230"
+  ],
+  "actions": [
+    "SetHead",
+    "WALWrite",
+    "WriteFileCheckHead",
+    "WriteFileReturnError",
+    "Checkpoint",
+    "CheckpointReturn",
+    "PublishCheckHead",
+    "WALRemove",
+    "WALRemoveError",
+    "ReadFileBegin",
+    "ResolveHeadLayerID",
+    "ReadFileSelect",
+    "ReadFileReturn",
+    "WALReplay"
+  ],
+  "invariants": [
+    "HistoricalDuckDBView"
+  ],
+  "premises": [
+    "DuckDB replays a present .duckdb.wal companion over the main file on open and retains the companion whenever a checkpoint fails (verified with DuckDB v1.2.1).",
+    "The WAL companion is a single per-file local file outside the versioning system; head pinning guards only main-file writes and publication.",
+    "Reproduction environment supplies /dev/fuse, PostgreSQL, LocalStack S3 and DuckDB v1.2.1 via the QuackFS Dev Container (same recipe as the trace harness)."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (dir Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {",
+      "end": "func (dir Dir) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {",
+      "sha256": "e27c9fed744f115902f384f4f1d141353e12d0e514c9e10c017c347a49975b22"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (f *walFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {",
+      "end": "func (f *walFile) Release(ctx context.Context, req *fuse.ReleaseRequest) error {",
+      "sha256": "8fcf6527a9850a70163f0e830e962f97da87de255ca9666af1b7b2a5dba8bcb1"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/wal/wal.go",
+      "start": "// Remove removes a WAL file and checkpoints the associated database",
+      "end": "func (wm *WALManager) Sync(filename string) error {",
+      "sha256": "5cdc91f48938fb2ec8f31491fa90473c9bc3ee6c552848cd2d072e4643acbbb7"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "// WriteFile writes data to the active layer at the specified offset.",
+      "end": "func (mgr *Manager) GetActiveLayerSize(ctx context.Context, fileID uint64) uint64 {",
+      "sha256": "6777d5b9d2321ae64ddd0a05c68c70679deecaadc44a4bd8ee80023bafb92ca9"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "// ReadFile returns a slice of data from the given offset up to size bytes.",
+      "end": "// InsertFile inserts a new file into the files table and returns its ID.",
+      "sha256": "cd846f2e17d5869204e998d9f3c221e800248eebb61d607a5838b34a40869671"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, published *Publication, err error) {",
+      "end": "// Reconcile resolves an uncertain commit for fileID: it determines whether",
+      "sha256": "b5be14e1271713cb9a7a4c96cfdc1b703ee37649beb1a95e36e1ce130da1939c"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC_hunt_2_head_and_reads.cfg",
+      "sha256": "62f5296c38db503e1fb29d8addf151acb170ed05097f8d0dc77dc798881fe78c"
+    },
+    {
+      "root": "work",
+      "path": "spec/output/MC_hunt_2_head_and_reads_bfs.out",
+      "sha256": "3fecd5fc80d251062799d19f6109e533d82a318f07f60c20fed6a6d42737631e"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-2.md",
+      "path": "spec/persistent-findings/evidence/MC-2/spec/finding-confirmation/MC-2.md",
+      "sha256": "4ae4efbe0ab2a3a1a86b164f09c638310cf026d3e22e1e8012001ac32e6c246b"
+    },
+    {
+      "original": "confirmation/MC-2/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-2/confirmation/MC-2/investigation.md",
+      "sha256": "68f5c0a45c8effa6fe712aa6686b88c0e6ed1b127189d7a4fdf52d809748c026"
+    },
+    {
+      "original": "repro/test_bugMC-2_pinned_wal_replay.sh",
+      "path": "spec/persistent-findings/evidence/MC-2/repro/test_bugMC-2_pinned_wal_replay.sh",
+      "sha256": "4c69e3a5a482e997b3fb50c8d5d9eca5a612790365b2cff311791740e698c567"
+    },
+    {
+      "original": "repro/MC-2-pinned-wal-replay.log",
+      "path": "spec/persistent-findings/evidence/MC-2/repro/MC-2-pinned-wal-replay.log",
+      "sha256": "0b09a927091911be80a93c50fd401e282d01e85f47918c86012dfe0de051e9ad"
+    }
+  ]
+}

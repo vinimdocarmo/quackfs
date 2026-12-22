@@ -1,0 +1,11 @@
+=== RUN   TestMC7StaleSparseGapOverwritesDisjointCommittedWrite
+    test_bugMC7_stale_sparse_gap_test.go:155: after both checkpoints: SizeOf=6, latest view = 00 00 00 00 01 01
+14:06:36 INFO 💽 storage: Head set successfully filename=main version=v1
+14:06:36 INFO 💽 storage: Head deleted successfully filename=main
+    test_bugMC7_stale_sparse_gap_test.go:183: BUG MC-7 REPRODUCED: B's acknowledged committed write 0202 at [0,2) is erased from the latest view (00 00 00 00 01 01); only the v1 pin still exposes it
+--- PASS: TestMC7StaleSparseGapOverwritesDisjointCommittedWrite (0.12s)
+=== RUN   TestMC7ControlNoStaleGapPreservesDisjointWrite
+control: latest view = 02 02 00 00 01 01 (no anomaly)
+--- PASS: TestMC7ControlNoStaleGapPreservesDisjointWrite (0.06s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	0.388s

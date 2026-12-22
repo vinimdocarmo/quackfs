@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "id": "CR-D-8",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "Legacy duckdb.wal companion routed as a database file: its removal returns ENOSYS, so checkpoint-on-removal publication never fires for legacy-named databases",
+  "cause": "storage.IsValidFileName whitelists the legacy companion name 'duckdb.wal', but wal.IsWALFile only accepts names ending in '.duckdb.wal', so fsx.Dir routes the companion of a legacy-named database 'duckdb' to the Database-File path. The companion is created as a files-table row instead of an on-disk WAL file, and Dir.Remove rejects its removal with ENOSYS before WALManager.Remove can run CheckpointWAL, which is the only production trigger for version publication.",
+  "trigger": "A user opens a legacy-named database 'duckdb' through the quackfs FUSE mount with the DuckDB client. DuckDB derives its companion WAL as <db>.wal, i.e. 'duckdb.wal'. Create/Lookup route it to the storage manager (a phantom Database File); on CHECKPOINT, DuckDB flushes pages to the main file and unlinks the companion, which the mount rejects.",
+  "consequence": "The checkpoint-on-removal publication flow never fires for the legacy-named database: no version is ever published (op log: 'No versions found'), the companion can never be removed (ENOSYS to DuckDB's CHECKPOINT and to rm), all data stays in the volatile in-memory active layer, and after a quackfs restart the database reads back as 0 bytes ('not a valid DuckDB database file') \u2014 total data loss, while a modern-named database running identical operations publishes a version and survives the restart.",
+  "sites": [
+    "internal/storage/filenames.go:25",
+    "internal/storage/wal/wal.go:41",
+    "internal/fsx/fsx.go:206"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "storage.IsValidFileName intentionally admits the legacy names duckdb, duckdb.wal and tmp for existing files (internal/storage/filenames.go:22-29); nothing prevents creating or using a legacy-named database through the FUSE mount.",
+    "DuckDB opens its companion WAL at <database>.wal (documented in filenames.go:16-18); for the database named 'duckdb' the companion is exactly 'duckdb.wal', which does not end with '.duckdb.wal'.",
+    "Dir.Remove on a WAL companion is the only production caller of WALManager.Remove and Manager.CheckpointWAL; Manager.Checkpoint has no production caller, so there is no alternate publication trigger (verified by grep over all callers).",
+    "Active-layer data is persisted only by publication (publication.go Publish); without a WAL-removal publication it lives solely in the storage manager's memory and is lost on process exit.",
+    "Reproduced on Linux (kernel FUSE, fusermount3 3.14.0) inside a Docker container because the macOS host cannot build bazil.org/fuse (no darwin mount implementation in v0.0.0-20230120002735); DuckDB CLI v1.2.0 was the writer; the trigger uses only public interfaces (FUSE mount, DuckDB client, rm, op log)."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/filenames.go",
+      "sha256": "9770615ac724fa26dc8029f8ffcc765c6a5be1913b3d46127122c8aa27121e4c"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/wal/wal.go",
+      "start": "func IsWALFile(filename string) bool {",
+      "end": "func (wm *WALManager) Sync(filename string) error {",
+      "sha256": "6930ff4289b66647b0a947ce84cc653c4d56432f9e0cac208b5d29a03fd204e7"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (dir Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {",
+      "end": "\treturn storage.IsValidFileName(filename)",
+      "sha256": "fd38ad8247a8df089d6a101523ea75a3241980427e50f79bfb905ac2b187ce56"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "func appendActiveChunk(activeLayer *metadata.Layer, data []byte, fileRange [2]uint64) {",
+      "sha256": "c4d9a229bd05483aeb9a26acd83d319f26c4259ee6511c9ff6a7b4ab74f692c5"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version string) error {",
+      "end": "// snapshotCandidate copies the file's active layer into an immutable",
+      "sha256": "33c350178cc8d5c3eaf3481b4344aa2ad5d5f1cdd2245d12c9edcf989fd0b1ed"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/metadata/metadata.go",
+      "start": "// Layer represents a snapshot layer.",
+      "end": "// MetadataStore reads and writes the filesystem's metadata. Methods run",
+      "sha256": "0acd556175543eac22c33dcb315ca8fd1f0f667bfb6593de99f52ab3f1ed3fae"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-8.md",
+      "path": "spec/persistent-findings/evidence/CR-D-8/spec/finding-confirmation/CR-D-8.md",
+      "sha256": "a76df0d8b4a828310b9ba905efa05d2f7e9049e1f3045fb43bdd6b0545a0edeb"
+    },
+    {
+      "original": "repro/test_bugCR-D-8_legacy_wal_publication.sh",
+      "path": "spec/persistent-findings/evidence/CR-D-8/repro/test_bugCR-D-8_legacy_wal_publication.sh",
+      "sha256": "e49c15d1220b33dc93d0e489fd6a304f8ccdbee7a3724525910c031fcf6772f2"
+    },
+    {
+      "original": "repro/test_bugCR-D-8_legacy_wal_publication.log",
+      "path": "spec/persistent-findings/evidence/CR-D-8/repro/test_bugCR-D-8_legacy_wal_publication.log",
+      "sha256": "9c2909c46a4e227a686788841524697a93d2ed69710704d2a2006e7f6d96d42b"
+    },
+    {
+      "original": "confirmation/CR-D-8/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-8/confirmation/CR-D-8/investigation.md",
+      "sha256": "3228f64f75a6e390a549a137ee6e6a4a37549e4f53b3786008c56c317b04bef2"
+    },
+    {
+      "original": "confirmation/CR-D-8/repro-run.log",
+      "path": "spec/persistent-findings/evidence/CR-D-8/confirmation/CR-D-8/repro-run.log",
+      "sha256": "9c2909c46a4e227a686788841524697a93d2ed69710704d2a2006e7f6d96d42b"
+    }
+  ]
+}

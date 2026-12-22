@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "id": "MC-6",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "Failed checkpoint reconciliation leaves a stale active overlay",
+  "cause": "A publish that fails after lockAndReconcile confirmed and consumed the uncertain-commit marker strands the caller's stale active layer: Manager.checkpoint deletes the active layer only when Publish returns a publication (storage.go:512-518), and the only other cleanup, WriteFile's reconcile path (storage.go:86-95), is gated on HasUncertainCommit, which is false once the marker is consumed. The stale layer is then overlaid on every latest-version read (metadata.go VisibleChunks appends active-layer chunks after committed chunks).",
+  "trigger": "Manager A's publication transaction commits in Postgres but the commit reply is lost (the uncertain-commit fault the publication module models); manager B publishes newer data for the same file under tag v2; manager A retries its checkpoint under the already-published tag v2: lockAndReconcile confirms A's uncertain v1 commit and consumes the marker, the retry request does not match the confirmed publication, and the duplicate-tag guard fails the publish - so the checkpoint errors while retaining A's stale active layer.",
+  "consequence": "Reads through manager A serve the stale pre-fault bytes instead of the newest committed version (FUSE dbFile.Read consumers observe old file content), and manager A's next successful checkpoint publishes those stale bytes as the newest version, permanently shadowing the newer committed data for every reader.",
+  "sites": [
+    "internal/storage/publication/publication.go:publishTransaction",
+    "internal/storage/publication/publication.go:lockAndReconcile",
+    "internal/storage/storage.go:checkpoint",
+    "internal/storage/storage.go:WriteFile",
+    "internal/storage/metadata/metadata.go:VisibleChunks",
+    "internal/fsx/fsx.go:dbFile.Read"
+  ],
+  "actions": [
+    "writeAppend",
+    "commitReply",
+    "finish",
+    "reconcile",
+    "guarded",
+    "readQuery",
+    "readReturn"
+  ],
+  "invariants": [
+    "NoStaleActiveReplay"
+  ],
+  "premises": [
+    "A manager's database connection can drop after the server processed COMMIT; the publication module explicitly models this lost-reply fault (publication.go:139-142, uncertainCommits).",
+    "Multiple managers share one Postgres database and one object store (ADR-0001 cross-manager deployment). Any post-reconcile publish failure strands the layer identically: duplicate tag, pinned head (ReadOnlyError), or a transient DB error.",
+    "No cleanup fires after the marker is consumed: the failed checkpoint retains the active layer, and WriteFile's reconcile cleanup is gated on HasUncertainCommit."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "sha256": "fd826ee8ef76d50af45db2de231047291e9346f2a3d785873ac433129afc80f8"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "\tappendActiveChunk(active, data, [2]uint64{offset, offset + uint64(len(data))})",
+      "sha256": "e70576ca89fa70c12fe7401e23622b8ab5c28086fc924179098f7b90a20ecc09"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "\treturn buf, nil",
+      "sha256": "7ef0b38a6f33b12ad4d241f0ac73fe5d5ff1ff3dd3900f5f193fa3af70a61248"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool) error {",
+      "end": "// snapshotCandidate copies the file's active layer into an immutable",
+      "sha256": "5f2654c6ed09b4a847fbbe0c96d78bc7da486174d56df77409fcca415364850e"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/metadata/metadata.go",
+      "start": "func (ms *MetadataStore) VisibleChunks(ctx context.Context, fileID uint64, upToLayerID uint64, offsetRange [2]uint64, activeLayer *Layer) ([]Chunk, error) {",
+      "end": "// SetHead sets the head pointer for a file to a specific version",
+      "sha256": "e0a5b9f791ffad576d9209e92f6211509b09b8ae747c16a524e851298dac6a0c"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (f *dbFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {",
+      "end": "\tdata, err := f.sm.ReadFile(ctx, f.name, uint64(req.Offset), uint64(req.Size))",
+      "sha256": "dd48701df578633a9c1c5c6e3b61e1cd48cec57015fa053388064b1fafe0e71e"
+    },
+    {
+      "root": "work",
+      "path": "spec/base.tla",
+      "sha256": "c843ba82edac256b4d11ac727f07658969e249667c6bf32ffb8a16baf57fb189"
+    },
+    {
+      "root": "work",
+      "path": "spec/Trace.tla",
+      "sha256": "8aae7a1aaf78be086f8f26545fac2373655e089f163e4aa3f3da4006d747b50e"
+    },
+    {
+      "root": "work",
+      "path": "spec/output/trace-NoStaleActiveReplay.cfg",
+      "sha256": "e51a524114498daf7b4c04f97c1a25121b4db468682dfd4a50fed8bef890e810"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-6.md",
+      "path": "spec/persistent-findings/evidence/MC-6/spec/finding-confirmation/MC-6.md",
+      "sha256": "a56c171bc87a32ba5fd85ace39f07fa375ca10b316deb9c3fdeeed339ccb4949"
+    },
+    {
+      "original": "confirmation/MC-6/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-6/confirmation/MC-6/investigation.md",
+      "sha256": "60735094ae57758d3a86404c106ca8e44886ff41dc4b9f071b8d956238663194"
+    },
+    {
+      "original": "repro/test_bugMC-6_stale_active_overlay.go",
+      "path": "spec/persistent-findings/evidence/MC-6/repro/test_bugMC-6_stale_active_overlay.go",
+      "sha256": "ef52a7bf84c6ded63a4881b3a147658d18e84879b25febf0a02b5b6b0a622df1"
+    },
+    {
+      "original": "repro/MC-6.log",
+      "path": "spec/persistent-findings/evidence/MC-6/repro/MC-6.log",
+      "sha256": "8cc5090cdc3061bf07d67b9d16ce079c7652497b2cd2b2c701dda0d4c3773228"
+    }
+  ]
+}

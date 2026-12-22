@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "id": "MC-1",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "WAL removal retry acknowledges an older checkpoint and unlinks a newer unpublished WAL generation",
+  "cause": "request.matches (internal/storage/publication/publication.go:115) accepts any WAL publication as satisfying any WAL checkpoint request because the WAL request identity is the generation-less \"wal\" reservation key. When a WAL removal is retried after its publication transaction committed in Postgres but lost the reply (uncertain commit), lockAndReconcile confirms the older-generation publication and publishTransaction returns it at publication.go:202 without publishing the current candidate. The manager then discards the active layer (storage.go:517) and WALManager.Remove unlinks the companion file (wal.go:235), destroying whatever newer-generation records the companion received since the failed removal.",
+  "trigger": "DuckDB writes generation 1 (companion WAL record via walFile.Write -> WALManager.Write plus DB-file pages via Manager.WriteFile); a WAL removal (FUSE Dir.Remove -> WALManager.Remove -> CheckpointWAL) runs whose publication commit lands in Postgres but loses the reply, so the removal fails and the companion survives; new transactions append generation-2 records to the same companion file with no DB-file write in between (a commit between checkpoints); the removal is retried.",
+  "consequence": "The retried removal succeeds and unlinks the companion while its generation-2 records were never published: no version row, no object upload, active layer deleted, companion file gone. A FUSE client whose companion writes were acknowledged (walFile.Write success plus fsync) has silently and permanently lost committed data; a fresh manager serves only the older generation.",
+  "sites": [
+    "internal/storage/publication/publication.go:115",
+    "internal/storage/publication/publication.go:198",
+    "internal/storage/publication/publication.go:294",
+    "internal/storage/storage.go:517",
+    "internal/storage/wal/wal.go:189",
+    "internal/storage/wal/wal.go:235"
+  ],
+  "actions": [
+    "WriteFileAppend",
+    "WALWrite",
+    "WALRemove",
+    "Checkpoint",
+    "PublishBegin",
+    "LockFileForCheckpoint",
+    "LockAndReconcile",
+    "FindCheckpointUploadReservation",
+    "ReserveCheckpointUploadCommit",
+    "PutObjectApply",
+    "AttachLayerToFile",
+    "PublishCommit",
+    "LosePublicationReply",
+    "PublishCommitReply",
+    "CheckpointReturn"
+  ],
+  "invariants": [
+    "UnlinkMatchesWALGeneration"
+  ],
+  "premises": [
+    "A WAL checkpoint publication's commit reply can be lost after Postgres durably committed it (connection drop between manager and Postgres); the manager itself models this as an uncertain commit (publication.Publisher.uncertainCommits).",
+    "DuckDB appends committed transactions to the companion .duckdb.wal file through FUSE writes (fsx.walFile.Write -> WALManager.Write) without writing the DB file between checkpoints, so the active layer does not hold those records.",
+    "The WAL file unlink is driven through the FUSE remove path (fsx.Dir.Remove -> WALManager.Remove) and can be attempted again after a failed attempt (DuckDB checkpoint retry, a second reader's checkpoint, or an operator removing the WAL file on the mount).",
+    "No DB-file write (Manager.WriteFile) occurs between the failed removal and the retry; such a write would reconcile the uncertain commit first (storage.go:86-95) and masks the defect on that path.",
+    "Reproduction injected the lost reply at the connection level (net dialer dropping the COMMIT response after Postgres sent ReadyForQuery), matching the counterexample fault model (faults.commit = 1); no system logic was modified."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "// matches reports whether a confirmed publication already satisfies this",
+      "end": "\treturn r.tag == published.Tag",
+      "sha256": "c2d781af7e67c7290b3cc1dcee120e86e1b8553335530169a9c5ec6eaed1d4b9"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "\tconfirmed, err := p.lockAndReconcile(ctx, meta, candidate.FileID)",
+      "end": "\t\treturn false, confirmed, nil",
+      "sha256": "63ae34a98ff49f3ff58a3082e85248a27fa4bc96f8926282f6dc85c776f57ecc"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "\t\tp.uncertainCommits[candidate.FileID] = Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}",
+      "end": "\t\tp.log.Error(\"Failed to commit transaction\", \"error\", err)",
+      "sha256": "6f4511c436b06872e15c0c9fadf66cfc3e96ba1220b6c3acc1d558ce5b5ea5cc"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "\t// The layer ID distinguishes our commit from another manager publishing",
+      "end": "\t\treturn &uncertain, nil",
+      "sha256": "833f38d594a1df01f429d74453efeacb16c1c91902fcaa6b737eaad1a067572e"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) CheckpointWAL(ctx context.Context, filename string) error {",
+      "end": "func (mgr *Manager) snapshotCandidate(fileID uint64, filename, tag string, fromWAL bool) publication.Candidate {",
+      "sha256": "f33b4ba46b5e29f2b1202fc7406cc2b71d6ca0e41f49f6a1c3f8312e6eef070e"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/wal/wal.go",
+      "start": "// Write writes data to a WAL file at the specified offset",
+      "end": "func (wm *WALManager) Remove(ctx context.Context, filename string) error {",
+      "sha256": "f00544df25e997f054550bec8ffd9dce3ff351e665c1961437e582fb7bd769fe"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/wal/wal.go",
+      "start": "func (wm *WALManager) Remove(ctx context.Context, filename string) error {",
+      "end": "func (wm *WALManager) Sync(filename string) error {",
+      "sha256": "50c7e961f9b10afbf4cb20c9e1c09337c1b622d8bbf83eccca72d10018bd46c9"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (dir Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {",
+      "end": "\terr := dir.wm.Remove(ctx, req.Name)",
+      "sha256": "bee1c9d08fd1af8cba12c262e6b7106073e857af8a27f955f0c779b389918fec"
+    },
+    {
+      "root": "work",
+      "path": "spec/base.tla",
+      "sha256": "c843ba82edac256b4d11ac727f07658969e249667c6bf32ffb8a16baf57fb189"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC.tla",
+      "sha256": "c18e81817e126644a2ab7f28bf858c0fa2ca35f255070b687db2d0330bbd3b99"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC_hunt_1_durable_publication.cfg",
+      "sha256": "642cb49932f90d404d6799072096f4eb36a1b5a0853cb1791ba7a662b997635c"
+    },
+    {
+      "root": "work",
+      "path": "spec/output/MC_hunt_1_durable_publication_bfs.out",
+      "sha256": "202bc2dbee95f409d6b844657ac7ec3dbccebfd0d95ad069fd03cbed8d73e7ef"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-1.md",
+      "path": "spec/persistent-findings/evidence/MC-1/spec/finding-confirmation/MC-1.md",
+      "sha256": "b1b655b30f681864493d942a3407a9452525bd832ab8043bf262eeb8f2864f8d"
+    },
+    {
+      "original": "confirmation/MC-1/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-1/confirmation/MC-1/investigation.md",
+      "sha256": "c923ecee9d2f081e2c9978a98dce60427b8e23bbcd8d3691c4cf7d0db3634f64"
+    },
+    {
+      "original": "repro/test_bugMC-1_wal_retry_unlink.go",
+      "path": "spec/persistent-findings/evidence/MC-1/repro/test_bugMC-1_wal_retry_unlink.go",
+      "sha256": "c424e78d1f3cce9aa9ad20d564e9b4f3619660b2fefa0937349dbf62f91fa01a"
+    },
+    {
+      "original": "repro/MC-1.log",
+      "path": "spec/persistent-findings/evidence/MC-1/repro/MC-1.log",
+      "sha256": "2c9a0445fa3a6a648b8b06eee77fc5c601bf2535b6375666a0466c7e89274f25"
+    }
+  ]
+}

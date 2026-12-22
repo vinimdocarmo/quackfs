@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "id": "CR-D-16",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "Interactive op log pin (enter) and clear (d) silently drop storage errors: no message, exit 0, unlike op head set/clear",
+  "cause": "Model.Update's interactive key handler gates the pin branch ('enter' -> m.sm.SetHead, cmd/op/main.go:528) and the clear branch ('d' -> m.sm.DeleteHead, cmd/op/main.go:538) on `err == nil` only. When storage returns an error, the branch falls through to the table widget and the error value is discarded: nothing is shown in the UI, the handler neither logs nor stores it, and runLog returns exit code 0 after the UI exits. The direct commands (runHeadAction, cmd/op/main.go:377-384) report the identical storage failures with 'Error: ...' and exit 1, so the interactive and direct paths disagree.",
+  "trigger": "While an interactive `op log -file <name>` session is open (stdout a TTY at least 77 columns wide), the file is deleted by a concurrent client, or PostgreSQL becomes unreachable; the operator then presses enter to pin the selected version or d to clear the head. Both failure triggers are real production events for a long-lived TUI session and were exercised in the reproduction.",
+  "consequence": "The user's requested head operation fails at storage and is never reported: the UI renders no error, the CLI prints no Error, the post-exit terminal is empty, and the process exits 0 \u2014 indistinguishable from success for the operator and for scripts that drive the TUI and consume the exit code (the repo's own qfs op-tui verification flow). Time-travel reads keep serving the previous head's version while the user believes the pin took effect (or the file stays read-only after a silently failed clear). Storage itself stays consistent \u2014 the defect is the dropped failure notification, not corruption.",
+  "sites": [
+    "cmd/op/main.go:528",
+    "cmd/op/main.go:538"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "The interactive op log UI is a documented way to pin/clear heads (.agents/skills/verify-quackfs/features/time-travel.md) and requires stdout to be a TTY at least 77 columns wide; the direct op head commands were added in PR #27 with explicit error reporting and tests, establishing the project's bar for the same storage operations.",
+    "Storage failures after the initial version listing are reachable in production: concurrent file deletion and PostgreSQL outage were both reproduced live (repro/test_bugCR-D-16_interactive_pin_silent_failure.sh, Level 0: real op binary in a real pty against real PostgreSQL).",
+    "The only trace of the failure is a transient storage-layer ERRO log line written to stderr garbled into the bubbletea alternate screen and wiped when the alt screen exits; it is not a user-facing error report and does not identify the requested operation."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "\t\tcase \"enter\":",
+      "end": "\t\t\t\t\tif err := m.sm.SetHead(ctx, m.fileName, selectedVersion); err == nil {",
+      "sha256": "c5a591c230808ff3acb7541dada8c4c22514cb679087879be8460d5ae20999c7"
+    },
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "\t\tcase \"d\":",
+      "end": "\t\t\tif err := m.sm.DeleteHead(ctx, m.fileName); err == nil {",
+      "sha256": "e9abcbbe7566d8fa970a67990815fedf8ec53c07b3f1027ed481b259cffb7391"
+    },
+    {
+      "root": "source",
+      "path": "cmd/op/main.go",
+      "start": "\t\terr = sm.SetHead(ctx, *fileName, version)",
+      "end": "\t\tfmt.Fprintf(stdout, \"Set head for %s to version %s\\n\", *fileName, version)",
+      "sha256": "b19e1be85d21b58a4bb871874186095f4e9ae9651e360c961869ce57c26c537a"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) SetHead(ctx context.Context, filename string, version string) error {",
+      "end": "\tmgr.log.Info(\"Head set successfully\", \"filename\", filename, \"version\", version)",
+      "sha256": "f4241de5e4df7117c983db0a3776f43e2fc0f25c2b82e197ff6c3d5809f5673c"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) DeleteHead(ctx context.Context, filename string) error {",
+      "end": "\tmgr.log.Info(\"Head deleted successfully\", \"filename\", filename)",
+      "sha256": "207584a56f0d4274b19cc83c8808191ff33ad9acb8418ed34520b7567f6718ff"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-16.md",
+      "path": "spec/persistent-findings/evidence/CR-D-16/spec/finding-confirmation/CR-D-16.md",
+      "sha256": "6454e51c4fcfa52ced3b6c4b4ef8c42259737db73db217cbb2861e3e478c190f"
+    },
+    {
+      "original": "confirmation/CR-D-16/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-16/confirmation/CR-D-16/investigation.md",
+      "sha256": "58b4f245ade0650fbaac8eb172c83252d344c8d9a98c1b2fed2e87d08867722c"
+    },
+    {
+      "original": "repro/test_bugCR-D-16_interactive_pin_silent_failure.sh",
+      "path": "spec/persistent-findings/evidence/CR-D-16/repro/test_bugCR-D-16_interactive_pin_silent_failure.sh",
+      "sha256": "b8381e08afde0576bc7a2fbf876d93570ab9c66c249bff796d7df8e0d1d557c2"
+    },
+    {
+      "original": "confirmation/CR-D-16/pty-dumps/scenario_C_pin_deleted.pty.bin",
+      "path": "spec/persistent-findings/evidence/CR-D-16/confirmation/CR-D-16/pty-dumps/scenario_C_pin_deleted.pty.bin",
+      "sha256": "f04d3fed37617c45d1fd5a946450f93196a57d75fa76b1d3d54e38d6c49ae0c7"
+    },
+    {
+      "original": "confirmation/CR-D-16/pty-dumps/scenario_D_clear_deleted.pty.bin",
+      "path": "spec/persistent-findings/evidence/CR-D-16/confirmation/CR-D-16/pty-dumps/scenario_D_clear_deleted.pty.bin",
+      "sha256": "575b940b36af5e4cf32a3b0f05c18ecef7f33aa00ddefc6d0348898fff373df4"
+    },
+    {
+      "original": "confirmation/CR-D-16/pty-dumps/scenario_E_pin_dbdown.pty.bin",
+      "path": "spec/persistent-findings/evidence/CR-D-16/confirmation/CR-D-16/pty-dumps/scenario_E_pin_dbdown.pty.bin",
+      "sha256": "0ead9f28916fc063a0fa44d35151f52e4a470f55fe10d6733292d9c00f7c42fb"
+    }
+  ]
+}

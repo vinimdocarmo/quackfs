@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "id": "CR-D-7",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "Committed-chunk read re-enters the SQL pool inside ReadFile's read transaction and parks indefinitely on a capped pool",
+  "cause": "ReadFile holds a read-only transaction from the caller-provided pool (BeginTx at storage.go:198) for the whole read, but getChunkData resolves the chunk's object key through the pool-bound store mgr.metaStore.GetObjectKey (storage.go:553) instead of the WithTx-bound copy, so the lookup must acquire a second connection while the read tx still holds one.",
+  "trigger": "A consumer provides storage.NewManager with a pool capped via SetMaxOpenConns (standard supported Go configuration for the constructor's *sql.DB parameter) and reads a committed (Flushed) chunk. With MaxOpenConns=1 a single read self-deadlocks; with cap N, N concurrent reads hold all N connections in their transactions and each GetObjectKey waits for a peer.",
+  "consequence": "The ReadFile caller never returns: with a non-canceled context (e.g. context.Background) the pool wait has no timeout, so the read parks indefinitely. The parked reader holds mgr.mu.RLock, so every WriteFile/Checkpoint blocks on the mutex and every further ReadFile parks at BeginTx - the whole storage manager wedges. Reproduced live: ReadFile parked 8s+ under MaxOpenConns=1 (pool Open=1 InUse=1 WaitCount=1, stack parked in database/sql.(*DB).conn under getChunkData->GetObjectKey), and two concurrent reads under MaxOpenConns=2 both parked (Open=2 InUse=2 WaitCount=2).",
+  "sites": [
+    "internal/storage/storage.go:198",
+    "internal/storage/storage.go:553"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "The pool is caller-provided by design: storage.NewManager(db *sql.DB, ...) delegates pool policy to the caller, and db.SetMaxOpenConns is supported standard Go configuration; capping a DB pool is common production hardening.",
+    "The shipped wiring (internal/wiring/wiring.go openDB) sets no pool cap, so the shipped quackfs/op binaries as currently wired do not trigger it; the trigger requires a caller-provided capped pool, exactly as the finding states.",
+    "database/sql has no pool wait timeout: conn() queues until a connection frees or the context is canceled, so the park persists for the life of the context (indefinitely for context.Background).",
+    "The publication path is tx-clean (all queries via WithTx-bound stores), so write and checkpoint succeed under a capped pool; only the committed-chunk read path re-enters the pool."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "// ReadFile returns a slice of data from the given offset up to size bytes.",
+      "end": "// InsertFile inserts a new file into the files table and returns its ID.",
+      "sha256": "cd846f2e17d5869204e998d9f3c221e800248eebb61d607a5838b34a40869671"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "// getChunkData retrieves chunk data from the object store using range requests",
+      "end": "// SetHead sets the head pointer for a file to a specific version",
+      "sha256": "42b984975e7d769045446529174e0b95873ec00f6f2c7c8ca675afb961c8d0a7"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/metadata/metadata.go",
+      "start": "// WithTx returns a copy of the store bound to tx: every method the copy",
+      "end": "\treturn objectKey, nil",
+      "sha256": "04e70def7660a6200fca35269eb1b385018b196f88885dab4f7e7fc98a36c7d5"
+    },
+    {
+      "root": "source",
+      "path": "internal/wiring/wiring.go",
+      "start": "// openDB opens the PostgreSQL connection described by the POSTGRES_* environment",
+      "end": "// envOrDefault returns the environment variable value or a default if not set",
+      "sha256": "b82cfd0eaa04dc3fafe551f79072865e180af90fd8f0b797196bca809d97bbde"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (f *dbFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {",
+      "end": "func (f *dbFile) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {",
+      "sha256": "c9ef918dd0ab05a18ed58f19dca2c6eee58d71f3d114748fcea9d88ade5cc6e1"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-7.md",
+      "path": "spec/persistent-findings/evidence/CR-D-7/spec/finding-confirmation/CR-D-7.md",
+      "sha256": "feadf5b481164831cf2d02c926fd22c1f6680151ec53b1a90b713383283a9c0b"
+    },
+    {
+      "original": "repro/test_bugCR-D-7_pool_reentry_deadlock.go",
+      "path": "spec/persistent-findings/evidence/CR-D-7/repro/test_bugCR-D-7_pool_reentry_deadlock.go",
+      "sha256": "4f37b29286f9a7912cf6411b9d870b9ec3bef8973431a832850c2b2ad808e390"
+    },
+    {
+      "original": "repro/test_bugCR-D-7_pool_reentry_deadlock.sh",
+      "path": "spec/persistent-findings/evidence/CR-D-7/repro/test_bugCR-D-7_pool_reentry_deadlock.sh",
+      "sha256": "9b54bfc64a2898c38276692a9ae19e98aca41189526332ae5ac6e38645272ed5"
+    },
+    {
+      "original": "repro/CR-D-7-pool-reentry.log",
+      "path": "spec/persistent-findings/evidence/CR-D-7/repro/CR-D-7-pool-reentry.log",
+      "sha256": "aea675adb1a866c1a9ce2ab3c4aebc51c58f603d074771e6b44ec67ed2a070f9"
+    },
+    {
+      "original": "confirmation/CR-D-7/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-7/confirmation/CR-D-7/investigation.md",
+      "sha256": "2367096fb03f1cfcd5f02f3033909b60f1c212706e5e1eb0e5a61c9ee59df065"
+    }
+  ]
+}

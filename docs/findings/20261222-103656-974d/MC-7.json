@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "id": "MC-7",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "A stale sparse gap overwrites a disjoint committed write",
+  "cause": "Manager.WriteFile stages zero-fill gap bytes as an ordinary active-layer chunk based on the EOF observed at write time (internal/storage/storage.go:108,114-121); Checkpoint hands the staged layer to the publisher (storage.go:512) which uploads the bytes and inserts every candidate chunk \u2014 gap zeros included \u2014 as chunks of a new snapshot layer without rebasing on intervening committed history (internal/storage/publication/publication.go:280-286). Unversioned reads merge all layers ordered by snapshot_layer_id ASC (db/queries/chunks.sql:37; storage.go:261-295), so the newer layer's stale gap zeros overwrite an older layer's committed chunk on overlapping file ranges.",
+  "trigger": "Manager A writes past EOF of an empty file, staging gap zeros [0,4) plus an explicit write [4,6); Manager B (independent Manager over the same PostgreSQL + S3) writes 02 02 at [0,2) and publishes v1; Manager A then publishes its stale staged layer as v2. All four operations are sequential public API calls \u2014 no crash, fault, or concurrency required.",
+  "consequence": "A fresh reader of the latest (unversioned) view \u2014 the FUSE read path (internal/fsx/fsx.go dbFile.Read) that serves the DuckDB database file to the mounting client \u2014 reads zeros where Manager B's acknowledged, durably committed write was. The loss is permanent in the current view: pinning v1 still exposes the original bytes, but nothing rebases, reconciles, or otherwise restores the clobbered region in the latest view.",
+  "sites": [
+    "internal/storage/storage.go:108",
+    "internal/storage/storage.go:114-121",
+    "internal/storage/storage.go:512",
+    "internal/storage/publication/publication.go:280-286",
+    "db/queries/chunks.sql:37"
+  ],
+  "actions": [
+    "WriteFile",
+    "Checkpoint"
+  ],
+  "invariants": [
+    "DisjointExplicitWritesPreserved"
+  ],
+  "premises": [
+    "Two or more storage.Manager instances over the same PostgreSQL and S3 are a supported deployment shape (docs/adr/0001-publication-module-contract.md: 'any two managers in a deployment'); the FUSE daemon and the op CLI are separate processes.",
+    "Publication serializes via the PostgreSQL file advisory lock and rejects pinned heads and duplicate tags, but never compares the candidate's staged bytes with committed history; Publisher.Reconcile only resolves the publishing manager's own uncertain commits.",
+    "Unversioned reads (no head pinned) merge all snapshot layers with newer layers overwriting older ones on overlapping file ranges; the FUSE read path dbFile.Read calls Manager.ReadFile for every read from the mount.",
+    "Byte counts in the reproduction are scaled 2x vs the TLC counterexample because S3Store.GetObject (internal/storage/object/s3store.go:67-71) rejects inclusive ranges with start == end, making exactly-1-byte layer chunks unreadable \u2014 an unrelated pre-existing quirk; the stale-gap mechanism is byte-size-agnostic."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte, offset uint64) error {",
+      "end": "\tactiveLayer.Size = layerStart + uint64(len(data))",
+      "sha256": "47b3b55cf373f8ab9b916700f5bb2e48fd5e63a1ce1f9589bd79156fbfd411f6"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "\treturn buf, nil",
+      "sha256": "7ef0b38a6f33b12ad4d241f0ac73fe5d5ff1ff3dd3900f5f193fa3af70a61248"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) calcSizeOf(ctx context.Context, fileID, versionedLayerID uint64) (uint64, error) {",
+      "end": "\treturn max(highestOffsetCommitted, highestOffsetInActiveLayer), nil",
+      "sha256": "c5ae56c3f0edcbd58f05ba9472f69ce2b22de20d97995ecc5b9a7902e47ee00f"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool) error {",
+      "end": "\t\tChunks:   slices.Clone(active.Chunks),",
+      "sha256": "93f19fa6c09608dba58fc6a3315a70e83ebe8fa6ce03d49c97ccd881b41c4912"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, published *Publication, err error) {",
+      "end": "\tp.log.Debug(\"Publication successful\", \"layerID\", layerID, \"objectKey\", objectKey)",
+      "sha256": "e761799b27ececb529724340d53fb2306e0d360941847d77c0c830e942529f93"
+    },
+    {
+      "root": "source",
+      "path": "db/queries/chunks.sql",
+      "sha256": "5c915f018a9e39e2ab5db0c448f63a1565c12fc859a5e056d9b870b94662c341"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC.tla",
+      "sha256": "c18e81817e126644a2ab7f28bf858c0fa2ca35f255070b687db2d0330bbd3b99"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC_hunt_3_reconciliation_and_overlays.cfg",
+      "sha256": "a225ea757df770e48f0d005f2352dbdd2836f8f96c1ce06af1f10292c3ce5526"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-7.md",
+      "path": "spec/persistent-findings/evidence/MC-7/spec/finding-confirmation/MC-7.md",
+      "sha256": "619a09510211f1fac34d31f184682f456aef1a20299f685a3885dc2d2a2c6735"
+    },
+    {
+      "original": "repro/test_bugMC-7_stale_sparse_gap_overwrites_disjoint_committed_write.go",
+      "path": "spec/persistent-findings/evidence/MC-7/repro/test_bugMC-7_stale_sparse_gap_overwrites_disjoint_committed_write.go",
+      "sha256": "18ae3b272b6f96ca6838bc5f33dbfc0acd5fdb74b8975201a1e0d89617b58460"
+    },
+    {
+      "original": "repro/MC-7.log",
+      "path": "spec/persistent-findings/evidence/MC-7/repro/MC-7.log",
+      "sha256": "6964463b1e343682b20a001b13ebe9d9d6f88eb5c053fb446fe9627f0d1a1968"
+    },
+    {
+      "original": "confirmation/MC-7/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-7/confirmation/MC-7/investigation.md",
+      "sha256": "192cd033e2f834633fc3613c46bbc6ffd72082fea8299aa3a1c690139491dfdb"
+    }
+  ]
+}

@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "id": "MC-4",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "ReadFile resolves the head and reads visible chunks in separate READ COMMITTED statements, so a pinned read returns a never-visible layer",
+  "cause": "Manager.ReadFile (internal/storage/storage.go:189) begins a read-only transaction with no explicit isolation level, resolves the file's head in one statement (storage.go:221 \u2014 cutoff 0 while unpinned) and reads the visible chunks in a separate statement (storage.go:242). Under PostgreSQL's default READ COMMITTED the second statement takes a fresh snapshot, and db/queries/chunks.sql:33 applies no layer bound for cutoff 0, so a layer committed between the two statements is included in the read.",
+  "trigger": "A reader resolves an unpinned file's head (cutoff 0); while its range query is still in flight, another manager pins the file to v1, and a checkpoint whose in-transaction head guard already passed (internal/storage/publication/publication.go:206-211, before its S3 upload at :268 and commit at :292) commits v2; the reader's range query then executes on a fresh snapshot and includes v2's layer.",
+  "consequence": "The read returns bytes containing v2's data \u2014 a layer never visible in the file's view during the request (v2 was uncommitted before the pin; after the pin the visible view is v1). The FUSE read handler (internal/fsx/fsx.go:451-457) forwards the bytes verbatim to the kernel, so a user process reading the mounted file receives them: reproduced end-to-end as a user process reading \"BBBBAAAA\" from a file pinned at v1 whose view is \"AAAAAAAA\".",
+  "sites": [
+    "internal/storage/storage.go:ReadFile",
+    "db/queries/chunks.sql:GetOverlappingChunksWithVersion",
+    "internal/storage/publication/publication.go:publishTransaction",
+    "internal/fsx/fsx.go:dbFile.Read"
+  ],
+  "actions": [
+    "ReadFile",
+    "SetHead",
+    "Checkpoint"
+  ],
+  "invariants": [
+    "ReadAtOneVisibleView"
+  ],
+  "premises": [
+    "PostgreSQL default_transaction_isolation is read committed and ReadFile sets no explicit level, so each statement in its read-only transaction takes a fresh snapshot.",
+    "SetHead commits with only a manager-local mutex and no advisory lock, so it can land between a concurrent reader's statements.",
+    "The publication head guard runs inside the publication commit transaction before PutObject and Commit, so a pin landing after the guard does not abort the publication."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "\treturn buf, nil",
+      "sha256": "7ef0b38a6f33b12ad4d241f0ac73fe5d5ff1ff3dd3900f5f193fa3af70a61248"
+    },
+    {
+      "root": "source",
+      "path": "db/queries/chunks.sql",
+      "sha256": "5c915f018a9e39e2ab5db0c448f63a1565c12fc859a5e056d9b870b94662c341"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/publication/publication.go",
+      "start": "func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, published *Publication, err error) {",
+      "end": "\treturn false, &Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}, nil",
+      "sha256": "80bb5cc1fc7d3b121b13465c3e1666c48ce60874b929d26826031508cc6d7234"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (f *dbFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {",
+      "end": "\tf.log.Debug(\"Read successful\", \"name\", f.name, \"bytesRead\", len(resp.Data))",
+      "sha256": "4d502eba16c83bc631dddf083dbe04a701bcac3bcad85916d0aa3be918c31579"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC.tla",
+      "sha256": "c18e81817e126644a2ab7f28bf858c0fa2ca35f255070b687db2d0330bbd3b99"
+    },
+    {
+      "root": "work",
+      "path": "spec/base.tla",
+      "sha256": "c843ba82edac256b4d11ac727f07658969e249667c6bf32ffb8a16baf57fb189"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC_hunt_2_head_and_reads.cfg",
+      "sha256": "62f5296c38db503e1fb29d8addf151acb170ed05097f8d0dc77dc798881fe78c"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-4.md",
+      "path": "spec/persistent-findings/evidence/MC-4/spec/finding-confirmation/MC-4.md",
+      "sha256": "888bfa7796969aa2cbb659fd301e4e8654c10b16b407a0dae42200884a19814c"
+    },
+    {
+      "original": "confirmation/MC-4/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-4/confirmation/MC-4/investigation.md",
+      "sha256": "b5ca8e9e8d382d40618ad8f0fc7f2d3ac0b57b5ef926983de23553b89eb84b7f"
+    },
+    {
+      "original": "repro/test_bugMC-4_pre_pin_cutoff_post_pin_publication_test.go",
+      "path": "spec/persistent-findings/evidence/MC-4/repro/test_bugMC-4_pre_pin_cutoff_post_pin_publication_test.go",
+      "sha256": "0d48419285f64ea912dbfaec2b988a7b85848c47e9df39cb69675cce7da14679"
+    },
+    {
+      "original": "repro/test_bugMC-4_fuse_end_to_end_test.go",
+      "path": "spec/persistent-findings/evidence/MC-4/repro/test_bugMC-4_fuse_end_to_end_test.go",
+      "sha256": "fd405f6f38168971cd1f1ed0bfb33b52d149819fcc17728a2d497e8121f4ea24"
+    },
+    {
+      "original": "repro/MC-4.log",
+      "path": "spec/persistent-findings/evidence/MC-4/repro/MC-4.log",
+      "sha256": "463b281e0b10d941910b36308a49fccd785eda368bf017fb3e68dfe11a88b4e6"
+    },
+    {
+      "original": "spec/output/trace-ReadAtOneVisibleView.out",
+      "path": "spec/persistent-findings/evidence/MC-4/spec/output/trace-ReadAtOneVisibleView.out",
+      "sha256": "d373caf7f5bcc3ab305feb9de258d5608bcecfd0f6d97ec8d113a6ffaf872340"
+    }
+  ]
+}

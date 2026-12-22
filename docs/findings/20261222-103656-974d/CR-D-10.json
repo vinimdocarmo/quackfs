@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "id": "CR-D-10",
+  "status": "REPRODUCED",
+  "source": "code-review",
+  "origin_run": "20261222-103656-974d",
+  "source_revision": "61c9c73b247d5ce1f007cc971a166d2a8436ee03",
+  "reusable": true,
+  "title": "ReadFile misreports a failed file-ID lookup as \"file not found\", hiding the real storage error",
+  "cause": "Manager.ReadFile checks fileID == 0 before the returned error, and MetadataStore.GetFileIDByName returns a zero ID for every lookup error (not only sql.ErrNoRows), so any query error inside the already-begun read-only transaction takes the not-found branch at storage.go:211; the error-preserving branch at storage.go:215-218 is dead code.",
+  "trigger": "A read of an existing file whose file-ID SELECT fails after BeginTx succeeded: e.g. a migration session holding ACCESS EXCLUSIVE on files while the reader's statement_timeout fires (SQLSTATE 57014), or a user aborting a hung read (cancelled request context).",
+  "consequence": "The FUSE read path (fsx.dbFile.Read calls Manager.ReadFile and returns its error verbatim to the kernel) reports \"file not found\" for a file that exists, while SizeOf on the same fault preserves the real DB error (\"pq: canceling statement due to statement timeout\") \u2014 the two read paths disagree during the same outage and the storage failure is hidden from users and operators.",
+  "sites": [
+    "internal/storage/storage.go:210",
+    "internal/storage/storage.go:211",
+    "internal/storage/metadata/metadata.go:72",
+    "internal/fsx/fsx.go:451"
+  ],
+  "actions": [],
+  "invariants": [],
+  "premises": [
+    "The file-ID lookup runs inside ReadFile's read-only transaction, after BeginTx succeeded; MetadataStore.GetFileIDByName returns (0, err) for every lookup error, so the zero-ID check at storage.go:211 fires first.",
+    "dbFile.Read (internal/fsx/fsx.go:451) is the sole production caller of Manager.ReadFile and returns its error unchanged; nothing downstream reclassifies or retries it.",
+    "The reproduction used only ordinary operational events: an ACCESS EXCLUSIVE lock on files (what ALTER TABLE takes) plus a standard statement_timeout, and a cancelled request context (user abort of a hung read)."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {",
+      "end": "\treturn buf, nil",
+      "sha256": "7ef0b38a6f33b12ad4d241f0ac73fe5d5ff1ff3dd3900f5f193fa3af70a61248"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/metadata/metadata.go",
+      "start": "func (ms *MetadataStore) GetFileIDByName(ctx context.Context, name string) (uint64, error) {",
+      "end": "\treturn fileID, nil",
+      "sha256": "769dfca62356f577fe58ce98508c27fb5021102b945962a156d473e3ce2d8081"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (f *dbFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {",
+      "end": "\tf.log.Debug(\"Read successful\", \"name\", f.name, \"bytesRead\", len(resp.Data))",
+      "sha256": "4d502eba16c83bc631dddf083dbe04a701bcac3bcad85916d0aa3be918c31579"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/CR-D-10.md",
+      "path": "spec/persistent-findings/evidence/CR-D-10/spec/finding-confirmation/CR-D-10.md",
+      "sha256": "00e1073cf693507b4614dbb150af910c039f3d69fa963a8ceaa8307fffc21e28"
+    },
+    {
+      "original": "confirmation/CR-D-10/investigation.md",
+      "path": "spec/persistent-findings/evidence/CR-D-10/confirmation/CR-D-10/investigation.md",
+      "sha256": "e0bb82b0839e482dafd621f9dfdee0d179d3b6310a87b5142d68970c91addd30"
+    },
+    {
+      "original": "repro/test_bugCR-D-10_readfile_misreport.sh",
+      "path": "spec/persistent-findings/evidence/CR-D-10/repro/test_bugCR-D-10_readfile_misreport.sh",
+      "sha256": "7d16439e9bb79977bf567cc239f744d7ad4ec242dc588742bb76def71904db2c"
+    },
+    {
+      "original": "repro/test_bugCR-D-10_readfile_misreport_test.go",
+      "path": "spec/persistent-findings/evidence/CR-D-10/repro/test_bugCR-D-10_readfile_misreport_test.go",
+      "sha256": "4e6eb36b44a19aaf6203869dcb07dd1f19b86453dbc0788ed792571480287ad7"
+    },
+    {
+      "original": "repro/test_bugCR-D-10_readfile_misreport.output.txt",
+      "path": "spec/persistent-findings/evidence/CR-D-10/repro/test_bugCR-D-10_readfile_misreport.output.txt",
+      "sha256": "f60f215a082d17e4b9bd587137a60d9632a6dc4320c3a4eff765bc9c389c28bc"
+    }
+  ]
+}
