@@ -24,6 +24,7 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/storage"
 	"github.com/vinimdocarmo/quackfs/internal/storage/wal"
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
+	"golang.org/x/sys/unix"
 )
 
 // TestWriteBeyondFileSize tests writing to an offset beyond the current file size
@@ -271,20 +272,11 @@ func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
 	}
 }
 
-// TestCreateWithConcurrentGCDoesNotDeadlock pins the FUSE_POLL/netpoller/GC
-// deadlock fix. Before the fix, every open() of a file on the mount made the
-// Go runtime netpoller epoll_ctl(ADD) the fd; on FUSE the kernel turns that
-// into a synchronous FUSE_POLL request to this same process, so a GC
-// stop-the-world overlapping the epoll_ctl deadlocks permanently (STW waits
-// on the thread; the thread waits on a poll reply only the frozen runtime
-// could produce). The fix is answering FUSE_POLL with ENOSYS — see dbFile.Poll
-// and walFile.Poll in fsx.go — which makes the kernel set its no_poll flag
-// and stop issuing FUSE_POLL entirely. The GC-hammering goroutine below
-// exists to make the pre-fix race (probabilistic in the wild) fire reliably.
-// On a regression this test wedges SILENTLY: the frozen runtime cannot run
-// timers, so neither the deadline below nor go test's own timeout fires —
-// only an external kill recovers. The deadline is a safety net for non-fatal
-// hangs, not for the deadlock itself.
+// TestCreateWithConcurrentGCDoesNotDeadlock exercises the netpoller after
+// waitForMount has let the kernel cache the first FUSE_POLL's ENOSYS reply.
+// If the kernel still issues FUSE_POLL during epoll_ctl, GC can freeze the
+// runtime before the server replies. In that case even Go's test timer stalls
+// and the FUSE connection must be aborted from outside the test process.
 func TestCreateWithConcurrentGCDoesNotDeadlock(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
@@ -386,16 +378,11 @@ func TestCreateWithConcurrentGCDoesNotDeadlock(t *testing.T) {
 	}
 }
 
-// waitForMount blocks until the FUSE server answers a real request against
-// the mount. The probe is a raw syscall open/close round-trip: deliberately
-// NOT os.Create/os.Open, because os.File registers its fd with the runtime
-// netpoller (epoll_ctl), which turns a mere readiness probe into exactly the
-// FUSE_POLL/netpoller/GC-STW deadlock that the Poll methods in fsx.go
-// guard against (see dbFile.Poll). Raw syscalls keep the probe outside the
-// netpoller entirely.
-func waitForMount(mountDir string, t *testing.T) {
-	t.Helper()
-
+// waitForMount uses a file descriptor outside the Go netpoller. The poll
+// syscall lets the Go scheduler run the FUSE server, so the first FUSE_POLL
+// can return ENOSYS and disable polling on this connection before an os.File
+// can trigger a synchronous FUSE_POLL during epoll_ctl.
+func waitForMount(mountDir string) error {
 	const (
 		budget  = 5 * time.Second
 		retryIn = 50 * time.Millisecond
@@ -404,22 +391,20 @@ func waitForMount(mountDir string, t *testing.T) {
 
 	deadline := time.Now().Add(budget)
 	for {
-		// O_CREAT|O_RDWR like the old os.Create probe (O_TRUNC dropped —
-		// irrelevant, every test gets a fresh storage manager); a
-		// successful open proves the server answered a FUSE request
-		// (LOOKUP/CREATE/OPEN).
 		fd, err := syscall.Open(probe, syscall.O_CREAT|syscall.O_RDWR, 0644)
 		if err == nil {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			_, err = unix.Poll(fds, 0)
 			syscall.Close(fd)
-			// Removal of a .duckdb file is not supported by the FUSE layer
-			// (ENOSYS for non-WAL files); like the old probe, which ignored
-			// the os.Remove error, leaving the file behind is fine because
-			// every test gets a fresh storage manager.
-			syscall.Unlink(probe)
-			return
+			if err == nil && fds[0].Revents&unix.POLLIN == 0 {
+				err = fmt.Errorf("poll returned events %#x", fds[0].Revents)
+			}
+		}
+		if err == nil {
+			return nil
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("Mount point %s did not answer a probe within %s: %v", mountDir, budget, err)
+			return fmt.Errorf("mount point %s did not answer a probe within %s: %w", mountDir, budget, err)
 		}
 		time.Sleep(retryIn)
 	}
@@ -469,8 +454,10 @@ func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Man
 		smCleanup()
 	}
 
-	// Test the mount point by trying to access it
-	waitForMount(mountDir, t)
+	if err := waitForMount(mountDir); err != nil {
+		defer cleanup()
+		t.Fatal(err)
+	}
 
 	return mountDir, sm, cleanup, errChan
 }
@@ -489,6 +476,13 @@ func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {
 	_, err = walFile.Open(context.Background(), &fuse.OpenRequest{}, walResp)
 	require.NoError(t, err)
 	require.Zero(t, walResp.Flags&fuse.OpenDirectIO, "WAL files are locally backed and do not need direct IO")
+}
+
+func TestFilePollReturnsENOSYS(t *testing.T) {
+	ctx := context.Background()
+	req := &fuse.PollRequest{}
+	require.ErrorIs(t, (&dbFile{}).Poll(ctx, req, &fuse.PollResponse{}), syscall.ENOSYS)
+	require.ErrorIs(t, (&walFile{}).Poll(ctx, req, &fuse.PollResponse{}), syscall.ENOSYS)
 }
 
 func TestMountedFileReflectsExternalHeadSwitch(t *testing.T) {
