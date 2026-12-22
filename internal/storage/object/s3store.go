@@ -64,7 +64,7 @@ func (s *S3Store) GetObject(ctx context.Context, key string, dataRange [2]uint64
 		Key:    aws.String(key),
 	}
 
-	if dataRange[0] < dataRange[1] {
+	if dataRange[0] <= dataRange[1] {
 		input.Range = aws.String(fmt.Sprintf("bytes=%d-%d", dataRange[0], dataRange[1]))
 	} else {
 		return nil, fmt.Errorf("invalid data range: %v", dataRange)

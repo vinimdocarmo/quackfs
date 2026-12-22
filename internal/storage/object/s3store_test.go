@@ -155,6 +155,31 @@ func TestPutObjectHandlesS3ErrorResponses(t *testing.T) {
 	}
 }
 
+func TestGetObjectAllowsSingleByteInclusiveRange(t *testing.T) {
+	store := newTestS3Store(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/checkpoints/layers/test" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got, want := r.Header.Get("Range"), "bytes=2-2"; got != want {
+			t.Errorf("Range header = %q, want %q", got, want)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 2-2/3")
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		if _, err := w.Write([]byte{0xab}); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	})
+
+	data, err := store.GetObject(context.Background(), "layers/test", [2]uint64{2, 2})
+	require.NoError(t, err)
+	require.Equal(t, []byte{0xab}, data)
+}
+
 func TestPutObjectHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

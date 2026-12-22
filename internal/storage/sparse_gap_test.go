@@ -89,4 +89,40 @@ func TestSparseGapPreservedWithoutCommittedOverlap(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x02, 0x02, 0x00, 0x00, 0x01, 0x01}, data,
 		"control: without a committed overlap, the sparse gap is preserved")
+
+	gap, err := mgrC.ReadFile(ctx, filename, 2, 2)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x00, 0x00}, gap,
+		"control: the gap chunk must be published, not just zero-filled by the reader")
+}
+
+// TestStaleSparseGapPartialOverlapLeavesReadableLatestView covers a partial
+// overlap that leaves a one-byte gap chunk. Single-byte chunks are read with
+// an inclusive object range whose start and end are equal.
+func TestStaleSparseGapPartialOverlapLeavesReadableLatestView(t *testing.T) {
+	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
+	defer cleanupA()
+
+	ctx := context.Background()
+	filename := "main"
+
+	dbB := quackfstest.SetupDB(t)
+	defer dbB.Close()
+	mgrB := storage.NewManager(dbB, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
+
+	dbC := quackfstest.SetupDB(t)
+	defer dbC.Close()
+	mgrC := storage.NewManager(dbC, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
+
+	_, err := mgrA.InsertFile(ctx, filename)
+	require.NoError(t, err, "failed to insert file")
+
+	require.NoError(t, mgrA.WriteFile(ctx, filename, []byte{0x01, 0x01}, 3), "A's write at offset 3 must be acknowledged")
+	require.NoError(t, mgrB.WriteFile(ctx, filename, []byte{0x02, 0x02}, 0), "B's write at offset 0 must be acknowledged")
+	require.NoError(t, mgrB.Checkpoint(ctx, filename, "v1"), "B's checkpoint of v1 must succeed")
+	require.NoError(t, mgrA.Checkpoint(ctx, filename, "v2"), "A's checkpoint of v2 must succeed")
+
+	data, err := mgrC.ReadFile(ctx, filename, 0, 5)
+	require.NoError(t, err, "latest view with a one-byte rebased gap chunk must be readable")
+	require.Equal(t, []byte{0x02, 0x02, 0x00, 0x01, 0x01}, data)
 }
