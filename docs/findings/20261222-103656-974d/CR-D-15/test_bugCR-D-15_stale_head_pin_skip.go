@@ -28,8 +28,10 @@
 //
 //	OP_BIN  path to the built op binary (default ./crd15_op)
 //	PSQL    command prefix for psql access to the store (default:
-//	        "docker exec -i quackfs-crd15-pg psql -U postgres -d quackfs -X")
+//	        "psql -h localhost -U postgres -d quackfs -X")
 //	POSTGRES_* / LOG_LEVEL / TERM are passed through to every op subprocess.
+//	Defaults match the repo Dev Container (PostgreSQL on localhost:5432); the
+//	companion runner script points them at a dedicated database.
 //
 // Exit codes: 0 = bug reproduced (phase A or B showed the skipped pin);
 // 2 = NOT reproduced (store behaved correctly); 1 = harness failure.
@@ -80,8 +82,8 @@ func init() {
 			opEnv = append(opEnv, k+"="+v)
 		}
 	}
-	setDefault("POSTGRES_HOST", "127.0.0.1")
-	setDefault("POSTGRES_PORT", "5515")
+	setDefault("POSTGRES_HOST", "localhost")
+	setDefault("POSTGRES_PORT", "5432")
 	setDefault("POSTGRES_USER", "postgres")
 	setDefault("POSTGRES_PASSWORD", "password")
 	setDefault("POSTGRES_DB", "quackfs")
@@ -119,7 +121,7 @@ func firstLine(s string) string {
 func psql(sql string) (string, error) {
 	prefix := os.Getenv("PSQL")
 	if prefix == "" {
-		prefix = "docker exec -i quackfs-crd15-pg psql -U postgres -d quackfs -X"
+		prefix = "psql -h localhost -U postgres -d quackfs -X"
 	}
 	parts := strings.Fields(prefix)
 	args := append(append([]string{}, parts[1:]...), "-tA", "-c", sql)

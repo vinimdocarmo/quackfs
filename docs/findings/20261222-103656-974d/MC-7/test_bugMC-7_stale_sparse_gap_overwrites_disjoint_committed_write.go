@@ -66,25 +66,16 @@ package storage_test
 // "BUG NOT REPRODUCED" Fatal fires instead.
 //
 // HOW TO RUN — this file must sit inside the module (internal/storage/)
-// because it imports internal test helpers. The canonical copy lives at
-// .specular-output/repro/test_bugMC-7_stale_sparse_gap_overwrites_disjoint_committed_write.go;
-// copy it into internal/storage/ (keeping the _test.go suffix) and run from
-// the repository root:
+// because it imports internal test helpers. Copy it into internal/storage/
+// (with a _test.go suffix, e.g. internal/storage/test_bugMC7_stale_sparse_gap_test.go)
+// and run from the repository root, inside the repo Dev Container (PostgreSQL +
+// LocalStack are already up there):
 //
-//	# 1. Test PostgreSQL + LocalStack S3 (one-time):
-//	docker run --rm -d --name mc7-postgres -p 127.0.0.1:5437:5432 \
-//	  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=password postgres:16
-//	docker run --rm -d --name mc7-localstack -p 127.0.0.1:4568:4566 \
-//	  localstack/localstack:4.14.0
-//	docker exec mc7-postgres psql -U postgres -c 'CREATE DATABASE quackfs_test;'
-//	docker exec -i mc7-postgres psql -U postgres -d quackfs_test < db/schema.sql
-//	docker exec mc7-localstack awslocal s3 mb s3://quackfs-bucket-mc7
-//
-//	# 2. Run the reproduction:
-//	cp .specular-output/repro/test_bugMC-7_stale_sparse_gap_overwrites_disjoint_committed_write.go \
+//	cp test_bugMC-7_stale_sparse_gap_overwrites_disjoint_committed_write.go \
 //	   internal/storage/test_bugMC7_stale_sparse_gap_test.go
-//	POSTGRES_TEST_CONN='postgres://postgres:password@127.0.0.1:5437/quackfs_test?sslmode=disable' \
-//	AWS_ENDPOINT_URL='http://127.0.0.1:4568' S3_BUCKET_NAME='quackfs-bucket-mc7' \
+//	POSTGRES_TEST_CONN='postgres://postgres:password@localhost/quackfs_test?sslmode=disable' \
+//	AWS_ENDPOINT_URL='http://localhost:4566' AWS_REGION='us-east-1' \
+//	S3_BUCKET_NAME='quackfs-bucket-test' \
 //	go test ./internal/storage/ -run 'TestMC7' -v -count=1
 
 import (

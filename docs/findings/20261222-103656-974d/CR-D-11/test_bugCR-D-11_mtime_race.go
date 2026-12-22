@@ -21,24 +21,16 @@ package fsx
 //	          }()"). No source modification, no injected state: the node and
 //	          every value it holds are produced by the production LOOKUP path.
 //
-// Run (from the quackfs worktree, with this file copied into internal/fsx/).
-// NOTE: bazil.org/fuse v0.0.0-20230120002735 has no darwin build files, so the
-// fsx package only compiles on Linux/FreeBSD — run inside a Linux container:
+// Run (inside the repo Dev Container, with this file copied into internal/fsx/):
 //
-//	docker run --rm --privileged --network crd11net \
-//	  -v <worktree>:/src -w /src \
-//	  -e POSTGRES_TEST_CONN='postgres://postgres:password@quackfs-crd11-pg:5432/quackfs_crd11?sslmode=disable' \
-//	  -e AWS_ENDPOINT_URL='http://quackfs-crd11-ls:4566' -e AWS_REGION='us-east-1' \
-//	  -e S3_BUCKET_NAME='quackfs-bucket-test' \
-//	  golang:1.24-bookworm bash -c \
-//	  "cp <repro>/test_bugCR-D-11_mtime_race.go /src/internal/fsx/zz_crd11_repro_test.go; \
-//	   apt-get update -qq >/dev/null; apt-get install -y -qq fuse3 >/dev/null; \
-//	   mknod /dev/fuse c 10 229 2>/dev/null; \
-//	   timeout 8m go test -race -run 'TestCRD11' -v -count 1 -timeout 7m ./internal/fsx/"
+//	cp test_bugCR-D-11_mtime_race.go internal/fsx/zz_crd11_repro_test.go
+//	go test -race -run 'TestCRD11' -v -count 1 -timeout 7m ./internal/fsx/
 //
-// (quackfs-crd11-pg = postgres:16 with db/schema.sql applied to database
-// quackfs_crd11; quackfs-crd11-ls = localstack/localstack:4.14.0 with bucket
-// quackfs-bucket-test; both attached to docker network crd11net.)
+// (bazil.org/fuse has no darwin build files, so the fsx package only compiles
+// on Linux/FreeBSD — hence the Dev Container. Uses the standard env
+// POSTGRES_TEST_CONN / AWS_ENDPOINT_URL=http://localhost:4566 /
+// S3_BUCKET_NAME=quackfs-bucket-test; the Level-0 variant exercises the
+// container's real /dev/fuse kernel mount.)
 //
 // Expected (bug present): the race detector reports a DATA RACE with the
 // read at internal/fsx/fsx.go:428 and the write at internal/fsx/fsx.go:475

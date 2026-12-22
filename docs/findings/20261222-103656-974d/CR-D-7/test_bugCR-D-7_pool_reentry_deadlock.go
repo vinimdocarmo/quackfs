@@ -42,11 +42,18 @@ import (
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
 )
 
-const (
-	pgConn   = "postgres://postgres:postgres@127.0.0.1:5441/quackfs_test?sslmode=disable"
-	s3End    = "http://127.0.0.1:4580"
-	s3Region = "us-east-1"
-	bucket   = "crd7-bucket"
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+var (
+	pgConn   = envOr("POSTGRES_TEST_CONN", "postgres://postgres:password@localhost/quackfs_test?sslmode=disable")
+	s3End    = envOr("AWS_ENDPOINT_URL", "http://localhost:4566")
+	s3Region = envOr("AWS_REGION", "us-east-1")
+	bucket   = envOr("S3_BUCKET_NAME", "quackfs-bucket-test")
 	payload  = "committed chunk payload for CR-D-7 reproduction"
 )
 

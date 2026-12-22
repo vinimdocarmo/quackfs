@@ -3,15 +3,12 @@ package storage_test
 // Reproduction test for finding CR-D-9:
 // "Range reads allocate and download whole large chunks"
 //
-// Canonical copy: .specular-output/repro/test_bugCR-D-9_range_read_whole_chunk.go
-// Executed as:    internal/storage/crd9_repro_test.go (identical content)
-// Run:            POSTGRES_TEST_CONN="host=localhost port=5433 user=postgres \
-//                 password=password dbname=quackfs_test sslmode=disable" \
-//                 AWS_ENDPOINT_URL=http://localhost:4567 AWS_REGION=us-east-1 \
-//                 S3_BUCKET_NAME=quackfs-bucket-test \
-//                 GOEXPERIMENT=synctest go test -v \
-//                 -run TestCRD9RangeReadDownloadsWholeChunk ./internal/storage/ \
-//                 (run from the worktree root; Postgres + LocalStack must be up)
+// Run (inside the repo Dev Container, PostgreSQL + LocalStack already up):
+//   cp test_bugCR-D-9_range_read_whole_chunk.go internal/storage/crd9_repro_test.go
+//   GOEXPERIMENT=synctest go test -v -count=1 \
+//     -run TestCRD9RangeReadDownloadsWholeChunk ./internal/storage/
+// (from the repository root, with the standard env: POSTGRES_TEST_CONN,
+// AWS_ENDPOINT_URL=http://localhost:4566, S3_BUCKET_NAME=quackfs-bucket-test)
 //
 // Escalation level 0: pure public API (Manager.ReadFile) on the real stack
 // (PostgreSQL metadata + LocalStack S3 behind the repo's own quackfstest

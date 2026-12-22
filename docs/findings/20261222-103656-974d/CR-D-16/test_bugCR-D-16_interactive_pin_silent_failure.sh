@@ -25,19 +25,31 @@
 # =============================================================================
 set -u
 
-WORKTREE="${CRD16_WORKTREE:-/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-16/worktree}"
+# Runs INSIDE the repo Dev Container (which has the docker CLI and python3).
+# The outage scenarios must stop/restart PostgreSQL, so this script runs its
+# own ephemeral postgres container (created and removed here) instead of
+# stopping the Dev Container's shared instance; everything else is standard.
+REPRO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${CRD16_WORKTREE:-}"
+if [ -z "$REPO_ROOT" ]; then
+  d="$REPRO_DIR"
+  while [ "$d" != "/" ]; do
+    [ -f "$d/go.mod" ] && REPO_ROOT="$d" && break
+    d="$(dirname "$d")"
+  done
+fi
+[ -n "$REPO_ROOT" ] || { echo "FATAL: cannot locate the quackfs checkout (go.mod) above $REPRO_DIR; set CRD16_WORKTREE"; exit 2; }
 CONTAINER="${CRD16_CONTAINER:-quackfs-crd16-pg}"
 PG_PORT="${CRD16_PG_PORT:-5577}"
-TMPBASE="${CRD16_TMPBASE:-/private/var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/opencode}"
-WORK="$TMPBASE/crd16-repro"
+WORK="$(mktemp -d /tmp/quackfs-crd16.XXXXXXXX)"
 OP_BIN="$WORK/crd16-op"
 
-mkdir -p "$WORK"
-
 echo "== CR-D-16 reproduction =="
-echo "worktree : $WORKTREE"
+echo "repo     : $REPO_ROOT"
 echo "container: $CONTAINER (127.0.0.1:$PG_PORT)"
 echo
+
+mkdir -p "$WORK"
 
 # ---------------------------------------------------------------------------
 # 1. PostgreSQL (metadata store used by the op tool)
@@ -60,7 +72,7 @@ done
 echo "postgres: ready"
 
 # schema
-docker exec -i "$CONTAINER" psql -U postgres -d quackfs -v ON_ERROR_STOP=1 -q < "$WORKTREE/db/schema.sql" \
+docker exec -i "$CONTAINER" psql -U postgres -d quackfs -v ON_ERROR_STOP=1 -q < "$REPO_ROOT/db/schema.sql" \
   || { echo "FATAL: schema apply failed"; exit 2; }
 echo "schema  : applied"
 
@@ -68,7 +80,7 @@ echo "schema  : applied"
 # 2. Build the op binary from the worktree under test
 # ---------------------------------------------------------------------------
 if [ ! -x "$OP_BIN" ] || [ "${CRD16_FORCE_BUILD:-0}" = "1" ]; then
-  (cd "$WORKTREE" && go build -o "$OP_BIN" ./cmd/op) || { echo "FATAL: build failed"; exit 2; }
+  (cd "$REPO_ROOT" && go build -o "$OP_BIN" ./cmd/op) || { echo "FATAL: build failed"; exit 2; }
 fi
 echo "op bin  : $OP_BIN"
 echo
@@ -388,4 +400,9 @@ PYEOF
 RC=$?
 echo
 echo "== driver finished (rc=$RC) =="
+if [ "${KEEP:-0}" != "1" ]; then
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+  echo "== teardown done (set KEEP=1 to keep $CONTAINER for inspection) =="
+fi
 exit $RC

@@ -17,10 +17,10 @@
 // real S3Store adapter (LocalStack) and a real PostgreSQL database. No
 // failpoints, no timing tricks, no injected state, no source patches.
 //
-// Environment (all optional, defaults match a local docker setup):
+// Environment (all optional; defaults match the repo Dev Container):
 //
-//	POSTGRES_TEST_CONN  Postgres DSN (default ...127.0.0.1:5439/quackfs_test)
-//	AWS_ENDPOINT_URL    S3 endpoint  (default http://127.0.0.1:4571)
+//	POSTGRES_TEST_CONN  Postgres DSN (default postgres://postgres:password@localhost/quackfs_test)
+//	AWS_ENDPOINT_URL    S3 endpoint  (default http://localhost:4566)
 //	AWS_REGION          S3 region    (default us-east-1)
 //	S3_BUCKET_NAME      S3 bucket    (default quackfs-bucket-test)
 package main
@@ -86,8 +86,8 @@ func main() {
 
 	ctx := context.Background()
 
-	connStr := envOr("POSTGRES_TEST_CONN", "postgres://postgres:postgres@127.0.0.1:5439/quackfs_test?sslmode=disable")
-	endpoint := envOr("AWS_ENDPOINT_URL", "http://127.0.0.1:4571")
+	connStr := envOr("POSTGRES_TEST_CONN", "postgres://postgres:password@localhost/quackfs_test?sslmode=disable")
+	endpoint := envOr("AWS_ENDPOINT_URL", "http://localhost:4566")
 	region := envOr("AWS_REGION", "us-east-1")
 	bucket := envOr("S3_BUCKET_NAME", "quackfs-bucket-test")
 

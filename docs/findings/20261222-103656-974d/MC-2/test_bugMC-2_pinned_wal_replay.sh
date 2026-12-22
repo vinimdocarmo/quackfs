@@ -36,11 +36,21 @@
 set -uo pipefail
 
 REPRO_DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT_DIR="$(cd "$REPRO_DIR/.." && pwd)"
-LOG="$REPRO_DIR/MC-2-pinned-wal-replay.log"
-WORKTREE="${MC2_WORKTREE:-$OUT_DIR/confirmation/MC-2/worktree}"
-REVISION=61c9c73b247d5ce1f007cc971a166d2a8436ee03
-QUACKFS_SOURCE="${QUACKFS_SOURCE:-$HOME/dev/quackfs}"
+LOG="${MC2_LOG:-$REPRO_DIR/MC-2-pinned-wal-replay.log}"
+
+# Repository checkout to reproduce against: defaults to the checkout this
+# script lives in (walks up to the directory containing go.mod).
+REPO_ROOT="${REPO_ROOT:-}"
+if [ -z "$REPO_ROOT" ]; then
+    _d="$REPRO_DIR"
+    while [ "$_d" != "/" ]; do
+        [ -f "$_d/go.mod" ] && REPO_ROOT="$_d" && break
+        _d="$(dirname "$_d")"
+    done
+fi
+[ -n "$REPO_ROOT" ] || { echo "FATAL: cannot locate the quackfs checkout (go.mod) above $REPRO_DIR; set REPO_ROOT"; exit 2; }
+WORKTREE="${MC2_WORKTREE:-$REPO_ROOT}"
+QUACKFS_SOURCE="${QUACKFS_SOURCE:-$REPO_ROOT}"
 
 exec > >(tee "$LOG") 2>&1
 
@@ -48,14 +58,10 @@ echo "=== MC-2 reproduction ==="
 echo "worktree: $WORKTREE"
 echo "log:      $LOG"
 
-# --- Preflight: verify the pinned source revision ---------------------------
+# --- Preflight: report the revision under test --------------------------------
 cd "$WORKTREE" || exit 2
-HEAD_REV=$(git rev-parse HEAD)
-if [ "$HEAD_REV" != "$REVISION" ]; then
-    echo "FATAL: worktree HEAD $HEAD_REV != pinned revision $REVISION"
-    exit 2
-fi
-echo "source revision OK: $REVISION"
+echo "reproducing against checkout: $WORKTREE @ $(git rev-parse HEAD)"
+echo "(finding confirmed at 61c9c73b247d5ce1f007cc971a166d2a8436ee03; the source staged below is this checkout's committed HEAD)"
 
 # --- Start (or reuse) the QuackFS Dev Container (recipe: harness/run.sh) -----
 cd "$QUACKFS_SOURCE" || exit 2
@@ -71,9 +77,9 @@ echo "stage:    $stage"
 
 docker exec -u codespace "$cid" mkdir "$stage/artifact"
 
-# Stage the pristine source tree at the pinned revision (no instrumentation).
-(git -C "$WORKTREE" archive "$REVISION" | docker exec -i -u codespace "$cid" tar -xf - -C "$stage/artifact") || exit 2
-echo "staged pristine source at $REVISION"
+# Stage the checkout's committed source tree (no instrumentation, no local edits).
+(git -C "$WORKTREE" archive HEAD | docker exec -i -u codespace "$cid" tar -xf - -C "$stage/artifact") || exit 2
+echo "staged committed source at $(git -C "$WORKTREE" rev-parse --short HEAD)"
 
 # --- Run the whole scenario inside the container -----------------------------
 DB="mc2_repro_$(date +%s)_$$"

@@ -33,25 +33,14 @@ package storage_test
 // (checkpoint fully finishing before the pin lands) cannot be miscounted.
 
 // HOW TO RUN - this file must sit inside the module (internal/storage/)
-// because it imports internal test helpers. The canonical copy lives at
-// .specular-output/repro/test_bugMC-3_sethead_during_publication_test.go;
-// copy it into internal/storage/ (keeping the _test.go suffix) and run from
-// the repository root:
+// because it imports internal test helpers. Copy it into internal/storage/
+// (keeping the _test.go suffix) and run from the repository root, inside the
+// repo Dev Container (PostgreSQL + LocalStack are already up there):
 //
-//	# 1. Test PostgreSQL + LocalStack S3 (one-time, any machine):
-//	docker run --rm -d --name mc3-postgres -p 127.0.0.1:5433:5432 \
-//	  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=password postgres:16
-//	docker run --rm -d --name mc3-localstack -p 127.0.0.1:4567:4566 \
-//	  localstack/localstack:4.14.0
-//	docker exec mc3-postgres psql -U postgres -c 'CREATE DATABASE quackfs_test;'
-//	docker exec -i mc3-postgres psql -U postgres -d quackfs_test < db/schema.sql
-//	docker exec mc3-localstack awslocal s3 mb s3://quackfs-bucket-test
-//
-//	# 2. Run the reproduction:
-//	cp .specular-output/repro/test_bugMC-3_sethead_during_publication_test.go \
-//	   internal/storage/
-//	POSTGRES_TEST_CONN='postgres://postgres:password@127.0.0.1:5433/quackfs_test?sslmode=disable' \
-//	AWS_ENDPOINT_URL='http://127.0.0.1:4567' S3_BUCKET_NAME='quackfs-bucket-test' \
+//	cp test_bugMC-3_sethead_during_publication_test.go internal/storage/
+//	POSTGRES_TEST_CONN='postgres://postgres:password@localhost/quackfs_test?sslmode=disable' \
+//	AWS_ENDPOINT_URL='http://localhost:4566' AWS_REGION='us-east-1' \
+//	S3_BUCKET_NAME='quackfs-bucket-test' \
 //	go test ./internal/storage/ -run TestMC3PublicationVisibleAfterHeadPinned -v -count=1
 //
 // Test semantics: PASS means the MC-3 violation was observed and verified

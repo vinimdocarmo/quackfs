@@ -8,11 +8,16 @@ package main
 // absent from that list.
 //
 // This file must live in cmd/op (package main) of the quackfs module to compile.
-// Copy it there and run from the repository root:
+// Copy it there with a _test.go suffix (e.g. cmd/op/repro_crd14_test.go) and run
+// inside the repo Dev Container, from the repository root (the runner script
+// next to this file does the setup):
 //
-//	CRD14_PG_CONN='host=127.0.0.1 port=5414 user=postgres password=password dbname=quackfs_crd14 sslmode=disable' \
-//	CRD14_S3_ENDPOINT='http://127.0.0.1:4514' CRD14_S3_BUCKET='quackfs-crd14-bucket' \
+//	CRD14_PG_CONN='host=localhost port=5432 user=postgres password=password dbname=quackfs_crd14 sslmode=disable' \
+//	CRD14_S3_ENDPOINT='http://localhost:4566' CRD14_S3_BUCKET='quackfs-crd14-bucket' \
 //	go test ./cmd/op -run 'TestCRD14' -v -count 1 -timeout 10m
+//
+// (database quackfs_crd14 = db/schema.sql applied in the Dev Container's
+// PostgreSQL; bucket quackfs-crd14-bucket created in its LocalStack)
 //
 // Both levels drive only real, public interfaces against real PostgreSQL +
 // LocalStack S3. No mocks, no fabricated state, no modification of system source.
@@ -73,13 +78,13 @@ func crd14Suffix() string {
 func crd14OpenDB(t *testing.T) *sql.DB {
 	t.Helper()
 	conn := crd14env("CRD14_PG_CONN",
-		"host=127.0.0.1 port=5414 user=postgres password=password dbname=quackfs_crd14 sslmode=disable")
+		"host=localhost port=5432 user=postgres password=password dbname=quackfs_crd14 sslmode=disable")
 	db, err := sql.Open("postgres", conn)
 	if err != nil {
 		t.Fatalf("open postgres: %v", err)
 	}
 	if err := db.Ping(); err != nil {
-		t.Fatalf("ping postgres (is the CR-D-14 postgres container up?): %v", err)
+		t.Fatalf("ping postgres (is the Dev Container's PostgreSQL up?): %v", err)
 	}
 	return db
 }
@@ -91,7 +96,7 @@ func crd14OpenDB(t *testing.T) *sql.DB {
 func crd14WriterManager(t *testing.T) *storage.Manager {
 	t.Helper()
 	store, err := objectstore.NewLocalStack(
-		crd14env("CRD14_S3_ENDPOINT", "http://127.0.0.1:4514"), "us-east-1",
+		crd14env("CRD14_S3_ENDPOINT", "http://localhost:4566"), "us-east-1",
 		crd14env("CRD14_S3_BUCKET", "quackfs-crd14-bucket"))
 	if err != nil {
 		t.Fatalf("configure object store: %v", err)
@@ -319,8 +324,8 @@ func TestCRD14Level0BlackBox(t *testing.T) {
 	}
 
 	pgEnv := []string{
-		"POSTGRES_HOST=127.0.0.1",
-		"POSTGRES_PORT=5414",
+		"POSTGRES_HOST=localhost",
+		"POSTGRES_PORT=5432",
 		"POSTGRES_USER=postgres",
 		"POSTGRES_PASSWORD=password",
 		"POSTGRES_DB=quackfs_crd14",

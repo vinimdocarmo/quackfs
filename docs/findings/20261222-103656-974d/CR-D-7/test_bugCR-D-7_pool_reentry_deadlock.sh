@@ -4,9 +4,10 @@
 # indefinitely on a saturated SQL pool"
 #
 # Stages the Go test (test_bugCR-D-7_pool_reentry_deadlock.go, kept next to
-# this script) into the pinned worktree as its own package, then runs it
-# against real PostgreSQL (postgres:16) and real LocalStack S3, both started
-# by this script on dedicated ports (PG 5441, S3 4580).
+# this script) into the checkout as its own package and runs it inside the
+# repo Dev Container against its standard services: PostgreSQL on localhost:5432
+# (a dedicated database quackfs_crd7, schema applied) and LocalStack S3 on
+# http://localhost:4566 (bucket quackfs-bucket-test).
 #
 # Escalation level: 0 through the storage package's public API
 # (NewManager/InsertFile/WriteFile/Checkpoint/ReadFile) on unmodified source.
@@ -14,43 +15,46 @@
 # (db.SetMaxOpenConns) - is exactly the caller-side configuration that
 # storage.NewManager's public contract accepts; the shipped wiring sets no
 # cap, which is why the controls also run the shipped configuration.
+#
+# Run INSIDE the repo Dev Container (see the issue's Reproduce section).
 # =============================================================================
 set -euo pipefail
 
-REPRO_DIR="$(cd "$(dirname "$0")" && pwd)"
-WORKTREE="/Users/viniciusdocarmo/.specular/runs/20261222-103656-974d/quackfs/.specular-output/confirmation/CR-D-7/worktree"
-LOG="$REPRO_DIR/CR-D-7-pool-reentry.log"
+REPRO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG="${CRD7_LOG:-$(mktemp /tmp/crd7-pool-reentry.XXXXXXXX.log)}"
 
-PG_CONTAINER=crd7-postgres
-S3_CONTAINER=crd7-localstack
-PG_PORT=5441
-S3_PORT=4580
-SCHEMA="$WORKTREE/db/schema.sql"
-
-echo "== infrastructure =="
-if ! docker inspect "$PG_CONTAINER" >/dev/null 2>&1; then
-  docker run --rm -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=postgres -e POSTGRES_USER=postgres -p 127.0.0.1:$PG_PORT:5432 postgres:16
+REPO_ROOT="${REPO_ROOT:-}"
+if [ -z "$REPO_ROOT" ]; then
+  d="$REPRO_DIR"
+  while [ "$d" != "/" ]; do
+    [ -f "$d/go.mod" ] && REPO_ROOT="$d" && break
+    d="$(dirname "$d")"
+  done
 fi
-for i in $(seq 1 30); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
-docker exec "$PG_CONTAINER" psql -U postgres -tc "SELECT 1 FROM pg_database WHERE datname='quackfs_test'" | grep -q 1 || \
-  docker exec "$PG_CONTAINER" psql -U postgres -c "CREATE DATABASE quackfs_test;"
-docker exec -i "$PG_CONTAINER" psql -U postgres -d quackfs_test -v ON_ERROR_STOP=1 -f - < "$SCHEMA"
+[ -n "$REPO_ROOT" ] || { echo "FATAL: cannot locate the quackfs checkout (go.mod) above $REPRO_DIR; set REPO_ROOT"; exit 2; }
 
-if ! docker inspect "$S3_CONTAINER" >/dev/null 2>&1; then
-  docker run --rm -d --name "$S3_CONTAINER" -p 127.0.0.1:$S3_PORT:4566 localstack/localstack:4.14.0
-fi
-for i in $(seq 1 60); do docker exec "$S3_CONTAINER" awslocal s3 ls >/dev/null 2>&1 && break; sleep 1; done
-docker exec "$S3_CONTAINER" awslocal s3 mb "s3://crd7-bucket" >/dev/null 2>&1 || true
+DB="${CRD7_DB:-quackfs_crd7}"
+export PGPASSWORD=password
 
-echo "== stage test into worktree =="
-rm -rf "$WORKTREE/repro_crd7"
-mkdir -p "$WORKTREE/repro_crd7"
-cp "$REPRO_DIR/test_bugCR-D-7_pool_reentry_deadlock.go" "$WORKTREE/repro_crd7/pool_reentry_test.go"
+echo "== infrastructure (Dev Container services, dedicated database $DB) =="
+psql -h localhost -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$DB'" | grep -q 1 || \
+  psql -h localhost -U postgres -c "CREATE DATABASE $DB;"
+psql -h localhost -U postgres -d "$DB" -v ON_ERROR_STOP=1 -f "$REPO_ROOT/db/schema.sql" >/dev/null
+docker exec localstack awslocal s3 mb "s3://quackfs-bucket-test" >/dev/null 2>&1 || true
+
+echo "== stage test into checkout =="
+rm -rf "$REPO_ROOT/repro_crd7"
+mkdir -p "$REPO_ROOT/repro_crd7"
+cp "$REPRO_DIR/test_bugCR-D-7_pool_reentry_deadlock.go" "$REPO_ROOT/repro_crd7/pool_reentry_test.go"
 
 echo "== run (go test, outer timeout 5m) =="
-cd "$WORKTREE"
+cd "$REPO_ROOT"
 set +e
-timeout 5m go test -v -count=1 -timeout 120s ./repro_crd7 2>&1 | tee "$LOG"
+timeout 5m env \
+  POSTGRES_TEST_CONN="postgres://postgres:password@localhost/$DB?sslmode=disable" \
+  AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
+  S3_BUCKET_NAME=quackfs-bucket-test \
+  go test -v -count=1 -timeout 120s ./repro_crd7 2>&1 | tee "$LOG"
 rc=${PIPESTATUS[0]}
 set -e
 echo "== go test exit code: $rc (log saved to $LOG) =="
