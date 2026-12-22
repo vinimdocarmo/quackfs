@@ -19,6 +19,9 @@ type Chunk struct {
 	Flushed    bool      // whether the chunk metadata has been persisted to the database
 	LayerRange [2]uint64 // Range within a layer as an array of two integers
 	FileRange  [2]uint64 // Range within the virtual file as an array of two integers
+	// Gap is true only for an active-layer chunk holding implicit zero fill
+	// before a sparse write. It is never persisted.
+	Gap bool
 }
 
 // Layer represents a snapshot layer.
