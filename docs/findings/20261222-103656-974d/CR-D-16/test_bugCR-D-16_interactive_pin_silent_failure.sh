@@ -43,6 +43,8 @@ CONTAINER="${CRD16_CONTAINER:-quackfs-crd16-pg}"
 PG_PORT="${CRD16_PG_PORT:-5577}"
 WORK="$(mktemp -d /tmp/quackfs-crd16.XXXXXXXX)"
 OP_BIN="$WORK/crd16-op"
+DUMPDIR="${CRD16_DUMPDIR:-$WORK/pty}"
+mkdir -p "$DUMPDIR"
 
 echo "== CR-D-16 reproduction =="
 echo "repo     : $REPO_ROOT"
@@ -88,7 +90,7 @@ echo
 # ---------------------------------------------------------------------------
 # 3. Run the pty driver with all scenarios
 # ---------------------------------------------------------------------------
-export CRD16_PG_CONTAINER="$CONTAINER" CRD16_PG_PORT="$PG_PORT" CRD16_OP_BIN="$OP_BIN"
+export CRD16_PG_CONTAINER="$CONTAINER" CRD16_PG_PORT="$PG_PORT" CRD16_OP_BIN="$OP_BIN" CRD16_DUMPDIR="$DUMPDIR"
 python3 - "$@" <<'PYEOF'
 import fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 
@@ -219,7 +221,10 @@ class TUI:
             os.waitpid(self.pid, 0)
             return None
         self.settle(0.3)
-        return os.waitstatus_to_exitcode(status)
+        # os.waitstatus_to_exitcode is 3.9+; the Dev Container has Python 3.8
+        if os.WIFEXITED(status):
+            return os.WEXITSTATUS(status)
+        return -os.WTERMSIG(status)
 
     def text(self):
         return ANSI.sub(b"", bytes(self.out)).decode("utf-8", "replace")

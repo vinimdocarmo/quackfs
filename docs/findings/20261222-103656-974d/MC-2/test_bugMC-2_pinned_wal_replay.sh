@@ -216,8 +216,10 @@ if [ "$after" = "$(printf '1\n2')" ] && [ "$V2_COUNT" = "1" ] && [ "$HEAD_SET" -
     echo "retained WAL companion was replayed by the fresh DuckDB engine over the"
     echo "pinned main file (fsx.go:106/342 + wal.go:230)."
     echo "BUG_TRIGGERED=yes"
+    exit 0
 else
     echo "BUG_TRIGGERED=no (pinned reader returned: [$after])"
+    exit 1
 fi
 echo "================================================================="
 CONTAINER
