@@ -8,11 +8,13 @@
 package publication
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	"github.com/charmbracelet/log"
 	"github.com/vinimdocarmo/quackfs/db/types"
@@ -277,7 +279,11 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, nil, fmt.Errorf("failed to attach layer to file: %w", err)
 	}
 
-	for _, c := range candidate.Chunks {
+	chunks, err := rebaseGapChunks(ctx, meta, candidate.FileID, candidate.Chunks)
+	if err != nil {
+		return false, nil, err
+	}
+	for _, c := range chunks {
 		err = meta.InsertChunk(ctx, layerID, c)
 		if err != nil {
 			p.log.Error("Failed to commit layer's chunks", "error", err)
@@ -340,6 +346,62 @@ func (p *Publisher) lockAndReconcile(ctx context.Context, meta *metadata.Metadat
 	}
 	delete(p.uncertainCommits, fileID)
 	return nil, nil
+}
+
+// rebaseGapChunks removes from implicit zero-fill gap chunks any range covered
+// by the file's committed chunks. A gap is staged against the EOF observed at
+// write time; committed chunks overlapping it at publication were therefore
+// written after staging and must win over the stale zeros. Explicit chunks are
+// kept unchanged.
+func rebaseGapChunks(ctx context.Context, meta *metadata.MetadataStore, fileID uint64, chunks []metadata.Chunk) ([]metadata.Chunk, error) {
+	rebased := make([]metadata.Chunk, 0, len(chunks))
+	for _, c := range chunks {
+		if !c.Gap {
+			rebased = append(rebased, c)
+			continue
+		}
+
+		committed, err := meta.VisibleChunks(ctx, fileID, 0, c.FileRange, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load committed chunks for gap rebase: %w", err)
+		}
+		for _, span := range subtractRanges(c.FileRange, committed) {
+			layerStart := c.LayerRange[0] + (span[0] - c.FileRange[0])
+			rebased = append(rebased, metadata.Chunk{
+				LayerRange: [2]uint64{layerStart, layerStart + (span[1] - span[0])},
+				FileRange:  span,
+			})
+		}
+	}
+	return rebased, nil
+}
+
+// subtractRanges returns the portions of base not covered by cuts, in order.
+func subtractRanges(base [2]uint64, cuts []metadata.Chunk) [][2]uint64 {
+	intervals := make([][2]uint64, 0, len(cuts))
+	for _, c := range cuts {
+		start := max(base[0], c.FileRange[0])
+		end := min(base[1], c.FileRange[1])
+		if start < end {
+			intervals = append(intervals, [2]uint64{start, end})
+		}
+	}
+	slices.SortFunc(intervals, func(a, b [2]uint64) int {
+		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
+	})
+
+	var remaining [][2]uint64
+	cursor := base[0]
+	for _, interval := range intervals {
+		if interval[0] > cursor {
+			remaining = append(remaining, [2]uint64{cursor, interval[0]})
+		}
+		cursor = max(cursor, interval[1])
+	}
+	if cursor < base[1] {
+		remaining = append(remaining, [2]uint64{cursor, base[1]})
+	}
+	return remaining
 }
 
 // candidateDigest identifies a Candidate for reservation reuse.

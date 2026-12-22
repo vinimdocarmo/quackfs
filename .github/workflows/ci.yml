@@ -54,7 +54,14 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client
+          sudo apt-get install -y postgresql-client fuse3 unzip
+          curl -fsSL -o /tmp/duckdb.zip https://github.com/duckdb/duckdb/releases/download/v1.2.1/duckdb_cli-linux-amd64.zip
+          sudo unzip -o /tmp/duckdb.zip -d /usr/local/bin
+
+      - name: Enable FUSE
+        run: |
+          sudo chmod 666 /dev/fuse
+          ls -l /dev/fuse
 
       - name: Wait for PostgreSQL to be ready
         run: |
@@ -78,7 +85,6 @@ jobs:
           POSTGRES_PORT: 5432
           POSTGRES_TEST_CONN: postgres://postgres:postgres@localhost:5432/quackfs_test?sslmode=disable
           PGPASSWORD: postgres
-          TEST_FUSE_SKIP: true
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
           AWS_ENDPOINT_URL: http://localhost:4566
           AWS_REGION: us-east-1
