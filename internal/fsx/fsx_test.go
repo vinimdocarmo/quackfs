@@ -18,6 +18,7 @@ import (
 	"bazil.org/fuse"
 	"bazil.org/fuse/fs"
 	"github.com/charmbracelet/log"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/db/types"
@@ -220,6 +221,87 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHeadPinHidesWALCompanionAndRejectsWrites(t *testing.T) {
+	if os.Getenv("TEST_FUSE_SKIP") == "true" {
+		t.Skip("Skipping FUSE tests")
+	}
+
+	ctx := context.Background()
+	const name = "pinned.duckdb"
+	walDir := t.TempDir()
+	mountDir, sm, cleanup, _ := setupFuseMountWithWALDir(t, walDir)
+	defer cleanup()
+	headManager, cleanupHeadManager := quackfstest.SetupStorageManager(t)
+	defer cleanupHeadManager()
+
+	dbPath := filepath.Join(mountDir, name)
+	walPath := dbPath + ".wal"
+	runSQL := func(sql string) {
+		t.Helper()
+		output, err := exec.Command("duckdb", dbPath, "-c",
+			"PRAGMA disable_checkpoint_on_shutdown; "+sql).CombinedOutput()
+		require.NoError(t, err, "%s", output)
+	}
+	readRows := func(want string) {
+		t.Helper()
+		output, err := exec.Command("duckdb", dbPath, "-readonly", "-csv", "-noheader", "-c",
+			"SELECT id FROM items ORDER BY id;").CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		assert.Equal(t, want, strings.TrimSpace(string(output)))
+	}
+
+	runSQL("CREATE TABLE items (id INT); INSERT INTO items VALUES (1); CHECKPOINT;")
+	versions, err := sm.GetFileVersions(ctx, name)
+	require.NoError(t, err)
+	require.Len(t, versions, 1)
+	require.NoFileExists(t, walPath)
+
+	require.NoError(t, headManager.SetHead(ctx, name, versions[0].Tag))
+	output, _ := exec.Command("duckdb", dbPath, "-c",
+		"PRAGMA disable_checkpoint_on_shutdown; INSERT INTO items VALUES (2);").CombinedOutput()
+	assert.Contains(t, string(output), "Read-only file system")
+	assert.NoFileExists(t, filepath.Join(walDir, name+".wal"))
+	readRows("1")
+	if t.Failed() {
+		return
+	}
+
+	require.NoError(t, headManager.DeleteHead(ctx, name))
+	runSQL("INSERT INTO items VALUES (3);")
+	readRows("1\n3")
+	companion, err := os.OpenFile(walPath, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer companion.Close()
+	buf := make([]byte, 1)
+	_, err = companion.ReadAt(buf, 0)
+	require.NoError(t, err)
+
+	require.NoError(t, headManager.SetHead(ctx, name, versions[0].Tag))
+	readRows("1")
+	_, err = os.Stat(walPath)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.Error(t, os.Remove(walPath), "a pinned WAL Companion must not be removable")
+	entries, err := os.ReadDir(mountDir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		assert.NotEqual(t, name+".wal", entry.Name())
+	}
+	n, _ := companion.ReadAt(buf, 0)
+	assert.Zero(t, n, "an already open WAL Companion handle must not return bytes while pinned")
+	_, err = companion.WriteAt([]byte{0}, 0)
+	assert.ErrorIs(t, err, syscall.EROFS)
+	assert.ErrorIs(t, companion.Truncate(0), syscall.EROFS)
+
+	require.NoError(t, headManager.DeleteHead(ctx, name))
+	readRows("1\n3")
+	runSQL("CHECKPOINT;")
+	require.NoFileExists(t, walPath)
+	after, err := sm.GetFileVersions(ctx, name)
+	require.NoError(t, err)
+	require.Len(t, after, 2)
+	readRows("1\n3")
 }
 
 func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
@@ -510,7 +592,7 @@ func mountFuse(t *testing.T, sm *storage.Manager, walDir string) (string, func()
 	return mountDir, cleanup, errChan
 }
 
-func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {
+func TestOpenDatabaseFileAndWALCompanionUseDirectIO(t *testing.T) {
 	log := logger.New(os.Stderr)
 
 	dbFile := &dbFile{name: "test.duckdb", log: log}
@@ -519,11 +601,11 @@ func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, dbResp.Flags&fuse.OpenDirectIO, "database files should bypass the kernel page cache")
 
-	walFile := &walFile{name: "test.duckdb.wal", log: log}
+	walFile := &walFile{name: "test.duckdb.wal", wm: newFakeWalStore(), log: log}
 	walResp := &fuse.OpenResponse{}
 	_, err = walFile.Open(context.Background(), &fuse.OpenRequest{}, walResp)
 	require.NoError(t, err)
-	require.Zero(t, walResp.Flags&fuse.OpenDirectIO, "WAL files are locally backed and do not need direct IO")
+	require.NotZero(t, walResp.Flags&fuse.OpenDirectIO, "already-open WAL Companion handles must see external Head changes")
 }
 
 func TestFilePollReturnsENOSYS(t *testing.T) {
@@ -721,7 +803,11 @@ func newFakeWalStore() *fakeWalStore {
 	}
 }
 
-func (f *fakeWalStore) Create(filename string) error {
+func (f *fakeWalStore) CheckWritable(ctx context.Context, filename string) error {
+	return nil
+}
+
+func (f *fakeWalStore) Create(ctx context.Context, filename string) error {
 	if f.createErr != nil {
 		return f.createErr
 	}
@@ -778,7 +864,7 @@ func (f *fakeWalStore) Sync(filename string) error {
 	return f.syncErr
 }
 
-func (f *fakeWalStore) Write(filename string, data []byte, offset uint64) (int, error) {
+func (f *fakeWalStore) Write(ctx context.Context, filename string, data []byte, offset uint64) (int, error) {
 	if f.writeErr != nil {
 		return 0, f.writeErr
 	}
@@ -940,7 +1026,7 @@ func TestWalFileAttrSizeProbeErrorPropagates(t *testing.T) {
 func TestDirLookupMissingDatabaseFileReturnsENOENT(t *testing.T) {
 	dir := Dir{sm: newFakeFileStore(), wm: newFakeWalStore(), log: quietLogger()}
 
-	_, err := dir.Lookup(context.Background(), "missing.duckdb")
+	_, err := dir.Lookup(context.Background(), &fuse.LookupRequest{Name: "missing.duckdb"}, &fuse.LookupResponse{})
 	require.ErrorIs(t, err, syscall.ENOENT,
 		"looking up a Database File absent from storage must surface as ENOENT")
 }
@@ -951,7 +1037,7 @@ func TestDirLookupInvalidExtensionReturnsENOENT(t *testing.T) {
 	// Lookup rejects invalid extensions with ENOENT (not EINVAL, which
 	// Create and Remove use): to the kernel a bad name simply doesn't
 	// resolve to anything in this directory.
-	_, err := dir.Lookup(context.Background(), "notes.txt")
+	_, err := dir.Lookup(context.Background(), &fuse.LookupRequest{Name: "notes.txt"}, &fuse.LookupResponse{})
 	require.ErrorIs(t, err, syscall.ENOENT,
 		"looking up a name with an invalid extension must surface as ENOENT")
 }
@@ -966,8 +1052,10 @@ func TestDirLookupWALCompanionReturnsNode(t *testing.T) {
 
 	dir := Dir{sm: newFakeFileStore(), wm: wm, log: quietLogger()}
 
-	node, err := dir.Lookup(context.Background(), name)
+	resp := &fuse.LookupResponse{EntryValid: time.Second}
+	node, err := dir.Lookup(context.Background(), &fuse.LookupRequest{Name: name}, resp)
 	require.NoError(t, err)
+	require.Zero(t, resp.EntryValid, "WAL lookup must revalidate after an external Head change")
 
 	file, ok := node.(*walFile)
 	require.True(t, ok, "a WAL Companion name must resolve to a walFile node")
@@ -979,4 +1067,5 @@ func TestDirLookupWALCompanionReturnsNode(t *testing.T) {
 	require.Equal(t, os.FileMode(0644), attr.Mode)
 	require.Equal(t, uint64(512), attr.Size)
 	require.Equal(t, modTime, attr.Mtime)
+	require.Zero(t, attr.Valid)
 }

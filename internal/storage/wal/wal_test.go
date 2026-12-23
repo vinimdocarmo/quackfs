@@ -25,6 +25,14 @@ func (m *mockStorageManager) CheckpointWAL(ctx context.Context, filename string)
 	return nil
 }
 
+func (m *mockStorageManager) CheckWALWritable(ctx context.Context, filename string) error {
+	return nil
+}
+
+func (m *mockStorageManager) WithWritableWAL(ctx context.Context, filename string, mutate func() error) error {
+	return mutate()
+}
+
 func TestIsWALFile(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -73,6 +81,7 @@ func TestGetDBFilename(t *testing.T) {
 }
 
 func TestWALManagerBasicOperations(t *testing.T) {
+	ctx := context.Background()
 	// Create a temporary directory for testing
 	tmpDir, err := os.MkdirTemp("", "walmanager_test_*")
 	require.NoError(t, err)
@@ -88,7 +97,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 
 	// Test Create
 	t.Run("Create WAL file", func(t *testing.T) {
-		err := wm.Create(testFile)
+		err := wm.Create(ctx, testFile)
 		require.NoError(t, err)
 
 		// Verify file exists
@@ -98,7 +107,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 
 	// Test invalid file creation
 	t.Run("Create invalid WAL file", func(t *testing.T) {
-		err := wm.Create("invalid.txt")
+		err := wm.Create(ctx, "invalid.txt")
 		assert.Error(t, err)
 	})
 
@@ -134,7 +143,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 	t.Run("List WAL files", func(t *testing.T) {
 		// Create another WAL file
 		anotherFile := "another.duckdb.wal"
-		err := wm.Create(anotherFile)
+		err := wm.Create(ctx, anotherFile)
 		require.NoError(t, err)
 
 		// Also create a non-WAL file that should be ignored
@@ -157,7 +166,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 		testData := []byte("Hello, WAL!")
 
 		// Write data
-		n, err := wm.Write(testFile, testData, 0)
+		n, err := wm.Write(ctx, testFile, testData, 0)
 		require.NoError(t, err)
 		assert.Equal(t, len(testData), n)
 
@@ -180,6 +189,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 }
 
 func TestWALManagerRemove(t *testing.T) {
+	ctx := context.Background()
 	// Create a temporary directory for testing
 	tmpDir, err := os.MkdirTemp("", "walmanager_remove_test_*")
 	require.NoError(t, err)
@@ -211,12 +221,12 @@ func TestWALManagerRemove(t *testing.T) {
 	testFilePath := filepath.Join(tmpDir, testFile)
 
 	// Create a test file
-	err = wm.Create(testFile)
+	err = wm.Create(ctx, testFile)
 	require.NoError(t, err)
 
 	// Test Remove
 	t.Run("Remove WAL file", func(t *testing.T) {
-		err := wm.Remove(context.Background(), testFile)
+		err := wm.Remove(ctx, testFile)
 		require.NoError(t, err)
 
 		// Verify file was removed
@@ -229,7 +239,7 @@ func TestWALManagerRemove(t *testing.T) {
 
 	// Test removing invalid file
 	t.Run("Remove invalid file", func(t *testing.T) {
-		err := wm.Remove(context.Background(), "invalid.txt")
+		err := wm.Remove(ctx, "invalid.txt")
 		assert.Error(t, err)
 	})
 
@@ -237,11 +247,11 @@ func TestWALManagerRemove(t *testing.T) {
 	t.Run("Checkpoint error", func(t *testing.T) {
 		// Create a new file
 		newFile := "error.duckdb.wal"
-		err = wm.Create(newFile)
+		err = wm.Create(ctx, newFile)
 		require.NoError(t, err)
 
 		// Try to remove
-		err = wm.Remove(context.Background(), newFile)
+		err = wm.Remove(ctx, newFile)
 		assert.Error(t, err)
 		assert.True(t, checkpointError, "Checkpoint error handler should have been called")
 
@@ -252,6 +262,7 @@ func TestWALManagerRemove(t *testing.T) {
 }
 
 func TestWALManagerEdgeCases(t *testing.T) {
+	ctx := context.Background()
 	// Create a temporary directory for testing
 	tmpDir, err := os.MkdirTemp("", "walmanager_edge_test_*")
 	require.NoError(t, err)
@@ -271,7 +282,7 @@ func TestWALManagerEdgeCases(t *testing.T) {
 
 	// Test writing with invalid filename
 	t.Run("Write with invalid filename", func(t *testing.T) {
-		_, err := wm.Write("invalid.txt", []byte("test"), 0)
+		_, err := wm.Write(ctx, "invalid.txt", []byte("test"), 0)
 		assert.Error(t, err)
 	})
 
@@ -280,14 +291,14 @@ func TestWALManagerEdgeCases(t *testing.T) {
 		testFile := "offset.duckdb.wal"
 
 		// Create and write initial data
-		err := wm.Create(testFile)
+		err := wm.Create(ctx, testFile)
 		require.NoError(t, err)
 
-		_, err = wm.Write(testFile, []byte("Hello, "), 0)
+		_, err = wm.Write(ctx, testFile, []byte("Hello, "), 0)
 		require.NoError(t, err)
 
 		// Write at offset
-		_, err = wm.Write(testFile, []byte("World!"), 7)
+		_, err = wm.Write(ctx, testFile, []byte("World!"), 7)
 		require.NoError(t, err)
 
 		// Read the entire content
@@ -299,7 +310,7 @@ func TestWALManagerEdgeCases(t *testing.T) {
 	// Test concurrency by simulating multiple goroutines accessing the WALManager
 	t.Run("Concurrent access", func(t *testing.T) {
 		testFile := "concurrent.duckdb.wal"
-		err := wm.Create(testFile)
+		err := wm.Create(ctx, testFile)
 		require.NoError(t, err)
 
 		done := make(chan bool)
@@ -311,7 +322,7 @@ func TestWALManagerEdgeCases(t *testing.T) {
 				for j := 0; j < iterations; j++ {
 					// Write data
 					data := []byte(uuid.New().String())
-					_, err := wm.Write(testFile, data, 0)
+					_, err := wm.Write(ctx, testFile, data, 0)
 					require.NoError(t, err)
 
 					// Read data

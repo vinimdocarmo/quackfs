@@ -478,6 +478,72 @@ func (mgr *Manager) CheckpointWAL(ctx context.Context, filename string) error {
 	return mgr.checkpoint(ctx, filename, uuid.NewString(), true)
 }
 
+// CheckWALWritable checks the Head of a Database File. An orphan WAL Companion
+// has no Head.
+func (mgr *Manager) CheckWALWritable(ctx context.Context, dbFilename string) error {
+	return checkWALWritable(ctx, mgr.metaStore, dbFilename)
+}
+
+func checkWALWritable(ctx context.Context, meta *metadata.MetadataStore, dbFilename string) error {
+	fileID, err := meta.GetFileIDByName(ctx, dbFilename)
+	if err == types.ErrNotFound {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get file ID: %w", err)
+	}
+
+	_, headTag, err := meta.GetHeadVersion(ctx, fileID)
+	switch err {
+	case nil:
+		return &types.ReadOnlyError{Filename: dbFilename, Head: headTag}
+	case types.ErrNotFound:
+		return nil
+	default:
+		return fmt.Errorf("failed to check head version: %w", err)
+	}
+}
+
+// WithWritableWAL runs a local WAL mutation while SetHead is excluded. It
+// must not take mgr.mu, and mutate must not call back into Manager.
+func (mgr *Manager) WithWritableWAL(ctx context.Context, dbFilename string, mutate func() error) error {
+	conn, err := mgr.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to acquire connection for WAL mutation: %w", err)
+	}
+	defer conn.Close()
+
+	// Cancellation can interrupt the queries, but must not release the lock
+	// during a local filesystem syscall. Read the Head after acquiring the lock.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("failed to begin WAL mutation transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := lockWALHead(ctx, tx, dbFilename); err != nil {
+		return err
+	}
+	if err := checkWALWritable(ctx, mgr.metaStore.WithTx(tx), dbFilename); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return mutate()
+}
+
+func lockWALHead(ctx context.Context, tx *sql.Tx, dbFilename string) error {
+	// Lock by name so an orphan WAL and a later SetHead use the same key.
+	// PostgreSQL's two-integer keys are separate from the publication locks.
+	const namespace = 0x57414c // WAL
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1::integer, hashtext($2))`, namespace, dbFilename)
+	if err != nil {
+		return fmt.Errorf("failed to lock WAL Head: %w", err)
+	}
+	return nil
+}
+
 func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool) error {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
@@ -579,6 +645,9 @@ func (mgr *Manager) SetHead(ctx context.Context, filename string, version string
 		}
 	}()
 
+	if err = lockWALHead(ctx, tx, filename); err != nil {
+		return err
+	}
 	meta := mgr.metaStore.WithTx(tx)
 
 	// Get the file ID
