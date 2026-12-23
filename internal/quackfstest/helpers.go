@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"sync"
 	"testing"
 
 	_ "github.com/lib/pq"
@@ -20,13 +21,22 @@ type ObjectStore interface {
 }
 
 func SetupStorageManager(t *testing.T) (*storage.Manager, func()) {
-	return SetupStorageManagerWithObjectStore(t, nil)
+	return setupStorageManager(t, GetTestConnectionString(t), nil)
 }
 
 // SetupStorageManagerWithObjectStore creates a storage manager backed by the
 // provided object store. When store is nil, the test S3 object store is used.
 func SetupStorageManagerWithObjectStore(t *testing.T, store ObjectStore) (*storage.Manager, func()) {
-	connStr := GetTestConnectionString(t)
+	return setupStorageManager(t, GetTestConnectionString(t), store)
+}
+
+// SetupStorageManagerWithProxy creates a storage manager whose database pool
+// connects through proxy.
+func SetupStorageManagerWithProxy(t *testing.T, proxy *PGProxy) (*storage.Manager, func()) {
+	return setupStorageManager(t, proxy.ConnString(), nil)
+}
+
+func setupStorageManager(t *testing.T, connStr string, store ObjectStore) (*storage.Manager, func()) {
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		t.Fatalf("Failed to open database connection: %v", err)
@@ -65,6 +75,21 @@ func SetupStorageManagerWithObjectStore(t *testing.T, store ObjectStore) (*stora
 	}
 
 	return sm, cleanup
+}
+
+// WaitForDone waits for wg until ctx is done.
+func WaitForDone(ctx context.Context, wg *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // NewTestObjectStore creates the LocalStack-backed S3 object store used by
