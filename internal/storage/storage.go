@@ -504,8 +504,13 @@ func checkWALWritable(ctx context.Context, meta *metadata.MetadataStore, dbFilen
 	}
 }
 
-// WithWritableWAL runs a local WAL mutation while SetHead is excluded. It
-// must not take mgr.mu, and mutate must not call back into Manager.
+// WithWritableWAL runs a local WAL mutation while a concurrent SetHead on the
+// same Database File is excluded. It acquires a PostgreSQL advisory lock keyed
+// by the Database File name, re-reads the Head under that lock, and only then
+// runs mutate. The transaction is never committed: it exists solely to hold
+// the advisory lock, which is released when the transaction is rolled back.
+// mutate is therefore a fire-and-forget local operation — it must not take
+// mgr.mu and must not call back into Manager.
 func (mgr *Manager) WithWritableWAL(ctx context.Context, dbFilename string, mutate func() error) error {
 	conn, err := mgr.db.Conn(ctx)
 	if err != nil {
@@ -534,7 +539,7 @@ func (mgr *Manager) WithWritableWAL(ctx context.Context, dbFilename string, muta
 }
 
 func lockWALHead(ctx context.Context, tx *sql.Tx, dbFilename string) error {
-	// Lock by name so an orphan WAL and a later SetHead use the same key.
+	// Lock by name so an orphan WAL Companion and a later SetHead use the same key.
 	// PostgreSQL's two-integer keys are separate from the publication locks.
 	const namespace = 0x57414c // WAL
 	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1::integer, hashtext($2))`, namespace, dbFilename)
