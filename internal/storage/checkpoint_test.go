@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/lib/pq"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
@@ -95,6 +96,47 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 	}
 }
 
+func TestFailedCheckpointRetryDropsReconciledActiveLayer(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		write string
+		want  string
+	}{
+		{name: "checkpoint without new writes", want: "BBBB"},
+		{name: "checkpoint after a fresh partial write", write: "CC", want: "CCBB"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := quackfstest.NewTestObjectStore(t)
+			other, cleanup := quackfstest.SetupStorageManagerWithObjectStore(t, store)
+			t.Cleanup(cleanup)
+			connector, err := pq.NewConnector(quackfstest.GetTestConnectionString(t))
+			require.NoError(t, err)
+			db := sql.OpenDB(&lostReplyConnector{Connector: connector})
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			writer := storage.NewManager(db, store, logger.New(os.Stderr))
+
+			const filename = "reconciled_checkpoint.duckdb"
+			_, err = writer.InsertFile(ctx, filename)
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteFile(ctx, filename, []byte("AAAA"), 0))
+			require.ErrorContains(t, writer.Checkpoint(ctx, filename, "v1"), "commit reply lost")
+			require.Equal(t, "AAAA", string(readFull(t, other, filename)))
+
+			require.NoError(t, other.WriteFile(ctx, filename, []byte("BBBB"), 0))
+			require.NoError(t, other.Checkpoint(ctx, filename, "v2"))
+			require.ErrorContains(t, writer.Checkpoint(ctx, filename, "v2"), "already exists")
+
+			if tt.write != "" {
+				require.NoError(t, writer.WriteFile(ctx, filename, []byte(tt.write), 0))
+			}
+			assert.Equal(t, tt.want, string(readFull(t, writer, filename)))
+			require.NoError(t, writer.Checkpoint(ctx, filename, "v3"))
+			require.Equal(t, tt.want, string(readFull(t, other, filename)))
+		})
+	}
+}
+
 type lostReplyConnector struct {
 	driver.Connector
 	commits atomic.Int32
@@ -113,8 +155,8 @@ type lostReplyConn struct {
 	commits *atomic.Int32
 }
 
-func (c *lostReplyConn) Begin() (driver.Tx, error) {
-	tx, err := c.Conn.Begin()
+func (c *lostReplyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
