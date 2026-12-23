@@ -32,6 +32,8 @@ func TestIsWALFile(t *testing.T) {
 		want     bool
 	}{
 		{"Valid WAL file", "test.duckdb.wal", true},
+		{"Legacy duckdb companion", "duckdb.wal", true},
+		{"Legacy tmp companion", "tmp.wal", true},
 		{"Not a WAL file", "test.duckdb", false},
 		{"Wrong extension", "test.wal", false},
 		{"Empty string", "", false},
