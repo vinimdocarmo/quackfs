@@ -120,6 +120,17 @@ func TestFileEmptyWriteNonZeroOffset(t *testing.T) {
 	require.Equal(t, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00hello", string(data))
 }
 
+func TestDatabaseFileReadMapsNotFoundToENOENT(t *testing.T) {
+	file := &dbFile{
+		name: "missing.duckdb",
+		sm:   &fakeFileStore{readErr: types.ErrNotFound},
+		log:  log.New(io.Discard),
+	}
+
+	err := file.Read(context.Background(), &fuse.ReadRequest{Size: 1}, &fuse.ReadResponse{})
+	require.Equal(t, fuse.ENOENT, fuse.ToErrno(err))
+}
+
 func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
