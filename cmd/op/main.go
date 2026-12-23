@@ -36,6 +36,10 @@ const (
 
 var errTerminalTooNarrow = errors.New("terminal is too narrow to display full version tags")
 
+type headMutationError struct{ error }
+
+func (e headMutationError) Unwrap() error { return e.error }
+
 // versionStore is the subset of storage.Manager used by the op commands.
 type versionStore interface {
 	GetFileVersions(ctx context.Context, filename string) ([]sqlc.Version, error)
@@ -395,7 +399,7 @@ func shouldUsePlainOutput(plain, interactive bool, terminalWidth int) bool {
 	return plain || !interactive || terminalWidth < minimumInteractiveWidth()
 }
 
-func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener) int {
+func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalWidth int, log *log.Logger, open storageOpener, uiOptions ...tea.ProgramOption) int {
 	logCmd, fileName, plain := newLogFlagSet()
 
 	if err := validateLogArgs(args); err != nil {
@@ -457,7 +461,12 @@ func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalW
 		return 0
 	}
 
-	if err := runBubbleteaUI(versions, headVersion, *fileName, sm); err != nil {
+	if err := runBubbleteaUI(versions, headVersion, *fileName, sm, uiOptions...); err != nil {
+		var mutationErr headMutationError
+		if errors.As(err, &mutationErr) {
+			fmt.Fprintf(stderr, "Error: %v\n", mutationErr)
+			return 1
+		}
 		if !errors.Is(err, errTerminalTooNarrow) {
 			log.Error("Failed to run interactive UI, falling back to plain output", "error", err)
 		}
@@ -492,12 +501,21 @@ func formatTimestamp(version sqlc.Version) string {
 
 // Model represents the UI state
 type Model struct {
-	table       table.Model
-	fileName    string
-	headVersion string
-	versions    []sqlc.Version
-	sm          versionStore
-	tooNarrow   bool
+	table                 table.Model
+	fileName              string
+	headVersion           string
+	versions              []sqlc.Version
+	sm                    versionStore
+	sessionCtx            context.Context
+	headMutationPending   bool
+	lastHeadMutationError error
+	tooNarrow             bool
+	quitting              bool
+}
+
+type headMutationResult struct {
+	version string
+	err     error
 }
 
 // Init initializes the model
@@ -507,43 +525,59 @@ func (m Model) Init() tea.Cmd {
 
 // Update handles user input and updates the model
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
+	if m.quitting {
+		return m, nil
+	}
+
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		if msg.Width < minimumInteractiveWidth() {
 			m.tooNarrow = true
-			return m, tea.Quit
+			return m.quit()
 		}
+	case headMutationResult:
+		m.headMutationPending = false
+		if msg.err != nil {
+			m.lastHeadMutationError = msg.err
+			return m, nil
+		}
+		m.headVersion = msg.version
+		m.table = m.refreshTableModel()
+		return m, nil
 	case tea.KeyMsg:
-		switch msg.String() {
+		switch key := msg.String(); key {
 		case "q", "ctrl+c":
-			return m, tea.Quit
-		case "enter":
-			selectedRow := m.table.SelectedRow()
-			if len(selectedRow) > 0 {
-				selectedVersion := selectedRow[0]
-
-				if selectedVersion != m.headVersion {
-					ctx := context.Background()
-					if err := m.sm.SetHead(ctx, m.fileName, selectedVersion); err == nil {
-						m.headVersion = selectedVersion
-						m.table = m.refreshTableModel()
-						return m, nil
-					}
-				}
-			}
-		case "d":
-			// Delete head pointer
-			ctx := context.Background()
-			if err := m.sm.DeleteHead(ctx, m.fileName); err == nil {
-				m.headVersion = "" // Clear the head version
-				m.table = m.refreshTableModel()
+			return m.quit()
+		case "enter", "d":
+			if m.headMutationPending {
 				return m, nil
+			}
+			var version string
+			if key == "enter" {
+				row := m.table.SelectedRow()
+				if len(row) == 0 {
+					return m, nil
+				}
+				version = row[0]
+			}
+			m.headMutationPending = true
+			ctx, store, fileName := m.sessionCtx, m.sm, m.fileName
+			return m, func() tea.Msg {
+				if key == "enter" {
+					return headMutationResult{version: version, err: store.SetHead(ctx, fileName, version)}
+				}
+				return headMutationResult{err: store.DeleteHead(ctx, fileName)}
 			}
 		}
 	}
+	var cmd tea.Cmd
 	m.table, cmd = m.table.Update(msg)
 	return m, cmd
+}
+
+func (m Model) quit() (tea.Model, tea.Cmd) {
+	m.quitting = true
+	return m, tea.Quit
 }
 
 // View renders the current UI state
@@ -559,6 +593,12 @@ func (m Model) View() string {
 	helpText := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#626262")).
 		Render("↑/↓: Navigate • enter: Set as head • d: Delete head • q: Quit")
+	if m.headMutationPending && !m.quitting {
+		helpText = "Updating head…\n" + helpText
+	}
+	if m.lastHeadMutationError != nil {
+		helpText = fmt.Sprintf("Error: %v\n%s", m.lastHeadMutationError, helpText)
+	}
 
 	spacer := lipgloss.NewStyle().Height(1).Render("")
 
@@ -641,22 +681,32 @@ func (m Model) refreshTableModel() table.Model {
 	return t
 }
 
-func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string, sm versionStore) error {
+func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string, sm versionStore, options ...tea.ProgramOption) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	m := Model{
 		fileName:    fileName,
 		headVersion: headVersion,
 		versions:    versions,
 		sm:          sm,
+		sessionCtx:  ctx,
 	}
 
 	m.table = m.refreshTableModel()
 
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m, append([]tea.ProgramOption{tea.WithAltScreen()}, options...)...)
 	finalModel, err := p.Run()
+	final, _ := finalModel.(Model)
+	if final.headMutationPending {
+		return headMutationError{errors.Join(errors.New("head operation outcome is unknown"), final.lastHeadMutationError)}
+	}
+	if final.lastHeadMutationError != nil {
+		return headMutationError{final.lastHeadMutationError}
+	}
 	if err != nil {
 		return err
 	}
-	if final, ok := finalModel.(Model); ok && final.tooNarrow {
+	if final.tooNarrow {
 		return errTerminalTooNarrow
 	}
 	return nil

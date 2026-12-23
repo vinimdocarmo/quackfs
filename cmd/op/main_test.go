@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,12 +65,18 @@ func (f *fakeVersionStore) SetHead(_ context.Context, filename string, version s
 	f.setHeadCalls++
 	f.setHeadFile = filename
 	f.setHeadVersion = version
+	if f.setHeadErr == nil {
+		f.head = version
+	}
 	return f.setHeadErr
 }
 
 func (f *fakeVersionStore) DeleteHead(_ context.Context, filename string) error {
 	f.clearHeadCalls++
 	f.clearHeadFile = filename
+	if f.clearHeadErr == nil {
+		f.head = ""
+	}
 	return f.clearHeadErr
 }
 
@@ -645,6 +652,258 @@ func TestInteractiveTableRendersFullVersionTags(t *testing.T) {
 		}
 	}
 	assert.Equal(t, minimumInteractiveWidth(), maxLineWidth, "minimum terminal width must match rendered table width")
+}
+
+func TestInteractiveEnterPinsSelectedVersion(t *testing.T) {
+	tests := []struct {
+		name       string
+		headAction []string
+		wantHead   string
+	}{
+		{name: "after external clear", headAction: []string{"clear", "-file", fileName}, wantHead: headTag},
+		{name: "after external set", headAction: []string{"set", "-file", fileName, "-version", olderTag}, wantHead: headTag},
+		{name: "on a different row", wantHead: olderTag},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeVersionStore{head: headTag}
+			m := Model{fileName: fileName, headVersion: headTag, versions: testVersions(), sm: store, sessionCtx: context.Background()}
+			m.table = m.refreshTableModel()
+
+			var ui tea.Model = m
+			if tc.headAction != nil {
+				open := func(*charmlog.Logger) (versionStore, func(), error) {
+					return store, func() {}, nil
+				}
+				code := run(append([]string{"head"}, tc.headAction...), io.Discard, io.Discard, false, 0, testLogger, open)
+				require.Equal(t, 0, code)
+			} else {
+				ui, _ = ui.Update(tea.KeyMsg{Type: tea.KeyDown})
+			}
+
+			ui, cmd := ui.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			require.NotNil(t, cmd)
+			assert.Contains(t, ui.View(), "Updating head")
+			assert.Regexp(t, headTag+"[^\n]*✓", ui.View())
+			_, secondCmd := ui.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+			assert.Nil(t, secondCmd, "a second mutation must not start while the first is pending")
+			ui, _ = ui.Update(cmd())
+
+			head, err := store.GetHead(context.Background(), fileName)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantHead, head)
+			view := ui.View()
+			assert.NotContains(t, view, "Updating head")
+			assert.Regexp(t, tc.wantHead+"[^\n]*✓", view)
+			assert.Equal(t, 1, strings.Count(view, "✓"))
+		})
+	}
+}
+
+func TestInteractiveHeadFailureKeepsCheckMarkAndAllowsQuit(t *testing.T) {
+	storeErr := fmt.Errorf("failed to get file ID")
+	tests := []struct {
+		name string
+		key  tea.KeyMsg
+	}{
+		{name: "pin", key: tea.KeyMsg{Type: tea.KeyEnter}},
+		{name: "clear", key: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeVersionStore{head: headTag, setHeadErr: storeErr, clearHeadErr: storeErr}
+			m := Model{fileName: fileName, headVersion: headTag, versions: testVersions(), sm: store, sessionCtx: context.Background()}
+			m.table = m.refreshTableModel()
+			selected, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+
+			updated, cmd := selected.Update(tc.key)
+
+			require.NotNil(t, cmd)
+			updated, cmd = updated.Update(cmd())
+			assert.Nil(t, cmd, "a storage failure must leave the UI open")
+			view := updated.View()
+			assert.NotContains(t, view, "Updating head")
+			assert.Contains(t, view, "Error: "+storeErr.Error())
+			assert.Regexp(t, headTag+"[^\n]*✓", view)
+			assert.Equal(t, 1, strings.Count(view, "✓"))
+
+			_, quit := updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+			require.NotNil(t, quit)
+			assert.IsType(t, tea.QuitMsg{}, quit())
+		})
+	}
+}
+
+func TestInteractiveLogReportsHeadFailuresOnExit(t *testing.T) {
+	down := tea.KeyMsg{Type: tea.KeyDown}
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	clear := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}}
+	quit := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}
+	interrupt := tea.KeyMsg{Type: tea.KeyCtrlC}
+	narrow := tea.WindowSizeMsg{Width: minimumInteractiveWidth() - 1}
+	tests := []struct {
+		name      string
+		input     []tea.Msg
+		failSet   bool
+		failClear bool
+		wantHead  string
+		wantCode  int
+	}{
+		{name: "failed pin", input: []tea.Msg{down, enter, quit}, failSet: true, wantHead: headTag, wantCode: 1},
+		{name: "failed clear", input: []tea.Msg{clear, interrupt}, failClear: true, wantHead: headTag, wantCode: 1},
+		{name: "failed pin then narrow resize", input: []tea.Msg{down, enter, narrow}, failSet: true, wantHead: headTag, wantCode: 1},
+		{name: "failed pin then successful clear", input: []tea.Msg{down, enter, clear, interrupt}, failSet: true, wantCode: 1},
+		{name: "healthy pin", input: []tea.Msg{down, enter, quit}, wantHead: olderTag},
+		{name: "clean quit", input: []tea.Msg{quit}, wantHead: headTag},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			storeErr := fmt.Errorf("failed to get file ID")
+			store := &fakeVersionStore{head: headTag, versions: testVersions()}
+			if tc.failSet {
+				store.setHeadErr = storeErr
+			}
+			if tc.failClear {
+				store.clearHeadErr = storeErr
+			}
+			mutationResultReceived := make(chan struct{}, 1)
+			p, done, ctx := startInteractiveLog(t, store, tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
+				if _, ok := msg.(headMutationResult); ok {
+					mutationResultReceived <- struct{}{}
+				}
+				return msg
+			}))
+			for _, msg := range tc.input {
+				p.Send(msg)
+				if key, ok := msg.(tea.KeyMsg); ok && (key.String() == "enter" || key.String() == "d") {
+					select {
+					case <-mutationResultReceived:
+					case <-ctx.Done():
+						t.Fatal("head operation did not report a result")
+					}
+				}
+			}
+
+			result := waitForInteractiveLog(t, done, ctx)
+			assert.Equal(t, tc.wantCode, result.code)
+			if tc.wantCode == 1 {
+				assert.Equal(t, "Error: "+storeErr.Error()+"\n", result.stderr)
+			} else {
+				assert.Empty(t, result.stderr)
+			}
+			assert.Empty(t, result.stdout, "no plain output after an interactive head mutation")
+			head, err := store.GetHead(context.Background(), fileName)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantHead, head)
+		})
+	}
+}
+
+type interactiveLogResult struct {
+	code   int
+	stdout string
+	stderr string
+}
+
+type interactiveLogOutput struct {
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (w *interactiveLogOutput) Write(data []byte) (int, error) {
+	w.once.Do(func() { close(w.ready) })
+	return len(data), nil
+}
+
+func startInteractiveLog(t *testing.T, store versionStore, options ...tea.ProgramOption) (*tea.Program, <-chan interactiveLogResult, context.Context) {
+	t.Helper()
+	open := func(*charmlog.Logger) (versionStore, func(), error) {
+		return store, func() {}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	var program *tea.Program
+	output := &interactiveLogOutput{ready: make(chan struct{})}
+	done := make(chan interactiveLogResult, 1)
+	options = append([]tea.ProgramOption{
+		tea.WithContext(ctx),
+		tea.WithInput(nil),
+		tea.WithOutput(output),
+		func(p *tea.Program) { program = p },
+	}, options...)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		code := runLog([]string{"-file", fileName}, &stdout, &stderr, true, minimumInteractiveWidth(), testLogger, open, options...)
+		done <- interactiveLogResult{code: code, stdout: stdout.String(), stderr: stderr.String()}
+	}()
+	select {
+	case <-output.ready:
+		return program, done, ctx
+	case <-ctx.Done():
+		t.Fatal("interactive log did not start")
+		return nil, nil, nil
+	}
+}
+
+func waitForInteractiveLog(t *testing.T, done <-chan interactiveLogResult, ctx context.Context) interactiveLogResult {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		t.Fatal("interactive log did not exit")
+		return interactiveLogResult{}
+	}
+}
+
+type blockedHeadStore struct {
+	*fakeVersionStore
+	started chan context.Context
+	release chan struct{}
+}
+
+func (s *blockedHeadStore) SetHead(ctx context.Context, _, _ string) error {
+	s.started <- ctx
+	<-s.release
+	return ctx.Err()
+}
+
+func TestInteractiveLogQuitCancelsBlockedHeadMutation(t *testing.T) {
+	tests := []struct {
+		name string
+		quit tea.Msg
+	}{
+		{name: "q", quit: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}},
+		{name: "ctrl+c", quit: tea.KeyMsg{Type: tea.KeyCtrlC}},
+		{name: "narrow resize", quit: tea.WindowSizeMsg{Width: minimumInteractiveWidth() - 1}},
+		{name: "program quit", quit: tea.QuitMsg{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &blockedHeadStore{
+				fakeVersionStore: &fakeVersionStore{head: headTag, versions: testVersions()},
+				started:          make(chan context.Context, 1),
+				release:          make(chan struct{}),
+			}
+			defer close(store.release)
+
+			p, done, ctx := startInteractiveLog(t, store)
+			p.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+			var mutationCtx context.Context
+			select {
+			case mutationCtx = <-store.started:
+			case <-ctx.Done():
+				t.Fatal("head operation did not start")
+			}
+			p.Send(tc.quit)
+			result := waitForInteractiveLog(t, done, ctx)
+			assert.Equal(t, 1, result.code)
+			assert.Contains(t, result.stderr, "head operation outcome is unknown")
+			assert.Empty(t, result.stdout, "do not fall back to a potentially stale head")
+			assert.ErrorIs(t, mutationCtx.Err(), context.Canceled)
+		})
+	}
 }
 
 func TestNarrowWindowSizeMsgSwitchesToPlainFallback(t *testing.T) {
