@@ -11,46 +11,46 @@ import (
 	"github.com/vinimdocarmo/quackfs/db/types"
 )
 
-type CheckpointUploadReservation struct {
-	UploadID        uuid.UUID `json:"uploadId"`
-	FileID          int64     `json:"fileId"`
-	RequestKey      string    `json:"requestKey"`
-	CandidateSha256 []byte    `json:"candidateSha256"`
-}
-
 type Chunk struct {
-	ID              int64        `json:"id"`
-	SnapshotLayerID uint64       `json:"snapshotLayerId"`
-	LayerRange      types.Range  `json:"layerRange"`
-	FileRange       types.Range  `json:"fileRange"`
-	CreatedAt       sql.NullTime `json:"createdAt"`
+	ID                 int64        `json:"id"`
+	SnapshotLayerID    uint64       `json:"snapshotLayerId"`
+	SnapshotLayerRange types.Range  `json:"snapshotLayerRange"`
+	DatabaseFileRange  types.Range  `json:"databaseFileRange"`
+	CreatedAt          sql.NullTime `json:"createdAt"`
 }
 
-type File struct {
+type DatabaseFile struct {
 	ID   uint64 `json:"id"`
 	Name string `json:"name"`
 }
 
-type FileSnapshotLayer struct {
-	FileID          uint64 `json:"fileId"`
+type Head struct {
+	ID             int64        `json:"id"`
+	DatabaseFileID uint64       `json:"databaseFileId"`
+	VersionTagID   uint64       `json:"versionTagId"`
+	CreatedAt      sql.NullTime `json:"createdAt"`
+}
+
+type LayerReference struct {
+	DatabaseFileID  uint64 `json:"databaseFileId"`
 	SnapshotLayerID uint64 `json:"snapshotLayerId"`
 }
 
-type Head struct {
-	ID        int64        `json:"id"`
-	FileID    uint64       `json:"fileId"`
-	VersionID uint64       `json:"versionId"`
-	CreatedAt sql.NullTime `json:"createdAt"`
+type Reservation struct {
+	ReservationID   uuid.UUID `json:"reservationId"`
+	DatabaseFileID  uint64    `json:"databaseFileId"`
+	RequestKey      string    `json:"requestKey"`
+	CandidateSha256 []byte    `json:"candidateSha256"`
 }
 
 type SnapshotLayer struct {
-	ID        uint64       `json:"id"`
-	CreatedAt sql.NullTime `json:"createdAt"`
-	VersionID uint64       `json:"versionId"`
-	ObjectKey string       `json:"objectKey"`
+	ID           uint64       `json:"id"`
+	CreatedAt    sql.NullTime `json:"createdAt"`
+	VersionTagID uint64       `json:"versionTagId"`
+	ObjectKey    string       `json:"objectKey"`
 }
 
-type Version struct {
+type VersionTag struct {
 	ID        uint64       `json:"id"`
 	Tag       string       `json:"tag"`
 	CreatedAt sql.NullTime `json:"createdAt"`

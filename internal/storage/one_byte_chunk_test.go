@@ -8,36 +8,36 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
-// TestPublishedOneByteChunkReadsBack covers Specular finding CR-D-6: a
-// published Snapshot Layer that contains a one-byte chunk must remain
-// readable through the production S3 adapter. getChunkData maps LayerRange
+// TestCommittedOneByteChunkReadsBack covers Specular finding CR-D-6: a
+// committed Snapshot Layer that contains a one-byte chunk must remain
+// readable through the production S3 adapter. getChunkData maps SnapshotLayerRange
 // [X, X+1) to the inclusive object range {X, X}.
-func TestPublishedOneByteChunkReadsBack(t *testing.T) {
+func TestCommittedOneByteChunkReadsBack(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
 	filename := "one-byte.bin"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte{'A'}, 0))
 	active, err := mgr.ReadFile(ctx, filename, 0, 1)
-	require.NoError(t, err, "one-byte chunk must be readable from the Active Layer")
+	require.NoError(t, err, "one-byte chunk must be readable from the Active Snapshot Layer")
 	require.Equal(t, []byte{'A'}, active)
 
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 
 	latestV1, err := mgr.ReadFile(ctx, filename, 0, 1)
-	require.NoError(t, err, "latest view of a published one-byte chunk must be readable")
+	require.NoError(t, err, "the latest Snapshot containing a committed one-byte chunk must be readable")
 	require.Equal(t, []byte{'A'}, latestV1)
 
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("BC"), 1))
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"))
 
 	latestV2, err := mgr.ReadFile(ctx, filename, 0, 3)
-	require.NoError(t, err, "later versions must still read the earlier one-byte chunk")
+	require.NoError(t, err, "later Snapshots must still read the earlier one-byte chunk")
 	require.Equal(t, []byte("ABC"), latestV2)
 
 	require.NoError(t, mgr.SetHead(ctx, filename, "v2"))
@@ -47,26 +47,26 @@ func TestPublishedOneByteChunkReadsBack(t *testing.T) {
 
 	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
 	pinnedV1, err := mgr.ReadFile(ctx, filename, 0, 1)
-	require.NoError(t, err, "time-travel pin at the one-byte chunk's Publication must be readable")
+	require.NoError(t, err, "a Head pinned to the Snapshot containing a one-byte chunk must be readable")
 	require.Equal(t, []byte{'A'}, pinnedV1)
 }
 
-// TestPublishedSparseOneByteGapReadsBack covers the other public path to a
+// TestCommittedSparseOneByteGapReadsBack covers the other public path to a
 // one-byte chunk: a sparse write whose implicit zero-fill is a single byte.
-func TestPublishedSparseOneByteGapReadsBack(t *testing.T) {
+func TestCommittedSparseOneByteGapReadsBack(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
 	filename := "sparse-gap.bin"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte{'B'}, 1))
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 
 	data, err := mgr.ReadFile(ctx, filename, 0, 2)
-	require.NoError(t, err, "published sparse write with a one-byte zero-fill chunk must be readable")
+	require.NoError(t, err, "committed sparse write with a one-byte zero-fill chunk must be readable")
 	require.Equal(t, []byte{0x00, 'B'}, data)
 }

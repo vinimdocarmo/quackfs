@@ -22,52 +22,52 @@ import (
 const (
 	headTag   = "123e4567-e89b-12d3-a456-426614174000"
 	olderTag  = "223e4567-e89b-12d3-a456-426614174111"
-	fileName  = "myfile.txt"
+	fileName  = "db.duckdb"
 	timestamp = "2026-12-20 10:11:12.000"
 )
 
 var testLogger = charmlog.NewWithOptions(io.Discard, charmlog.Options{})
 
-type fakeVersionStore struct {
-	versions       []sqlc.Version
-	head           string
-	requestedFile  string
-	cloneSource    string
-	cloneTarget    string
-	cloneVersion   string
-	cloneErr       error
-	setHeadCalls   int
-	setHeadFile    string
-	setHeadVersion string
-	setHeadErr     error
-	clearHeadCalls int
-	clearHeadFile  string
-	clearHeadErr   error
+type fakeSnapshotStore struct {
+	versionTags       []sqlc.VersionTag
+	head              string
+	requestedFile     string
+	cloneSource       string
+	cloneTarget       string
+	cloneVersionTag   string
+	cloneErr          error
+	setHeadCalls      int
+	setHeadFile       string
+	setHeadVersionTag string
+	setHeadErr        error
+	clearHeadCalls    int
+	clearHeadFile     string
+	clearHeadErr      error
 }
 
-func (f *fakeVersionStore) Clone(_ context.Context, source, target, version string) error {
+func (f *fakeSnapshotStore) Clone(_ context.Context, source, target, versionTag string) error {
 	f.cloneSource = source
 	f.cloneTarget = target
-	f.cloneVersion = version
+	f.cloneVersionTag = versionTag
 	return f.cloneErr
 }
 
-func (f *fakeVersionStore) GetVersionHistory(_ context.Context, filename string) ([]sqlc.Version, string, error) {
+func (f *fakeSnapshotStore) GetSnapshotHistory(_ context.Context, filename string) ([]sqlc.VersionTag, string, error) {
 	f.requestedFile = filename
-	return f.versions, f.head, nil
+	return f.versionTags, f.head, nil
 }
 
-func (f *fakeVersionStore) SetHead(_ context.Context, filename string, version string) error {
+func (f *fakeSnapshotStore) SetHead(_ context.Context, filename string, versionTag string) error {
 	f.setHeadCalls++
 	f.setHeadFile = filename
-	f.setHeadVersion = version
+	f.setHeadVersionTag = versionTag
 	if f.setHeadErr == nil {
-		f.head = version
+		f.head = versionTag
 	}
 	return f.setHeadErr
 }
 
-func (f *fakeVersionStore) DeleteHead(_ context.Context, filename string) error {
+func (f *fakeSnapshotStore) DeleteHead(_ context.Context, filename string) error {
 	f.clearHeadCalls++
 	f.clearHeadFile = filename
 	if f.clearHeadErr == nil {
@@ -76,12 +76,12 @@ func (f *fakeVersionStore) DeleteHead(_ context.Context, filename string) error 
 	return f.clearHeadErr
 }
 
-func testVersions() []sqlc.Version {
+func testVersionTags() []sqlc.VersionTag {
 	created := sql.NullTime{
 		Time:  time.Date(2026, 12, 20, 10, 11, 12, 0, time.UTC),
 		Valid: true,
 	}
-	return []sqlc.Version{
+	return []sqlc.VersionTag{
 		{ID: 2, Tag: headTag, CreatedAt: created},
 		{ID: 1, Tag: olderTag, CreatedAt: created},
 	}
@@ -158,7 +158,7 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 			name:         "clone help",
 			args:         []string{"clone", "-h"},
 			wantCode:     0,
-			wantContains: []string{"Usage: op clone -source", "-target", "-version"},
+			wantContains: []string{"Usage: op clone -source", "-target", "-version-tag"},
 		},
 		{
 			name:         "clone missing all flags",
@@ -168,15 +168,15 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 		},
 		{
 			name:         "clone missing target",
-			args:         []string{"clone", "-source", "source.duckdb", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Missing required flag: -target", "Usage: op clone"},
 		},
 		{
-			name:         "clone missing version",
+			name:         "clone missing Version Tag",
 			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb"},
 			wantCode:     1,
-			wantContains: []string{"Missing required flag: -version", "Usage: op clone"},
+			wantContains: []string{"Missing required flag: -version-tag", "Usage: op clone"},
 		},
 		{
 			name:         "clone unknown flag",
@@ -192,55 +192,55 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 		},
 		{
 			name:         "clone flag consumed as value",
-			args:         []string{"clone", "-source", "-target", "target.duckdb", "-version", "v1"},
+			args:         []string{"clone", "-source", "-target", "target.duckdb", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"flag -source requires a value", "Usage: op clone"},
 		},
 		{
 			name:         "clone unexpected argument",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version", "v1", "extra"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version-tag", "v1", "extra"},
 			wantCode:     1,
 			wantContains: []string{"Unexpected arguments: extra", "Usage: op clone"},
 		},
 		{
 			name:         "clone rejects wal target",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb.wal", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.duckdb.wal", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", "target.duckdb.wal"},
 		},
 		{
 			name:         "clone rejects path in target",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "dir/target.duckdb", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "dir/target.duckdb", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", "dir/target.duckdb"},
 		},
 		{
 			name:         "clone rejects invalid extension target",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.txt", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "target.txt", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", "target.txt"},
 		},
 		{
 			name:         "clone rejects legacy bare tmp target",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "tmp", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "tmp", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", `"tmp"`, "251 bytes"},
 		},
 		{
 			name:         "clone rejects legacy bare duckdb target",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "duckdb", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "duckdb", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", `"duckdb"`},
 		},
 		{
 			name:         "clone rejects target over byte limit",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", strings.Repeat("a", 245) + ".duckdb", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", strings.Repeat("a", 245) + ".duckdb", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", "251 bytes"},
 		},
 		{
 			name:         "clone rejects target with nul byte",
-			args:         []string{"clone", "-source", "source.duckdb", "-target", "bad\x00.duckdb", "-version", "v1"},
+			args:         []string{"clone", "-source", "source.duckdb", "-target", "bad\x00.duckdb", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"Invalid target filename", "NUL"},
 		},
@@ -266,7 +266,7 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 			name:         "head set help",
 			args:         []string{"head", "set", "-h"},
 			wantCode:     0,
-			wantContains: []string{"Usage: op head set -file", "-version"},
+			wantContains: []string{"Usage: op head set -file", "-version-tag"},
 		},
 		{
 			name:         "head set missing all flags",
@@ -275,10 +275,10 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 			wantContains: []string{"Missing required flag: -file", "Usage: op head set"},
 		},
 		{
-			name:         "head set missing version",
+			name:         "head set missing Version Tag",
 			args:         []string{"head", "set", "-file", "db.duckdb"},
 			wantCode:     1,
-			wantContains: []string{"Missing required flag: -version", "Usage: op head set"},
+			wantContains: []string{"Missing required flag: -version-tag", "Usage: op head set"},
 		},
 		{
 			name:         "head set unknown flag",
@@ -294,19 +294,19 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 		},
 		{
 			name:         "head set file flag consumed as value",
-			args:         []string{"head", "set", "-file", "-version", "v1"},
+			args:         []string{"head", "set", "-file", "-version-tag", "v1"},
 			wantCode:     1,
 			wantContains: []string{"flag -file requires a value", "Usage: op head set"},
 		},
 		{
-			name:         "head set version flag consumed as value",
-			args:         []string{"head", "set", "-file", "db.duckdb", "-version", "-plain"},
+			name:         "head set version-tag flag consumed as value",
+			args:         []string{"head", "set", "-file", "db.duckdb", "-version-tag", "-plain"},
 			wantCode:     1,
-			wantContains: []string{"flag -version requires a value", "Usage: op head set"},
+			wantContains: []string{"flag -version-tag requires a value", "Usage: op head set"},
 		},
 		{
 			name:         "head set unexpected argument",
-			args:         []string{"head", "set", "-file", "db.duckdb", "-version", "v1", "extra"},
+			args:         []string{"head", "set", "-file", "db.duckdb", "-version-tag", "v1", "extra"},
 			wantCode:     1,
 			wantContains: []string{"Unexpected arguments: extra", "Usage: op head set"},
 		},
@@ -345,9 +345,9 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			openCalls := 0
-			open := func(*charmlog.Logger) (versionStore, func(), error) {
+			open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 				openCalls++
-				return &fakeVersionStore{}, func() {}, nil
+				return &fakeSnapshotStore{}, func() {}, nil
 			}
 
 			var stdout, stderr bytes.Buffer
@@ -364,16 +364,16 @@ func TestFlagValidationHappensBeforeStorageConnection(t *testing.T) {
 }
 
 func TestCloneInvokesStorage(t *testing.T) {
-	store := &fakeVersionStore{}
+	store := &fakeSnapshotStore{}
 	openCalls := 0
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		openCalls++
 		return store, func() {}, nil
 	}
 
 	var stdout, stderr bytes.Buffer
 	code := run(
-		[]string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version", "v1"},
+		[]string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version-tag", "v1"},
 		&stdout, &stderr, false, 0, testLogger, open,
 	)
 
@@ -381,20 +381,20 @@ func TestCloneInvokesStorage(t *testing.T) {
 	assert.Equal(t, 1, openCalls)
 	assert.Equal(t, "source.duckdb", store.cloneSource)
 	assert.Equal(t, "target.duckdb", store.cloneTarget)
-	assert.Equal(t, "v1", store.cloneVersion)
+	assert.Equal(t, "v1", store.cloneVersionTag)
 	assert.Contains(t, stdout.String(), "target.duckdb")
 	assert.Empty(t, stderr.String())
 }
 
 func TestClonePreservesLeadingSpaceTarget(t *testing.T) {
-	store := &fakeVersionStore{}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
 	var stdout, stderr bytes.Buffer
 	code := run(
-		[]string{"clone", "-source", "source.duckdb", "-target", " leading.duckdb", "-version", "v1"},
+		[]string{"clone", "-source", "source.duckdb", "-target", " leading.duckdb", "-version-tag", "v1"},
 		&stdout, &stderr, false, 0, testLogger, open,
 	)
 
@@ -404,14 +404,14 @@ func TestClonePreservesLeadingSpaceTarget(t *testing.T) {
 }
 
 func TestCloneReportsStorageErrorsCleanly(t *testing.T) {
-	store := &fakeVersionStore{cloneErr: fmt.Errorf("target file %q already exists", "target.duckdb")}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{cloneErr: fmt.Errorf("target file %q already exists", "target.duckdb")}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
 	var stdout, stderr bytes.Buffer
 	code := run(
-		[]string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version", "v1"},
+		[]string{"clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version-tag", "v1"},
 		&stdout, &stderr, false, 0, testLogger, open,
 	)
 
@@ -421,16 +421,16 @@ func TestCloneReportsStorageErrorsCleanly(t *testing.T) {
 }
 
 func TestHeadSetInvokesStorage(t *testing.T) {
-	store := &fakeVersionStore{}
+	store := &fakeSnapshotStore{}
 	openCalls := 0
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		openCalls++
 		return store, func() {}, nil
 	}
 
 	var stdout, stderr bytes.Buffer
 	code := run(
-		[]string{"head", "set", "-file", "db.duckdb", "-version", headTag},
+		[]string{"head", "set", "-file", "db.duckdb", "-version-tag", headTag},
 		&stdout, &stderr, false, 0, testLogger, open,
 	)
 
@@ -438,7 +438,7 @@ func TestHeadSetInvokesStorage(t *testing.T) {
 	assert.Equal(t, 1, openCalls)
 	assert.Equal(t, 1, store.setHeadCalls, "SetHead must be called exactly once")
 	assert.Equal(t, "db.duckdb", store.setHeadFile)
-	assert.Equal(t, headTag, store.setHeadVersion)
+	assert.Equal(t, headTag, store.setHeadVersionTag)
 	assert.Equal(t, 0, store.clearHeadCalls)
 	assert.Contains(t, stdout.String(), "db.duckdb")
 	assert.Contains(t, stdout.String(), headTag)
@@ -446,9 +446,9 @@ func TestHeadSetInvokesStorage(t *testing.T) {
 }
 
 func TestHeadClearInvokesStorage(t *testing.T) {
-	store := &fakeVersionStore{}
+	store := &fakeSnapshotStore{}
 	openCalls := 0
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		openCalls++
 		return store, func() {}, nil
 	}
@@ -469,26 +469,26 @@ func TestHeadClearInvokesStorage(t *testing.T) {
 }
 
 func TestHeadSetReportsStorageErrorsCleanly(t *testing.T) {
-	store := &fakeVersionStore{setHeadErr: fmt.Errorf("failed to resolve version tag %q", "v1")}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{setHeadErr: fmt.Errorf("failed to resolve Version Tag %q", "v1")}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
 	var stdout, stderr bytes.Buffer
 	code := run(
-		[]string{"head", "set", "-file", "db.duckdb", "-version", "v1"},
+		[]string{"head", "set", "-file", "db.duckdb", "-version-tag", "v1"},
 		&stdout, &stderr, false, 0, testLogger, open,
 	)
 
 	require.Equal(t, 1, code)
 	assert.Equal(t, 1, store.setHeadCalls)
-	assert.Contains(t, stderr.String(), "failed to resolve version tag")
+	assert.Contains(t, stderr.String(), "failed to resolve Version Tag")
 	assert.Empty(t, stdout.String())
 }
 
 func TestHeadClearReportsStorageErrorsCleanly(t *testing.T) {
-	store := &fakeVersionStore{clearHeadErr: fmt.Errorf("failed to get file ID")}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{clearHeadErr: fmt.Errorf("failed to get file ID")}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
@@ -505,8 +505,8 @@ func TestHeadClearReportsStorageErrorsCleanly(t *testing.T) {
 }
 
 func TestPlainModePrintsFullVersionTags(t *testing.T) {
-	store := &fakeVersionStore{versions: testVersions(), head: headTag}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{versionTags: testVersionTags(), head: headTag}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
@@ -533,13 +533,13 @@ func TestPlainModePrintsFullVersionTags(t *testing.T) {
 	}
 	require.NotEmpty(t, headLine)
 	require.NotEmpty(t, olderLine)
-	assert.Contains(t, headLine, "<---", "head version should be marked")
-	assert.NotContains(t, olderLine, "<---", "non-head version should not be marked")
+	assert.Contains(t, headLine, "<---", "Head Version Tag should be marked")
+	assert.NotContains(t, olderLine, "<---", "non-Head Version Tag should not be marked")
 }
 
 func TestNonTTYOutputFallsBackToPlainMode(t *testing.T) {
-	store := &fakeVersionStore{versions: testVersions(), head: headTag}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{versionTags: testVersionTags(), head: headTag}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
@@ -575,9 +575,9 @@ func TestLegitimateFlagLikeFilenamesStillWork(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &fakeVersionStore{}
+			store := &fakeSnapshotStore{}
 			openCalls := 0
-			open := func(*charmlog.Logger) (versionStore, func(), error) {
+			open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 				openCalls++
 				return store, func() {}, nil
 			}
@@ -594,8 +594,8 @@ func TestLegitimateFlagLikeFilenamesStillWork(t *testing.T) {
 }
 
 func TestNarrowInteractiveTerminalFallsBackToPlainOutput(t *testing.T) {
-	store := &fakeVersionStore{versions: testVersions(), head: headTag}
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	store := &fakeSnapshotStore{versionTags: testVersionTags(), head: headTag}
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 
@@ -629,16 +629,16 @@ func TestPlainOutputSelectionThreshold(t *testing.T) {
 
 func TestInteractiveTableRendersFullVersionTags(t *testing.T) {
 	m := Model{
-		fileName:    fileName,
-		headVersion: headTag,
-		versions:    testVersions(),
+		fileName:       fileName,
+		headVersionTag: headTag,
+		versionTags:    testVersionTags(),
 	}
 	m.table = m.refreshTableModel()
 
 	view := m.View()
-	assert.Contains(t, view, headTag, "interactive table must not truncate the head tag")
+	assert.Contains(t, view, headTag, "interactive table must not truncate the Head Version Tag")
 	assert.Contains(t, view, olderTag, "interactive table must not truncate older tags")
-	assert.NotContains(t, view, "…", "interactive table should not truncate version tags")
+	assert.NotContains(t, view, "…", "interactive table should not truncate Version Tags")
 	assert.GreaterOrEqual(t, m.table.Columns()[0].Width, len(headTag))
 
 	maxLineWidth := 0
@@ -650,25 +650,25 @@ func TestInteractiveTableRendersFullVersionTags(t *testing.T) {
 	assert.Equal(t, minimumInteractiveWidth(), maxLineWidth, "minimum terminal width must match rendered table width")
 }
 
-func TestInteractiveEnterPinsSelectedVersion(t *testing.T) {
+func TestInteractiveEnterPinsSelectedSnapshot(t *testing.T) {
 	tests := []struct {
 		name       string
 		headAction []string
 		wantHead   string
 	}{
 		{name: "after external clear", headAction: []string{"clear", "-file", fileName}, wantHead: headTag},
-		{name: "after external set", headAction: []string{"set", "-file", fileName, "-version", olderTag}, wantHead: headTag},
+		{name: "after external set", headAction: []string{"set", "-file", fileName, "-version-tag", olderTag}, wantHead: headTag},
 		{name: "on a different row", wantHead: olderTag},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &fakeVersionStore{head: headTag}
-			m := Model{fileName: fileName, headVersion: headTag, versions: testVersions(), sm: store, sessionCtx: context.Background()}
+			store := &fakeSnapshotStore{head: headTag}
+			m := Model{fileName: fileName, headVersionTag: headTag, versionTags: testVersionTags(), sm: store, sessionCtx: context.Background()}
 			m.table = m.refreshTableModel()
 
 			var ui tea.Model = m
 			if tc.headAction != nil {
-				open := func(*charmlog.Logger) (versionStore, func(), error) {
+				open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 					return store, func() {}, nil
 				}
 				code := run(append([]string{"head"}, tc.headAction...), io.Discard, io.Discard, false, 0, testLogger, open)
@@ -679,7 +679,7 @@ func TestInteractiveEnterPinsSelectedVersion(t *testing.T) {
 
 			ui, cmd := ui.Update(tea.KeyMsg{Type: tea.KeyEnter})
 			require.NotNil(t, cmd)
-			assert.Contains(t, ui.View(), "Updating head")
+			assert.Contains(t, ui.View(), "Updating Head")
 			assert.Regexp(t, headTag+"[^\n]*✓", ui.View())
 			_, secondCmd := ui.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 			assert.Nil(t, secondCmd, "a second mutation must not start while the first is pending")
@@ -687,7 +687,7 @@ func TestInteractiveEnterPinsSelectedVersion(t *testing.T) {
 
 			assert.Equal(t, tc.wantHead, store.head)
 			view := ui.View()
-			assert.NotContains(t, view, "Updating head")
+			assert.NotContains(t, view, "Updating Head")
 			assert.Regexp(t, tc.wantHead+"[^\n]*✓", view)
 			assert.Equal(t, 1, strings.Count(view, "✓"))
 		})
@@ -705,8 +705,8 @@ func TestInteractiveHeadFailureKeepsCheckMarkAndAllowsQuit(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &fakeVersionStore{head: headTag, setHeadErr: storeErr, clearHeadErr: storeErr}
-			m := Model{fileName: fileName, headVersion: headTag, versions: testVersions(), sm: store, sessionCtx: context.Background()}
+			store := &fakeSnapshotStore{head: headTag, setHeadErr: storeErr, clearHeadErr: storeErr}
+			m := Model{fileName: fileName, headVersionTag: headTag, versionTags: testVersionTags(), sm: store, sessionCtx: context.Background()}
 			m.table = m.refreshTableModel()
 			selected, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
 
@@ -716,7 +716,7 @@ func TestInteractiveHeadFailureKeepsCheckMarkAndAllowsQuit(t *testing.T) {
 			updated, cmd = updated.Update(cmd())
 			assert.Nil(t, cmd, "a storage failure must leave the UI open")
 			view := updated.View()
-			assert.NotContains(t, view, "Updating head")
+			assert.NotContains(t, view, "Updating Head")
 			assert.Contains(t, view, "Error: "+storeErr.Error())
 			assert.Regexp(t, headTag+"[^\n]*✓", view)
 			assert.Equal(t, 1, strings.Count(view, "✓"))
@@ -753,7 +753,7 @@ func TestInteractiveLogReportsHeadFailuresOnExit(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			storeErr := fmt.Errorf("failed to get file ID")
-			store := &fakeVersionStore{head: headTag, versions: testVersions()}
+			store := &fakeSnapshotStore{head: headTag, versionTags: testVersionTags()}
 			if tc.failSet {
 				store.setHeadErr = storeErr
 			}
@@ -807,9 +807,9 @@ func (w *interactiveLogOutput) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func startInteractiveLog(t *testing.T, store versionStore, options ...tea.ProgramOption) (*tea.Program, <-chan interactiveLogResult, context.Context) {
+func startInteractiveLog(t *testing.T, store snapshotStore, options ...tea.ProgramOption) (*tea.Program, <-chan interactiveLogResult, context.Context) {
 	t.Helper()
-	open := func(*charmlog.Logger) (versionStore, func(), error) {
+	open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 		return store, func() {}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -849,7 +849,7 @@ func waitForInteractiveLog(t *testing.T, done <-chan interactiveLogResult, ctx c
 }
 
 type blockedHeadStore struct {
-	*fakeVersionStore
+	*fakeSnapshotStore
 	started chan context.Context
 	release chan struct{}
 }
@@ -873,9 +873,9 @@ func TestInteractiveLogQuitCancelsBlockedHeadMutation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &blockedHeadStore{
-				fakeVersionStore: &fakeVersionStore{head: headTag, versions: testVersions()},
-				started:          make(chan context.Context, 1),
-				release:          make(chan struct{}),
+				fakeSnapshotStore: &fakeSnapshotStore{head: headTag, versionTags: testVersionTags()},
+				started:           make(chan context.Context, 1),
+				release:           make(chan struct{}),
 			}
 			defer close(store.release)
 
@@ -900,9 +900,9 @@ func TestInteractiveLogQuitCancelsBlockedHeadMutation(t *testing.T) {
 
 func TestNarrowWindowSizeMsgSwitchesToPlainFallback(t *testing.T) {
 	m := Model{
-		fileName:    fileName,
-		headVersion: headTag,
-		versions:    testVersions(),
+		fileName:       fileName,
+		headVersionTag: headTag,
+		versionTags:    testVersionTags(),
 	}
 	m.table = m.refreshTableModel()
 

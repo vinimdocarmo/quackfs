@@ -48,7 +48,7 @@ func TestIsValidDatabaseFilename(t *testing.T) {
 	}
 }
 
-func TestCloneTargetCompanionWALAndLegacyFUSENames(t *testing.T) {
+func TestCloneTargetWALFileAndLegacyFUSENames(t *testing.T) {
 	const target = " leading.duckdb"
 	assert.True(t, storage.IsValidDatabaseFilename(target))
 

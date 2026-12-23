@@ -12,11 +12,9 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
-// TestFUSEHeadReadUsesOneSnapshot drives the pin/publication race through a
-// real FUSE mount: a user process reads a mounted Database File while a
-// publication commits and the file is pinned. The read must resolve the Head
-// and Visible Chunks in one snapshot, returning the pinned view instead of
-// bytes from the publication that landed in between.
+// TestFUSEHeadReadUsesOneSnapshot reads a mounted Database File while a
+// Checkpoint and a Head update race with the read. The Head lookup and Visible
+// Chunks query must use the same PostgreSQL snapshot.
 func TestFUSEHeadReadUsesOneSnapshot(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
@@ -40,7 +38,7 @@ func TestFUSEHeadReadUsesOneSnapshot(t *testing.T) {
 	const name = "fuse_read_snapshot.duckdb"
 	path := filepath.Join(mountDir, name)
 
-	_, err := writer.InsertFile(ctx, name)
+	_, err := writer.InsertDatabaseFile(ctx, name)
 	require.NoError(t, err)
 	require.NoError(t, writer.WriteFile(ctx, name, []byte("AAAAAAAA"), 0))
 	require.NoError(t, writer.Checkpoint(ctx, name, "v1"))
@@ -57,19 +55,19 @@ func TestFUSEHeadReadUsesOneSnapshot(t *testing.T) {
 	require.Equal(t, "AAAAAAAA", string(control), "pre-race read must return v1's bytes")
 
 	writerProxy.SetHolds(map[string]time.Duration{"InsertChunk": 750 * time.Millisecond})
-	mountProxy.SetHolds(map[string]time.Duration{"GetOverlappingChunksWithVersion": 2 * time.Second})
+	mountProxy.SetHolds(map[string]time.Duration{"GetCommittedChunksInRange": 2 * time.Second})
 
 	buf := make([]byte, 8)
 	var (
-		readN   int
-		readErr error
-		pubErr  error
-		wg      sync.WaitGroup
+		readN         int
+		readErr       error
+		checkpointErr error
+		wg            sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		pubErr = writer.Checkpoint(ctx, name, "v2")
+		checkpointErr = writer.Checkpoint(ctx, name, "v2")
 	}()
 	go func() {
 		defer wg.Done()
@@ -77,18 +75,18 @@ func TestFUSEHeadReadUsesOneSnapshot(t *testing.T) {
 	}()
 
 	require.NoError(t, writerProxy.WaitForHold("InsertChunk", 10*time.Second),
-		"writer never reached the publication's chunk insert")
-	require.NoError(t, mountProxy.WaitForHold("GetOverlappingChunksWithVersion", 10*time.Second),
+		"writer never reached the Snapshot Commit's chunk insert")
+	require.NoError(t, mountProxy.WaitForHold("GetCommittedChunksInRange", 10*time.Second),
 		"mounted read never reached its Visible Chunks query")
 
 	require.NoError(t, pinner.SetHead(ctx, name, "v1"))
 	require.NoError(t, quackfstest.WaitForDone(ctx, &wg))
 
-	require.NoError(t, pubErr)
+	require.NoError(t, checkpointErr)
 	require.NoError(t, readErr)
 	require.Equal(t, 8, readN)
 	require.Equal(t, "AAAAAAAA", string(buf[:readN]),
-		"mounted read must not return bytes from a post-pin publication")
+		"mounted read must not return bytes committed after its Head lookup")
 
 	fresh := make([]byte, 8)
 	n, err = file.ReadAt(fresh, 0)

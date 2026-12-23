@@ -44,7 +44,7 @@ db.init:
 		echo "Database quackfs already exists"; \
 	fi
 
-	@psql -h localhost -p 5432 -U postgres -d quackfs -f ./db/schema.sql;
+	@psql -h localhost -p 5432 -U postgres -d quackfs -v ON_ERROR_STOP=1 --single-transaction -f ./db/schema.sql;
 
 db.test.init:
 	@echo "Setting up PostgreSQL test database if not already running"
@@ -58,7 +58,7 @@ db.test.init:
 		echo "Database quackfs_test already exists"; \
 	fi
 
-	@psql -h localhost -p 5432 -U postgres -d quackfs_test -f ./db/schema.sql;
+	@psql -h localhost -p 5432 -U postgres -d quackfs_test -v ON_ERROR_STOP=1 --single-transaction -f ./db/schema.sql;
 
 db.drop:
 	@echo "Cleaning PostgreSQL database"

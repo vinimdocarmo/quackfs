@@ -22,33 +22,33 @@ import (
 )
 
 const (
-	versionColumnWidth   = 36
-	timestampColumnWidth = 30
-	headColumnWidth      = 5
-	cellPaddingLeft      = 1
-	cellPaddingRight     = 1
+	versionTagColumnWidth = 36
+	timestampColumnWidth  = 30
+	headColumnWidth       = 5
+	cellPaddingLeft       = 1
+	cellPaddingRight      = 1
 
-	versionColumnHeader   = "VERSION"
-	timestampColumnHeader = "TIMESTAMP"
-	headColumnHeader      = "HEAD"
-	plainColumnGap        = 1
+	versionTagColumnHeader = "VERSION TAG"
+	timestampColumnHeader  = "TIMESTAMP"
+	headColumnHeader       = "HEAD"
+	plainColumnGap         = 1
 )
 
-var errTerminalTooNarrow = errors.New("terminal is too narrow to display full version tags")
+var errTerminalTooNarrow = errors.New("terminal is too narrow to display full Version Tags")
 
 type headMutationError struct{ error }
 
 func (e headMutationError) Unwrap() error { return e.error }
 
-// versionStore is the subset of storage.Manager used by the op commands.
-type versionStore interface {
-	GetVersionHistory(ctx context.Context, filename string) ([]sqlc.Version, string, error)
-	SetHead(ctx context.Context, filename string, version string) error
+// snapshotStore is the subset of storage.Manager used by the op commands.
+type snapshotStore interface {
+	GetSnapshotHistory(ctx context.Context, filename string) ([]sqlc.VersionTag, string, error)
+	SetHead(ctx context.Context, filename string, versionTag string) error
 	DeleteHead(ctx context.Context, filename string) error
-	Clone(ctx context.Context, source, target, version string) error
+	Clone(ctx context.Context, source, target, versionTag string) error
 }
 
-type storageOpener func(*log.Logger) (versionStore, func(), error)
+type storageOpener func(*log.Logger) (snapshotStore, func(), error)
 
 func main() {
 	// Initialize logger first thing
@@ -94,9 +94,9 @@ func run(args []string, stdout, stderr io.Writer, interactive bool, terminalWidt
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: op <command> [options]")
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  log        - List all versions for a specific file and indicate head pointer")
-	fmt.Fprintln(w, "  clone      - Create a new file sharing committed layers up to a version")
-	fmt.Fprintln(w, "  head       - Set or clear a file's head pointer for time travel")
+	fmt.Fprintln(w, "  log        - List all Snapshots for a specific Database File and indicate its Head")
+	fmt.Fprintln(w, "  clone      - Create a new Database File sharing committed Snapshot Layers up to a Snapshot")
+	fmt.Fprintln(w, "  head       - Set or clear a Database File's Head for time travel")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "For detailed command usage:")
 	fmt.Fprintln(w, "  op log -h")
@@ -104,10 +104,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  op head -h")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
-	fmt.Fprintln(w, "  op log -file myfile.txt")
-	fmt.Fprintln(w, "  op log -file myfile.txt -plain")
-	fmt.Fprintln(w, "  op clone -source source.duckdb -target clone.duckdb -version v1")
-	fmt.Fprintln(w, "  op head set -file db.duckdb -version v1")
+	fmt.Fprintln(w, "  op log -file db.duckdb")
+	fmt.Fprintln(w, "  op log -file db.duckdb -plain")
+	fmt.Fprintln(w, "  op clone -source source.duckdb -target clone.duckdb -version-tag v1")
+	fmt.Fprintln(w, "  op head set -file db.duckdb -version-tag v1")
 	fmt.Fprintln(w, "  op head clear -file db.duckdb")
 }
 
@@ -115,8 +115,8 @@ func newLogFlagSet() (*flag.FlagSet, *string, *bool) {
 	logCmd := flag.NewFlagSet("log", flag.ContinueOnError)
 	logCmd.SetOutput(io.Discard)
 	logCmd.Usage = func() {}
-	fileName := logCmd.String("file", "", "Target file to show version history for")
-	plain := logCmd.Bool("plain", false, "Print version history as plain text without the interactive UI")
+	fileName := logCmd.String("file", "", "Target Database File to show Snapshot history for")
+	plain := logCmd.Bool("plain", false, "Print Snapshot history as plain text without the interactive UI")
 	return logCmd, fileName, plain
 }
 
@@ -162,13 +162,13 @@ func newCloneFlagSet() (*flag.FlagSet, *string, *string, *string) {
 	cloneCmd.Usage = func() {}
 	source := cloneCmd.String("source", "", "Source file to clone from")
 	target := cloneCmd.String("target", "", "New target file to create")
-	version := cloneCmd.String("version", "", "Version tag to clone up to")
-	return cloneCmd, source, target, version
+	versionTag := cloneCmd.String("version-tag", "", "Version Tag to clone up to")
+	return cloneCmd, source, target, versionTag
 }
 
 func printCloneUsage(w io.Writer) {
 	cloneCmd, _, _, _ := newCloneFlagSet()
-	fmt.Fprintln(w, "Usage: op clone -source <file> -target <file> -version <tag>")
+	fmt.Fprintln(w, "Usage: op clone -source <file> -target <file> -version-tag <tag>")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Options:")
 	cloneCmd.SetOutput(w)
@@ -193,7 +193,7 @@ func validateCloneArgs(args []string) error {
 			continue
 		}
 		switch name {
-		case "source", "target", "version":
+		case "source", "target", "version-tag":
 			if i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
 				value := args[i+1]
 				return fmt.Errorf("flag -%s requires a value, got flag %q; use -%s=%s for values starting with '-'", name, value, name, value)
@@ -205,7 +205,7 @@ func validateCloneArgs(args []string) error {
 }
 
 func runClone(args []string, stdout, stderr io.Writer, log *log.Logger, open storageOpener) int {
-	cloneCmd, source, target, version := newCloneFlagSet()
+	cloneCmd, source, target, versionTag := newCloneFlagSet()
 
 	if err := validateCloneArgs(args); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n\n", err)
@@ -229,7 +229,7 @@ func runClone(args []string, stdout, stderr io.Writer, log *log.Logger, open sto
 	}{
 		{"source", *source},
 		{"target", *target},
-		{"version", *version},
+		{"version-tag", *versionTag},
 	} {
 		if required.value == "" {
 			fmt.Fprintf(stderr, "Error: Missing required flag: -%s\n", required.name)
@@ -257,20 +257,20 @@ func runClone(args []string, stdout, stderr io.Writer, log *log.Logger, open sto
 	}
 	defer cleanup()
 
-	if err := sm.Clone(context.Background(), *source, *target, *version); err != nil {
+	if err := sm.Clone(context.Background(), *source, *target, *versionTag); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "Cloned %s at version %s to %s\n", *source, *version, *target)
+	fmt.Fprintf(stdout, "Cloned %s at Version Tag %s to %s\n", *source, *versionTag, *target)
 	return 0
 }
 
 func printHeadUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: op head <action> [options]")
 	fmt.Fprintln(w, "Actions:")
-	fmt.Fprintln(w, "  set        - Point a file at a specific version for time travel")
-	fmt.Fprintln(w, "  clear      - Remove a file's head pointer, returning it to the latest version")
+	fmt.Fprintln(w, "  set        - Pin a Database File to a specific Snapshot for time travel")
+	fmt.Fprintln(w, "  clear      - Remove a Database File's Head and re-enable writes")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "For detailed action usage:")
 	fmt.Fprintln(w, "  op head set -h")
@@ -323,10 +323,10 @@ func runHeadAction(action string, args []string, stdout, stderr io.Writer, log *
 	cmd.Usage = func() {}
 	fileName := cmd.String("file", "", "Target file")
 	usage := "Usage: op head " + action + " -file <filename>"
-	var version string
+	var versionTag string
 	if action == "set" {
-		cmd.StringVar(&version, "version", "", "Version tag to set as head")
-		usage += " -version <tag>"
+		cmd.StringVar(&versionTag, "version-tag", "", "Version Tag to set as Head")
+		usage += " -version-tag <tag>"
 	}
 	printUsage := func(w io.Writer) {
 		fmt.Fprintln(w, usage)
@@ -356,8 +356,8 @@ func runHeadAction(action string, args []string, stdout, stderr io.Writer, log *
 		printUsage(stderr)
 		return 1
 	}
-	if action == "set" && version == "" {
-		fmt.Fprintln(stderr, "Error: Missing required flag: -version")
+	if action == "set" && versionTag == "" {
+		fmt.Fprintln(stderr, "Error: Missing required flag: -version-tag")
 		printUsage(stderr)
 		return 1
 	}
@@ -377,7 +377,7 @@ func runHeadAction(action string, args []string, stdout, stderr io.Writer, log *
 
 	ctx := context.Background()
 	if action == "set" {
-		err = sm.SetHead(ctx, *fileName, version)
+		err = sm.SetHead(ctx, *fileName, versionTag)
 	} else {
 		err = sm.DeleteHead(ctx, *fileName)
 	}
@@ -387,9 +387,9 @@ func runHeadAction(action string, args []string, stdout, stderr io.Writer, log *
 	}
 
 	if action == "set" {
-		fmt.Fprintf(stdout, "Set head for %s to version %s\n", *fileName, version)
+		fmt.Fprintf(stdout, "Set Head for %s to the Snapshot at Version Tag %s\n", *fileName, versionTag)
 	} else {
-		fmt.Fprintf(stdout, "Cleared head for %s\n", *fileName)
+		fmt.Fprintf(stdout, "Cleared Head for %s\n", *fileName)
 	}
 	return 0
 }
@@ -438,23 +438,23 @@ func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalW
 
 	ctx := context.Background()
 
-	versions, headVersion, err := sm.GetVersionHistory(ctx, *fileName)
+	versionTags, headVersionTag, err := sm.GetSnapshotHistory(ctx, *fileName)
 	if err != nil {
-		log.Error("Failed to get version history", "error", err)
+		log.Error("Failed to get Snapshot history", "error", err)
 		return 1
 	}
 
-	if len(versions) == 0 {
-		fmt.Fprintf(stdout, "No versions found for file: %s\n", *fileName)
+	if len(versionTags) == 0 {
+		fmt.Fprintf(stdout, "No Snapshots found for Database File: %s\n", *fileName)
 		return 0
 	}
 
 	if shouldUsePlainOutput(*plain, interactive, terminalWidth) {
-		printPlainVersions(stdout, *fileName, versions, headVersion)
+		printPlainVersionTags(stdout, *fileName, versionTags, headVersionTag)
 		return 0
 	}
 
-	if err := runBubbleteaUI(versions, headVersion, *fileName, sm, uiOptions...); err != nil {
+	if err := runBubbleteaUI(versionTags, headVersionTag, *fileName, sm, uiOptions...); err != nil {
 		var mutationErr headMutationError
 		if errors.As(err, &mutationErr) {
 			fmt.Fprintf(stderr, "Error: %v\n", mutationErr)
@@ -463,31 +463,31 @@ func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalW
 		if !errors.Is(err, errTerminalTooNarrow) {
 			log.Error("Failed to run interactive UI, falling back to plain output", "error", err)
 		}
-		printPlainVersions(stdout, *fileName, versions, headVersion)
+		printPlainVersionTags(stdout, *fileName, versionTags, headVersionTag)
 	}
 
 	return 0
 }
 
-// printPlainVersions renders version history directly to w without using the
+// printPlainVersions renders Snapshot history directly to w without using the
 // alternate screen, suitable for non-interactive terminals, pipes, and scripts.
-func printPlainVersions(w io.Writer, fileName string, versions []sqlc.Version, headVersion string) {
-	rowWidth := versionColumnWidth + plainColumnGap + timestampColumnWidth + plainColumnGap + len(headColumnHeader)
-	fmt.Fprintf(w, "Version history for file: %s\n", fileName)
-	fmt.Fprintf(w, "%-*s %-*s %s\n", versionColumnWidth, versionColumnHeader, timestampColumnWidth, timestampColumnHeader, headColumnHeader)
+func printPlainVersionTags(w io.Writer, fileName string, versionTags []sqlc.VersionTag, headTag string) {
+	rowWidth := versionTagColumnWidth + plainColumnGap + timestampColumnWidth + plainColumnGap + len(headColumnHeader)
+	fmt.Fprintf(w, "Snapshot history for Database File: %s\n", fileName)
+	fmt.Fprintf(w, "%-*s %-*s %s\n", versionTagColumnWidth, versionTagColumnHeader, timestampColumnWidth, timestampColumnHeader, headColumnHeader)
 	fmt.Fprintln(w, strings.Repeat("-", rowWidth))
-	for _, version := range versions {
+	for _, versionTag := range versionTags {
 		headIndicator := ""
-		if version.Tag == headVersion {
+		if versionTag.Tag == headTag {
 			headIndicator = "<---"
 		}
-		fmt.Fprintf(w, "%-*s %-*s %s\n", versionColumnWidth, version.Tag, timestampColumnWidth, formatTimestamp(version), headIndicator)
+		fmt.Fprintf(w, "%-*s %-*s %s\n", versionTagColumnWidth, versionTag.Tag, timestampColumnWidth, formatTimestamp(versionTag), headIndicator)
 	}
 }
 
-func formatTimestamp(version sqlc.Version) string {
-	if version.CreatedAt.Valid {
-		return version.CreatedAt.Time.Format("2006-01-02 15:04:05.000")
+func formatTimestamp(versionTag sqlc.VersionTag) string {
+	if versionTag.CreatedAt.Valid {
+		return versionTag.CreatedAt.Time.Format("2006-01-02 15:04:05.000")
 	}
 	return "N/A"
 }
@@ -496,9 +496,9 @@ func formatTimestamp(version sqlc.Version) string {
 type Model struct {
 	table                 table.Model
 	fileName              string
-	headVersion           string
-	versions              []sqlc.Version
-	sm                    versionStore
+	headVersionTag        string
+	versionTags           []sqlc.VersionTag
+	sm                    snapshotStore
 	sessionCtx            context.Context
 	headMutationPending   bool
 	lastHeadMutationError error
@@ -507,8 +507,8 @@ type Model struct {
 }
 
 type headMutationResult struct {
-	version string
-	err     error
+	versionTag string
+	err        error
 }
 
 // Init initializes the model
@@ -534,7 +534,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastHeadMutationError = msg.err
 			return m, nil
 		}
-		m.headVersion = msg.version
+		m.headVersionTag = msg.versionTag
 		m.table = m.refreshTableModel()
 		return m, nil
 	case tea.KeyMsg:
@@ -545,19 +545,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.headMutationPending {
 				return m, nil
 			}
-			var version string
+			var versionTag string
 			if key == "enter" {
 				row := m.table.SelectedRow()
 				if len(row) == 0 {
 					return m, nil
 				}
-				version = row[0]
+				versionTag = row[0]
 			}
 			m.headMutationPending = true
 			ctx, store, fileName := m.sessionCtx, m.sm, m.fileName
 			return m, func() tea.Msg {
 				if key == "enter" {
-					return headMutationResult{version: version, err: store.SetHead(ctx, fileName, version)}
+					return headMutationResult{versionTag: versionTag, err: store.SetHead(ctx, fileName, versionTag)}
 				}
 				return headMutationResult{err: store.DeleteHead(ctx, fileName)}
 			}
@@ -581,13 +581,13 @@ func (m Model) View() string {
 		Padding(0, 1).
 		Bold(true).
 		Width(len(m.fileName) + 24).
-		Render(fmt.Sprintf(" Version History for: %s ", m.fileName))
+		Render(fmt.Sprintf(" Snapshot History for: %s ", m.fileName))
 
 	helpText := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#626262")).
-		Render("↑/↓: Navigate • enter: Set as head • d: Delete head • q: Quit")
+		Render("↑/↓: Navigate • enter: Set as Head • d: Delete Head • q: Quit")
 	if m.headMutationPending && !m.quitting {
-		helpText = "Updating head…\n" + helpText
+		helpText = "Updating Head…\n" + helpText
 	}
 	if m.lastHeadMutationError != nil {
 		helpText = fmt.Sprintf("Error: %v\n%s", m.lastHeadMutationError, helpText)
@@ -607,7 +607,7 @@ func (m Model) View() string {
 
 func logTableColumns() []table.Column {
 	return []table.Column{
-		{Title: versionColumnHeader, Width: versionColumnWidth},
+		{Title: versionTagColumnHeader, Width: versionTagColumnWidth},
 		{Title: timestampColumnHeader, Width: timestampColumnWidth},
 		{Title: headColumnHeader, Width: headColumnWidth},
 	}
@@ -628,10 +628,10 @@ func minimumInteractiveWidth() int {
 func (m Model) refreshTableModel() table.Model {
 	columns := logTableColumns()
 
-	rows := make([]table.Row, len(m.versions))
-	for i, v := range m.versions {
+	rows := make([]table.Row, len(m.versionTags))
+	for i, v := range m.versionTags {
 		headIndicator := ""
-		if v.Tag == m.headVersion {
+		if v.Tag == m.headVersionTag {
 			headIndicator = "✓"
 		}
 
@@ -661,10 +661,10 @@ func (m Model) refreshTableModel() table.Model {
 		PaddingRight(cellPaddingRight)
 	t.SetStyles(s)
 
-	// Set the cursor to the head version if it exists
-	if m.headVersion != "" {
-		for i, v := range m.versions {
-			if v.Tag == m.headVersion {
+	// Set the cursor to the Head Snapshot if it exists
+	if m.headVersionTag != "" {
+		for i, v := range m.versionTags {
+			if v.Tag == m.headVersionTag {
 				t.SetCursor(i)
 				break
 			}
@@ -674,15 +674,15 @@ func (m Model) refreshTableModel() table.Model {
 	return t
 }
 
-func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string, sm versionStore, options ...tea.ProgramOption) error {
+func runBubbleteaUI(versionTags []sqlc.VersionTag, headVersionTag string, fileName string, sm snapshotStore, options ...tea.ProgramOption) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m := Model{
-		fileName:    fileName,
-		headVersion: headVersion,
-		versions:    versions,
-		sm:          sm,
-		sessionCtx:  ctx,
+		fileName:       fileName,
+		headVersionTag: headVersionTag,
+		versionTags:    versionTags,
+		sm:             sm,
+		sessionCtx:     ctx,
 	}
 
 	m.table = m.refreshTableModel()
@@ -708,7 +708,7 @@ func runBubbleteaUI(versions []sqlc.Version, headVersion string, fileName string
 // openStorageManager connects to PostgreSQL for command execution. It is only
 // called after command-line validation succeeds. The op tool is metadata-only,
 // so the Manager's object store rejects any data access.
-func openStorageManager(log *log.Logger) (versionStore, func(), error) {
+func openStorageManager(log *log.Logger) (snapshotStore, func(), error) {
 	sm, cleanup, err := wiring.OpenMetadata(log)
 	if err != nil {
 		return nil, func() {}, err

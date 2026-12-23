@@ -23,7 +23,7 @@ func main() {
 	}
 
 	mountpoint := flag.String("mount", "", "Mount point for the FUSE filesystem")
-	walPath := flag.String("wal-path", homeDir, "Path to the WAL file")
+	walPath := flag.String("wal-path", homeDir, "Directory for WAL Files")
 	flag.Parse()
 
 	if *mountpoint == "" {
@@ -55,7 +55,7 @@ Differential Storage System for DuckDB
 	defer c.Close()
 
 	log.Info("FUSE filesystem mounted", "mountpoint", *mountpoint)
-	log.Info("Storing WAL file in", "path", *walPath)
+	log.Info("Storing WAL File in", "path", *walPath)
 
 	// Serve the filesystem. fs.Serve blocks until the filesystem is unmounted.
 	if err := fs.Serve(c, fsx.NewFS(sm, wm, log)); err != nil {

@@ -8,7 +8,7 @@ QuackFS is a FUSE-based filesystem that uses PostgreSQL and S3 as a backend for 
 
 ## Purpose
 
-QuackFS is specialized for DuckDB database files and their associated Write-Ahead Log (WAL) files. It is not intended as a general-purpose filesystem. Checkout the [architecture diagram](./architecture-diagram.jpg) for more details.
+QuackFS is specialized for DuckDB Database Files and their WAL Files. It is not intended as a general-purpose filesystem. Checkout the [architecture diagram](./architecture-diagram.jpg) for more details.
 
 This project was created for learning purposes and to explore the idea of Differential Storage. It was greatly inspired by [this blog post](https://motherduck.com/blog/differential-storage-building-block-for-data-warehouse/) by MotherDuck 🦆. Do check it out to have a better understanding of what I've implemented here.
 
@@ -44,10 +44,27 @@ For simultaneous first builds, run `TMPDIR="$(mktemp -d)" devcontainer up --work
 
 Run the commands below inside the dev container.
 
-To run the QuackFS process (storage backend), you can use the following command:
+Use a fresh PostgreSQL database and an empty WAL directory for this version.
+There is no in-place migration from the earlier schema. New Snapshot Layer
+objects use `snapshot_layers/<reservation-id>`; reads use the exact key stored
+in metadata. Pass `-wal-path <directory>` when starting `quackfs` directly to
+keep WAL Files separate from earlier runs.
+
+To start a disposable development mount, run the following command. It drops
+and reinitializes the default `quackfs` PostgreSQL database. Use it only when
+that database is disposable and your home directory has no old QuackFS WAL Files:
 
 ```bash
 $ make run
+```
+
+If the default database does not exist yet, create it and start with an
+isolated WAL directory:
+
+```bash
+make build db.init localstack.init
+mkdir -p /tmp/fuse
+./quackfs.exe -mount /tmp/fuse -wal-path "$(mktemp -d)"
 ```
 
 In another terminal you can run DuckDB CLI to open/create a database in the FUSE mountpoint (default is `/tmp/fuse`):
@@ -72,40 +89,42 @@ For other commands, check the Makefile.
 
 ### Time Travel
 
-To time travel, you can use the `log` command to see the version history of a file and select a version to time travel to by pressing `Enter` on a version row. Press `d` to clear the head pointer and return to the latest version.
+Use `op log` to see the Snapshot history of a Database File. Press `Enter` on a Version Tag row to pin the Database File to that Snapshot. Press `d` to clear the Head and make the Database File writable again.
 
 ```bash
 $ LOG_LEVEL=error go run cmd/op/main.go log -file db.duckdb
 ```
 
-A new snapshot (version) is created every time you checkpoint a DuckDB database. Try running the following command:
+A DuckDB Checkpoint that commits new contents creates a Snapshot Commit with a generated Version Tag. Try running the following command:
 
 ```bash
 $ duckdb /tmp/fuse/db.duckdb -c "CREATE TABLE test (id INTEGER, data TEXT); INSERT INTO test (id, data) VALUES (1, 'data1'), (2, 'data2'); CHECKPOINT; INSERT INTO test (id, data) VALUES (3, 'data3'), (4, 'data4'); CHECKPOINT;"
 ```
 
-You should now see two versions listed in the logs. Keep in mind that you won't be able to checkpoint new writes to the database while time traveling.
+You should now see two Version Tags listed in the logs. Keep in mind that you won't be able to checkpoint new writes to the database while time traveling.
 
-You can also set or clear the head pointer from scripts, without the interactive UI:
+You can also set or clear the Head from scripts, without the interactive UI:
 
 ```bash
-$ LOG_LEVEL=error go run cmd/op/main.go head set -file db.duckdb -version <tag>
+$ LOG_LEVEL=error go run cmd/op/main.go head set -file db.duckdb -version-tag <tag>
 $ LOG_LEVEL=error go run cmd/op/main.go head clear -file db.duckdb
 ```
 
-Use `op log -file db.duckdb -plain` to list version tags. `head set` pins the mounted file to the selected version and blocks new checkpoints. `head clear` restores the latest writable version.
+Use `op log -file db.duckdb -plain` to list Version Tags. `head set` pins the mounted Database File to the selected Snapshot and blocks new Checkpoints. After `head clear`, the Database File is writable, and reads use the latest Snapshot plus any Active Snapshot Layer.
+
+Scripts using `op clone` or `op head set` must use `-version-tag` in place of `-version`. Plain `op log` output now starts with `Snapshot history for Database File:` and labels the first column `VERSION TAG`.
 
 ### Cloning
 
-You can create a new writable database file from a specific point in time with zero-copy sharing of committed snapshot layers:
+You can create a new writable Database File from a specific point in time with zero-copy sharing of committed Snapshot Layers:
 
 ```bash
-$ LOG_LEVEL=error go run cmd/op/main.go clone -source db.duckdb -target db-clone.duckdb -version <tag>
+$ LOG_LEVEL=error go run cmd/op/main.go clone -source db.duckdb -target db-clone.duckdb -version-tag <tag>
 ```
 
-`-source`, `-target`, and `-version` are all required. The clone shares all committed snapshot layers up to and including the requested version and starts writable with no head set. Uncommitted writes and WAL files are not included. Both the source and clone (and clones of clones) can be written to and checkpointed independently, and `op log` on a clone shows both inherited and post-fork versions.
+`-source`, `-target`, and `-version-tag` are all required. The clone shares all committed Snapshot Layers up to and including the requested Version Tag and starts writable with no Head set. Uncommitted writes and WAL Files are not included. Both the source and clone (and clones of clones) can be written to and checkpointed independently, and `op log` on a clone shows both inherited and post-fork Version Tags.
 
-Clone targets must be non-hidden `.duckdb` filenames without path separators or NUL bytes and at most 251 bytes long, so DuckDB's companion `.wal` file fits within the 255-byte filename limit. Leading spaces in target names are preserved verbatim when passed as a quoted argument. Legacy bare names such as `tmp` and `duckdb` remain readable if they already exist, but cannot be used as clone targets.
+Clone targets must be non-hidden `.duckdb` filenames without path separators or NUL bytes and at most 251 bytes long, so the WAL File DuckDB creates alongside the Database File fits within the 255-byte filename limit. Leading spaces in target names are preserved verbatim when passed as a quoted argument. Legacy bare names such as `tmp` and `duckdb` remain readable if they already exist, but cannot be used as clone targets.
 
 ## Status
 
@@ -113,10 +132,10 @@ This project is currently in development. Some of planned features are:
 
 - [x] Use PostgreSQL for metadata and data persistence
 - [x] Use S3 for data storage instead of Postgres
-- [x] Time travel: be able to query the database from old versions
-- [x] Creating new databases from a specific point in time (sharing data with zero copy)
-- [ ] Merging of snapshot layers
-- [ ] Garbage collection of snapshot layers
+- [x] Time travel: be able to query the database from old Snapshots
+- [x] Creating new Database Files from a specific point in time (sharing data with zero copy)
+- [ ] Merging Snapshot Layers
+- [ ] Garbage Collection of Snapshot Layers
 - [x] Add proper database indexing
 
 ## License

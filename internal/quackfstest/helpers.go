@@ -57,12 +57,12 @@ func setupStorageManager(t *testing.T, connStr string, store ObjectStore) (*stor
 		// always start from a clean database state.
 		tables := []string{
 			"heads",
-			"file_snapshot_layers",
+			"layer_references",
 			"chunks",
 			"snapshot_layers",
-			"versions",
-			"checkpoint_upload_reservations",
-			"files",
+			"version_tags",
+			"reservations",
+			"database_files",
 		}
 		for _, table := range tables {
 			if _, err := db.Exec("DELETE FROM " + table); err != nil {

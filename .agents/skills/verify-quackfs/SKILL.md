@@ -1,6 +1,6 @@
 ---
 name: verify-quackfs
-description: Verify QuackFS through DuckDB on a real FUSE mount and the op CLI. Use for mounted database behavior, version history, time travel, and cloning backed by PostgreSQL and LocalStack in the Dev Container.
+description: Verify QuackFS through DuckDB on a real FUSE mount and the op CLI. Use for mounted Database File behavior, Snapshot history, time travel, and cloning backed by PostgreSQL and LocalStack in the Dev Container.
 ---
 
 # Verify QuackFS
@@ -26,7 +26,7 @@ Run `qfs doctor` before driving a feature and when anything looks off. This read
 
 Choose a recipe from the [feature map](features/README.md) and use the `qfs` function defined above.
 
-- `qfs op log -file db.duckdb -plain` uses the run's `op` binary and backend. Read version UUIDs from this output.
+- `qfs op log -file db.duckdb -plain` uses the run's `op` binary and backend. Read Version Tag values from this output.
 - `qfs duckdb db.duckdb -c 'CHECKPOINT;'` starts DuckDB in the run mount.
 - `qfs capture <feature> <entry> <name> -- '<shell command>'` runs Bash from the repository root with the run's `op` on `PATH`. Use `$QUACKFS_MOUNT_DIR` for mounted files, `$QUACKFS_BUCKET` and `$QUACKFS_LOCALSTACK_CONTAINER` for S3, or `$QUACKFS_DB_NAME` and `$PGPASSWORD` for a read-only database check.
 - `qfs op-tui <feature> <entry> <name> <keys|--plain> <file>` drives `op log` in a real PTY. In the 120-column TUI, send comma-separated `up`, `down`, `enter`, `d`, and `q`. Each action must change the expected screen state; end with `q`. Use `--plain` to check automatic fallback at 60 columns without sending keys.
@@ -36,9 +36,9 @@ Choose a recipe from the [feature map](features/README.md) and use the `qfs` fun
 Artifacts live at `.verify-artifacts/<run-id>/<feature>/<entry>/<name>.txt`. `capture` records the command, separate stdout and stderr, and exit status. `op-tui` records the requested and successfully sent keys, confirmed screen states, and exit status; its adjacent `.raw` file contains the combined terminal stream. Use a new name for each capture, including each retry.
 
 - Drive DuckDB on the FUSE mount and the real `op` CLI. Use read-only backend observations for side effects; use mocks only at existing external-system boundaries.
-- Capture each action and its resulting state separately. Use a fresh DuckDB process for visible rows and `op log -plain` for committed versions and head markers. WAL rows can be visible even when a checkpoint failed.
-- For explicit checkpoints, use `PRAGMA disable_checkpoint_on_shutdown;` before writes to avoid an extra shutdown checkpoint. Check the version history when the number of commits matters.
-- Preserve the output and status of failed paths. Check what actually changed, including WAL files, versions, or objects. Report any unmet precondition and the attempted action.
+- Capture each action and its resulting state separately. Use a fresh DuckDB process for visible rows and `op log -plain` for committed Snapshots and Head markers. WAL rows can be visible even when a checkpoint failed.
+- For explicit checkpoints, use `PRAGMA disable_checkpoint_on_shutdown;` before writes to avoid an extra shutdown checkpoint. Check the Snapshot history when the number of commits matters.
+- Preserve the output and status of failed paths. Check what actually changed, including WAL Files, Snapshots, or objects. Report any unmet precondition and the attempted action.
 
 ## Cleanup
 

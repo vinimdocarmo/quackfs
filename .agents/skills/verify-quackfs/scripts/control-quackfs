@@ -185,7 +185,7 @@ cmd_launch() {
   write_state
 
   # Launch quackfs detached. HOME is private to the run, so the default WAL
-  # path (os.UserHomeDir()) keeps WAL files isolated without -wal-path.
+  # path (os.UserHomeDir()) keeps WAL Files isolated without -wal-path.
   (
     export_backend_env
     export HOME="$WAL_HOME"
@@ -320,11 +320,29 @@ cmd_doctor() {
     tables="$(pg -d "$DB_NAME" -Atc \
       "SELECT count(*) FROM information_schema.tables
        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-         AND table_name IN ('files', 'versions', 'snapshot_layers', 'file_snapshot_layers',
-                            'chunks', 'heads', 'checkpoint_upload_reservations');" \
+         AND table_name IN ('database_files', 'version_tags', 'snapshot_layers', 'layer_references',
+                            'chunks', 'heads', 'reservations');" \
       2>/dev/null)" || true
   fi
-  report "$([ "$tables" = "7" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 7 required tables, including checkpoint_upload_reservations"
+  report "$([ "$tables" = "7" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 7 required tables, including reservations"
+
+  local columns=""
+  if [ -n "$DB_NAME" ]; then
+    columns="$(pg -d "$DB_NAME" -Atc \
+      "SELECT count(*) FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND (table_name, column_name) IN (
+           ('snapshot_layers', 'version_tag_id'),
+           ('layer_references', 'database_file_id'),
+           ('heads', 'database_file_id'),
+           ('heads', 'version_tag_id'),
+           ('chunks', 'snapshot_layer_range'),
+           ('chunks', 'database_file_range'),
+           ('reservations', 'reservation_id'),
+           ('reservations', 'database_file_id')
+         );" 2>/dev/null)" || true
+  fi
+  report "$([ "$columns" = "8" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the required Snapshot schema columns"
 
   local bucket_ok=0
   if [ -n "$BUCKET" ] && timeout 5 docker exec "$LOCALSTACK_CONTAINER" awslocal s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then

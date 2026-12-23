@@ -40,9 +40,9 @@ func TestWriteBeyondFileSize(t *testing.T) {
 	// Create a test file
 	filename := "test_write_beyond.duckdb"
 	initialContent := []byte("initial")
-	fileID, err := sm.InsertFile(ctx, filename)
+	databaseFileID, err := sm.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
-	require.NotZero(t, fileID)
+	require.NotZero(t, databaseFileID)
 
 	// Write initial content at offset 0
 	err = sm.WriteFile(ctx, filename, initialContent, 0)
@@ -106,9 +106,9 @@ func TestFileEmptyWriteNonZeroOffset(t *testing.T) {
 
 	// Create a test file
 	filename := "test_empty_write.duckdb"
-	fileID, err := sm.InsertFile(ctx, filename)
+	databaseFileID, err := sm.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
-	require.NotZero(t, fileID)
+	require.NotZero(t, databaseFileID)
 
 	// Write empty data at offset 10
 	err = sm.WriteFile(ctx, filename, []byte("hello"), 10)
@@ -129,7 +129,7 @@ func TestDatabaseFileReadErrno(t *testing.T) {
 		want fuse.Errno
 	}{
 		{"missing file", types.ErrNotFound, fuse.ENOENT},
-		{"missing head layer", fmt.Errorf("failed to fetch layer for head version: %w", types.ErrNotFound), fuse.EIO},
+		{"missing Head Snapshot Layer", fmt.Errorf("failed to fetch Snapshot Layer for Head Version Tag: %w", types.ErrNotFound), fuse.EIO},
 	}
 
 	for _, tt := range tests {
@@ -160,7 +160,7 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 			if !t.Run("checkpoint", func(t *testing.T) {
 				ctx := context.Background()
 				if name == "duckdb" {
-					_, err := sm.InsertFile(ctx, "duckdb.wal")
+					_, err := sm.InsertDatabaseFile(ctx, "duckdb.wal")
 					require.NoError(t, err)
 				}
 
@@ -176,25 +176,25 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 				require.NoError(t, err, "Failed to create table: %s", output)
 
 				require.FileExists(t, dbPath+".wal")
-				versions, err := sm.GetFileVersions(ctx, name)
+				versionTags, err := sm.GetVersionTags(ctx, name)
 				require.NoError(t, err)
-				require.Empty(t, versions, "writes should stay unpublished until CHECKPOINT")
+				require.Empty(t, versionTags, "no Snapshot Commit should exist before DuckDB CHECKPOINT")
 
 				output, err = exec.Command("duckdb", dbPath, "-c", "CHECKPOINT;").CombinedOutput()
 				require.NoError(t, err, "Failed to checkpoint: %s", output)
 
 				_, err = os.Stat(dbPath + ".wal")
-				require.ErrorIs(t, err, os.ErrNotExist, "CHECKPOINT should remove the WAL companion")
+				require.ErrorIs(t, err, os.ErrNotExist, "CHECKPOINT should remove the WAL File")
 
 				entries, err := os.ReadDir(mountDir)
 				require.NoError(t, err)
 				for _, entry := range entries {
-					require.NotEqual(t, name+".wal", entry.Name(), "directory should not list a removed WAL companion")
+					require.NotEqual(t, name+".wal", entry.Name(), "directory should not list a removed WAL File")
 				}
 
-				versions, err = sm.GetFileVersions(ctx, name)
+				versionTags, err = sm.GetVersionTags(ctx, name)
 				require.NoError(t, err)
-				require.Len(t, versions, 1, "CHECKPOINT should publish one version")
+				require.Len(t, versionTags, 1, "CHECKPOINT should create one Snapshot Commit")
 				select {
 				case err := <-errChan:
 					require.NoError(t, err, "FUSE server reported an error")
@@ -223,7 +223,7 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 	}
 }
 
-func TestHeadPinHidesWALCompanionAndRejectsWrites(t *testing.T) {
+func TestHeadPinHidesWALFileAndRejectsWrites(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
 	}
@@ -253,12 +253,12 @@ func TestHeadPinHidesWALCompanionAndRejectsWrites(t *testing.T) {
 	}
 
 	runSQL("CREATE TABLE items (id INT); INSERT INTO items VALUES (1); CHECKPOINT;")
-	versions, err := sm.GetFileVersions(ctx, name)
+	versionTags, err := sm.GetVersionTags(ctx, name)
 	require.NoError(t, err)
-	require.Len(t, versions, 1)
+	require.Len(t, versionTags, 1)
 	require.NoFileExists(t, walPath)
 
-	require.NoError(t, headManager.SetHead(ctx, name, versions[0].Tag))
+	require.NoError(t, headManager.SetHead(ctx, name, versionTags[0].Tag))
 	output, _ := exec.Command("duckdb", dbPath, "-c",
 		"PRAGMA disable_checkpoint_on_shutdown; INSERT INTO items VALUES (2);").CombinedOutput()
 	assert.Contains(t, string(output), "Read-only file system")
@@ -271,34 +271,34 @@ func TestHeadPinHidesWALCompanionAndRejectsWrites(t *testing.T) {
 	require.NoError(t, headManager.DeleteHead(ctx, name))
 	runSQL("INSERT INTO items VALUES (3);")
 	readRows("1\n3")
-	companion, err := os.OpenFile(walPath, os.O_RDWR, 0)
+	walHandle, err := os.OpenFile(walPath, os.O_RDWR, 0)
 	require.NoError(t, err)
-	defer companion.Close()
+	defer walHandle.Close()
 	buf := make([]byte, 1)
-	_, err = companion.ReadAt(buf, 0)
+	_, err = walHandle.ReadAt(buf, 0)
 	require.NoError(t, err)
 
-	require.NoError(t, headManager.SetHead(ctx, name, versions[0].Tag))
+	require.NoError(t, headManager.SetHead(ctx, name, versionTags[0].Tag))
 	readRows("1")
 	_, err = os.Stat(walPath)
 	assert.ErrorIs(t, err, os.ErrNotExist)
-	assert.Error(t, os.Remove(walPath), "a pinned WAL Companion must not be removable")
+	assert.Error(t, os.Remove(walPath), "a pinned WAL File must not be removable")
 	entries, err := os.ReadDir(mountDir)
 	require.NoError(t, err)
 	for _, entry := range entries {
 		assert.NotEqual(t, name+".wal", entry.Name())
 	}
-	n, _ := companion.ReadAt(buf, 0)
-	assert.Zero(t, n, "an already open WAL Companion handle must not return bytes while pinned")
-	_, err = companion.WriteAt([]byte{0}, 0)
+	n, _ := walHandle.ReadAt(buf, 0)
+	assert.Zero(t, n, "an already open WAL File handle must not return bytes while pinned")
+	_, err = walHandle.WriteAt([]byte{0}, 0)
 	assert.ErrorIs(t, err, syscall.EROFS)
-	assert.ErrorIs(t, companion.Truncate(0), syscall.EROFS)
+	assert.ErrorIs(t, walHandle.Truncate(0), syscall.EROFS)
 
 	require.NoError(t, headManager.DeleteHead(ctx, name))
 	readRows("1\n3")
 	runSQL("CHECKPOINT;")
 	require.NoFileExists(t, walPath)
-	after, err := sm.GetFileVersions(ctx, name)
+	after, err := sm.GetVersionTags(ctx, name)
 	require.NoError(t, err)
 	require.Len(t, after, 2)
 	readRows("1\n3")
@@ -336,7 +336,7 @@ func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
 		return strings.TrimSpace(string(output))
 	}
 
-	// Create the source database and checkpoint it to produce a committed version.
+	// Create the source database and checkpoint it to produce a committed Snapshot.
 	runDuckDB(sourcePath, `
 		PRAGMA disable_checkpoint_on_shutdown;
 		CREATE TABLE items (id INTEGER, value VARCHAR);
@@ -344,12 +344,12 @@ func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
 		CHECKPOINT;
 	`)
 
-	versions, err := sm.GetFileVersions(ctx, sourceName)
+	versionTags, err := sm.GetVersionTags(ctx, sourceName)
 	require.NoError(t, err)
-	require.NotEmpty(t, versions, "checkpoint should create a committed version")
-	sourceVersion := versions[0].Tag
+	require.NotEmpty(t, versionTags, "checkpoint should create a committed Snapshot")
+	sourceVersionTag := versionTags[0].Tag
 
-	require.NoError(t, sm.Clone(ctx, sourceName, cloneName, sourceVersion))
+	require.NoError(t, sm.Clone(ctx, sourceName, cloneName, sourceVersionTag))
 
 	// Both files accept independent SQL writes and checkpoints over FUSE.
 	runDuckDB(sourcePath, `
@@ -365,22 +365,22 @@ func TestCloneAndIndependentDuckDBWritesEndToEnd(t *testing.T) {
 		CHECKPOINT;
 	`)
 
-	sourceVersionsAfter, err := sm.GetFileVersions(ctx, sourceName)
+	sourceVersionTagsAfter, err := sm.GetVersionTags(ctx, sourceName)
 	require.NoError(t, err)
-	require.Len(t, sourceVersionsAfter, 2, "source should have inherited and post-fork committed versions")
-	require.Equal(t, sourceVersion, sourceVersionsAfter[1].Tag)
-	sourceLatestTag := sourceVersionsAfter[0].Tag
-	require.NotEqual(t, sourceVersion, sourceLatestTag, "source post-fork checkpoint must commit a new version")
+	require.Len(t, sourceVersionTagsAfter, 2, "source should have inherited and post-fork committed Snapshots")
+	require.Equal(t, sourceVersionTag, sourceVersionTagsAfter[1].Tag)
+	sourceLatestTag := sourceVersionTagsAfter[0].Tag
+	require.NotEqual(t, sourceVersionTag, sourceLatestTag, "source post-fork checkpoint must commit a new Snapshot")
 
-	cloneVersionsAfter, err := sm.GetFileVersions(ctx, cloneName)
+	cloneVersionTagsAfter, err := sm.GetVersionTags(ctx, cloneName)
 	require.NoError(t, err)
-	require.Len(t, cloneVersionsAfter, 2, "clone should have inherited and post-fork committed versions")
-	require.Equal(t, sourceVersion, cloneVersionsAfter[1].Tag)
-	cloneLatestTag := cloneVersionsAfter[0].Tag
-	require.NotEqual(t, sourceVersion, cloneLatestTag, "clone post-fork checkpoint must commit a new version")
+	require.Len(t, cloneVersionTagsAfter, 2, "clone should have inherited and post-fork committed Snapshots")
+	require.Equal(t, sourceVersionTag, cloneVersionTagsAfter[1].Tag)
+	cloneLatestTag := cloneVersionTagsAfter[0].Tag
+	require.NotEqual(t, sourceVersionTag, cloneLatestTag, "clone post-fork checkpoint must commit a new Snapshot")
 
 	// Pin both files to their committed post-fork heads so these reads cannot
-	// pass on uncheckpointed active-layer data alone.
+	// pass on uncheckpointed Active Snapshot Layer data alone.
 	require.NoError(t, sm.SetHead(ctx, sourceName, sourceLatestTag))
 	require.NoError(t, sm.SetHead(ctx, cloneName, cloneLatestTag))
 
@@ -440,8 +440,8 @@ func TestCreateWithConcurrentGCDoesNotDeadlock(t *testing.T) {
 
 	for i := range 100 {
 		// Unique per run and iteration: the suite executes with -shuffle on
-		// and -count > 1 in some loops. WAL files are used because the FUSE
-		// layer only supports removal (os.Remove) for WAL files.
+		// and -count > 1 in some loops. WAL Files are used because the FUSE
+		// layer only supports removal (os.Remove) for WAL Files.
 		path := filepath.Join(mountDir,
 			fmt.Sprintf("gc_deadlock_pin_%d_%d.duckdb.wal", time.Now().UnixNano(), i))
 
@@ -592,20 +592,20 @@ func mountFuse(t *testing.T, sm *storage.Manager, walDir string) (string, func()
 	return mountDir, cleanup, errChan
 }
 
-func TestOpenDatabaseFileAndWALCompanionUseDirectIO(t *testing.T) {
+func TestOpenDatabaseFileAndWALFileUseDirectIO(t *testing.T) {
 	log := logger.New(os.Stderr)
 
 	dbFile := &dbFile{name: "test.duckdb", log: log}
 	dbResp := &fuse.OpenResponse{}
 	_, err := dbFile.Open(context.Background(), &fuse.OpenRequest{}, dbResp)
 	require.NoError(t, err)
-	require.NotZero(t, dbResp.Flags&fuse.OpenDirectIO, "database files should bypass the kernel page cache")
+	require.NotZero(t, dbResp.Flags&fuse.OpenDirectIO, "Database Files should bypass the kernel page cache")
 
 	walFile := &walFile{name: "test.duckdb.wal", wm: newFakeWalStore(), log: log}
 	walResp := &fuse.OpenResponse{}
 	_, err = walFile.Open(context.Background(), &fuse.OpenRequest{}, walResp)
 	require.NoError(t, err)
-	require.NotZero(t, walResp.Flags&fuse.OpenDirectIO, "already-open WAL Companion handles must see external Head changes")
+	require.NotZero(t, walResp.Flags&fuse.OpenDirectIO, "already-open WAL File handles must see external Head changes")
 }
 
 func TestFilePollReturnsENOSYS(t *testing.T) {
@@ -670,7 +670,7 @@ func TestWriteToHeadPinnedFileReturnsEROFS(t *testing.T) {
 
 	ctx := context.Background()
 	filename := "head_pinned_write.duckdb"
-	_, err := sm.InsertFile(ctx, filename)
+	_, err := sm.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	require.NoError(t, sm.WriteFile(ctx, filename, []byte("initial"), 0))
 	require.NoError(t, sm.Checkpoint(ctx, filename, "v1"))
@@ -706,7 +706,7 @@ func setupTestEnvironment(t *testing.T) (*storage.Manager, *log.Logger, func()) 
 type fakeFileStore struct {
 	sizes map[string]uint64
 	data  map[string][]byte
-	files []sqlc.File
+	files []sqlc.DatabaseFile
 
 	sizeOfErr error
 	insertErr error
@@ -735,17 +735,17 @@ func (f *fakeFileStore) SizeOf(ctx context.Context, filename string) (uint64, er
 	return size, nil
 }
 
-func (f *fakeFileStore) InsertFile(ctx context.Context, name string) (uint64, error) {
+func (f *fakeFileStore) InsertDatabaseFile(ctx context.Context, name string) (uint64, error) {
 	if f.insertErr != nil {
 		return 0, f.insertErr
 	}
-	file := sqlc.File{ID: uint64(len(f.files) + 1), Name: name}
+	file := sqlc.DatabaseFile{ID: uint64(len(f.files) + 1), Name: name}
 	f.files = append(f.files, file)
 	f.sizes[name] = 0
 	return file.ID, nil
 }
 
-func (f *fakeFileStore) GetAllFiles(ctx context.Context) ([]sqlc.File, error) {
+func (f *fakeFileStore) GetAllDatabaseFiles(ctx context.Context) ([]sqlc.DatabaseFile, error) {
 	if f.getAllErr != nil {
 		return nil, f.getAllErr
 	}
@@ -899,7 +899,7 @@ func TestDBFileWriteReadOnlyErrorReturnsEROFS(t *testing.T) {
 	err := file.Write(context.Background(),
 		&fuse.WriteRequest{Data: []byte("more")}, &fuse.WriteResponse{})
 	require.ErrorIs(t, err, syscall.EROFS,
-		"a write rejected because a head pins the file must surface as a read-only filesystem error")
+		"a write rejected because a Head pins the file must surface as a read-only filesystem error")
 }
 
 func TestDBFileAttrUsesCannedSize(t *testing.T) {
@@ -928,7 +928,7 @@ func TestDBFileAttrUsesCannedSize(t *testing.T) {
 	require.Equal(t, created, attr.Ctime)
 	require.Equal(t, accessed, attr.Atime)
 	require.Equal(t, time.Duration(0), attr.Valid,
-		"database file attrs are not cacheable: another process can switch heads and change the size")
+		"Database File attrs are not cacheable: another process can switch heads and change the size")
 }
 
 func TestDBFileMtimeDuringConcurrentWrites(t *testing.T) {
@@ -937,7 +937,7 @@ func TestDBFileMtimeDuringConcurrentWrites(t *testing.T) {
 
 	ctx := context.Background()
 	const name = "concurrent_mtime.duckdb"
-	_, err := sm.InsertFile(ctx, name)
+	_, err := sm.InsertDatabaseFile(ctx, name)
 	require.NoError(t, err)
 
 	initialMtime := time.Now().Add(-time.Hour)
@@ -1042,7 +1042,7 @@ func TestDirLookupInvalidExtensionReturnsENOENT(t *testing.T) {
 		"looking up a name with an invalid extension must surface as ENOENT")
 }
 
-func TestDirLookupWALCompanionReturnsNode(t *testing.T) {
+func TestDirLookupWALFileReturnsNode(t *testing.T) {
 	wm := newFakeWalStore()
 	const name = "db.duckdb.wal"
 	modTime := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
@@ -1058,7 +1058,7 @@ func TestDirLookupWALCompanionReturnsNode(t *testing.T) {
 	require.Zero(t, resp.EntryValid, "WAL lookup must revalidate after an external Head change")
 
 	file, ok := node.(*walFile)
-	require.True(t, ok, "a WAL Companion name must resolve to a walFile node")
+	require.True(t, ok, "a WAL File name must resolve to a walFile node")
 	require.Equal(t, modTime, file.created, "the node's created time seeds from the WAL mod time")
 	require.Equal(t, modTime, file.modified, "the node's modified time seeds from the WAL mod time")
 

@@ -189,7 +189,7 @@ func TestGetObjectRangeMapping(t *testing.T) {
 			var sawRequest bool
 			store := newTestS3Store(t, func(w http.ResponseWriter, r *http.Request) {
 				sawRequest = true
-				if r.Method != http.MethodGet || r.URL.Path != "/checkpoints/layers/test" {
+				if r.Method != http.MethodGet || r.URL.Path != "/checkpoints/snapshot_layers/test" {
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -210,7 +210,7 @@ func TestGetObjectRangeMapping(t *testing.T) {
 				}
 			})
 
-			data, err := store.GetObject(context.Background(), "layers/test", tt.dataRange)
+			data, err := store.GetObject(context.Background(), "snapshot_layers/test", tt.dataRange)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				require.False(t, sawRequest, "reversed ranges must be rejected before any S3 request")

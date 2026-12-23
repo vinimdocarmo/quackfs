@@ -1,21 +1,21 @@
 -- name: SetHead :exec
-INSERT INTO heads (file_id, version_id)
+INSERT INTO heads (database_file_id, version_tag_id)
 VALUES ($1, $2)
-ON CONFLICT (file_id)
-DO UPDATE SET version_id = $2, created_at = CURRENT_TIMESTAMP;
+ON CONFLICT (database_file_id)
+DO UPDATE SET version_tag_id = $2, created_at = CURRENT_TIMESTAMP;
 
--- name: GetHeadVersion :one
-SELECT v.id as version_id, v.tag as version_tag
+-- name: GetHeadVersionTag :one
+SELECT v.id as version_tag_id, v.tag as tag
 FROM heads h
-JOIN versions v ON h.version_id = v.id
-WHERE h.file_id = $1;
+JOIN version_tags v ON h.version_tag_id = v.id
+WHERE h.database_file_id = $1;
 
 -- name: DeleteHead :exec
 DELETE FROM heads
-WHERE file_id = $1;
+WHERE database_file_id = $1;
 
 -- name: GetAllHeads :many
-SELECT h.file_id, f.name as file_name, v.id as version_id, v.tag as version_tag
+SELECT h.database_file_id, df.name as database_file_name, v.id as version_tag_id, v.tag as tag
 FROM heads h
-JOIN files f ON h.file_id = f.id
-JOIN versions v ON h.version_id = v.id; 
+JOIN database_files df ON h.database_file_id = df.id
+JOIN version_tags v ON h.version_tag_id = v.id;

@@ -7,23 +7,23 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
-// ReadOnlyError reports that an operation was rejected because the file's
-// head pins it to one publication, making the file read-only until the head
-// is removed.
+// ReadOnlyError reports that an operation was rejected because the Database
+// File's Head pins it to one Snapshot, making the file read-only until the
+// Head is removed.
 type ReadOnlyError struct {
 	// Filename is the read-only file, when known.
 	Filename string
-	// Head is the version tag the head points at, when known.
+	// Head is the Version Tag of the Snapshot the Head points at, when known.
 	Head string
 }
 
 // Error implements the error interface.
 func (e *ReadOnlyError) Error() string {
 	if e.Filename != "" {
-		return fmt.Sprintf("%s is in read-only mode because a head is set", e.Filename)
+		return fmt.Sprintf("%s is in read-only mode because a Head is set", e.Filename)
 	}
 	if e.Head != "" {
-		return fmt.Sprintf("file with head %q is in read-only mode because a head is set", e.Head)
+		return fmt.Sprintf("file with Head %q is in read-only mode because a Head is set", e.Head)
 	}
-	return "file is in read-only mode because a head is set"
+	return "file is in read-only mode because a Head is set"
 }

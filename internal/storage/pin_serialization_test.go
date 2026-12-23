@@ -13,7 +13,7 @@ import (
 )
 
 // gatedObjectStore blocks PutObject for gateData until unblock is called,
-// holding the publication transaction open at its upload point.
+// holding the Snapshot Commit transaction open at its upload point.
 type gatedObjectStore struct {
 	*recordingObjectStore
 	gateData    []byte
@@ -44,11 +44,10 @@ func (s *gatedObjectStore) unblock() {
 	s.releaseOnce.Do(func() { close(s.release) })
 }
 
-// TestHeadMutationsSerializeWithPublication mutates the Head while a
-// publication transaction holds the per-file advisory lock. SetHead and
-// DeleteHead must wait for that publication to finish before committing
-// instead of landing between the publication's Head check and its commit.
-func TestHeadMutationsSerializeWithPublication(t *testing.T) {
+// TestHeadMutationsSerializeWithSnapshotCommit mutates the Head while a
+// Snapshot Commit transaction holds the Checkpoint advisory lock. SetHead and
+// DeleteHead must wait for that transaction to finish.
+func TestHeadMutationsSerializeWithSnapshotCommit(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		mutate   func(context.Context, *storage.Manager, string) error
@@ -85,7 +84,7 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 			t.Cleanup(cleanupActor)
 
 			const filename = "head_serialization.duckdb"
-			fileID, err := writer.InsertFile(ctx, filename)
+			databaseFileID, err := writer.InsertDatabaseFile(ctx, filename)
 			require.NoError(t, err)
 			require.NoError(t, writer.WriteFile(ctx, filename, []byte("v1-data"), 0))
 			require.NoError(t, writer.Checkpoint(ctx, filename, "v1"))
@@ -99,7 +98,7 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 			select {
 			case <-store.entered:
 			case <-ctx.Done():
-				t.Fatal("publication never reached its gated upload")
+				t.Fatal("Checkpoint never reached its gated upload")
 			}
 
 			actionDone := make(chan error, 1)
@@ -119,9 +118,9 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 					case <-checkpointDone:
 					case <-time.After(5 * time.Second):
 					}
-					t.Fatalf("%s returned while Checkpoint held the publication advisory lock: %v", tt.name, err)
+					t.Fatalf("%s returned while the Checkpoint advisory lock was held: %v", tt.name, err)
 				case <-ctx.Done():
-					t.Fatalf("waiting for %s to block on the publication lock: %v", tt.name, ctx.Err())
+					t.Fatalf("waiting for %s to block on the Checkpoint advisory lock: %v", tt.name, ctx.Err())
 				default:
 				}
 
@@ -131,12 +130,12 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 						SELECT 1 FROM pg_locks
 						WHERE locktype = 'advisory' AND NOT granted
 							AND ((classid::bigint << 32) | objid::bigint) = $1
-					)`, int64(fileID)).Scan(&waiting))
+					)`, int64(databaseFileID)).Scan(&waiting))
 				if waiting {
 					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("%s never waited for the publication advisory lock", tt.name)
+					t.Fatalf("%s never waited for the Checkpoint advisory lock", tt.name)
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
@@ -164,9 +163,9 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.wantRead, string(data))
 
-			versions, err := writer.GetFileVersions(ctx, filename)
+			versionTags, err := writer.GetVersionTags(ctx, filename)
 			require.NoError(t, err)
-			require.Equal(t, []string{"v2", "v1"}, versionTags(versions))
+			require.Equal(t, []string{"v2", "v1"}, tagValues(versionTags))
 		})
 	}
 }

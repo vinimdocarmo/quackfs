@@ -11,28 +11,28 @@ import (
 )
 
 type Querier interface {
-	AttachLayerToFile(ctx context.Context, arg AttachLayerToFileParams) error
-	CalcFileSize(ctx context.Context, arg CalcFileSizeParams) (int64, error)
-	CopyFileSnapshotLayers(ctx context.Context, arg CopyFileSnapshotLayersParams) error
-	DeleteCheckpointUploadReservation(ctx context.Context, uploadID uuid.UUID) error
-	DeleteHead(ctx context.Context, fileID uint64) error
-	FindCheckpointUploadReservation(ctx context.Context, arg FindCheckpointUploadReservationParams) (uuid.UUID, error)
-	GetAllFiles(ctx context.Context) ([]File, error)
+	AddLayerReference(ctx context.Context, arg AddLayerReferenceParams) error
+	CalcDatabaseFileSize(ctx context.Context, arg CalcDatabaseFileSizeParams) (int64, error)
+	CopyLayerReferences(ctx context.Context, arg CopyLayerReferencesParams) error
+	DeleteHead(ctx context.Context, databaseFileID uint64) error
+	DeleteReservation(ctx context.Context, reservationID uuid.UUID) error
+	FindReservation(ctx context.Context, arg FindReservationParams) (uuid.UUID, error)
+	GetAllDatabaseFiles(ctx context.Context) ([]DatabaseFile, error)
 	GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error)
-	GetFileIDByName(ctx context.Context, name string) (uint64, error)
-	GetFileVersions(ctx context.Context, fileID uint64) ([]Version, error)
-	GetHeadVersion(ctx context.Context, fileID uint64) (GetHeadVersionRow, error)
-	GetLayerIDByFileAndVersionID(ctx context.Context, arg GetLayerIDByFileAndVersionIDParams) (uint64, error)
-	GetLayersByFileID(ctx context.Context, fileID uint64) ([]GetLayersByFileIDRow, error)
+	GetCommittedChunksInRange(ctx context.Context, arg GetCommittedChunksInRangeParams) ([]GetCommittedChunksInRangeRow, error)
+	GetDatabaseFileIDByName(ctx context.Context, name string) (uint64, error)
+	GetHeadVersionTag(ctx context.Context, databaseFileID uint64) (GetHeadVersionTagRow, error)
 	GetObjectKey(ctx context.Context, id uint64) (string, error)
-	GetOverlappingChunksWithVersion(ctx context.Context, arg GetOverlappingChunksWithVersionParams) ([]GetOverlappingChunksWithVersionRow, error)
-	GetVersionIDByFileAndTag(ctx context.Context, arg GetVersionIDByFileAndTagParams) (uint64, error)
+	GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx context.Context, arg GetSnapshotLayerIDByDatabaseFileAndVersionTagIDParams) (uint64, error)
+	GetSnapshotLayersByDatabaseFileID(ctx context.Context, databaseFileID uint64) ([]GetSnapshotLayersByDatabaseFileIDRow, error)
+	GetVersionTagIDByDatabaseFileAndTag(ctx context.Context, arg GetVersionTagIDByDatabaseFileAndTagParams) (uint64, error)
+	GetVersionTagsByDatabaseFileID(ctx context.Context, databaseFileID uint64) ([]VersionTag, error)
 	InsertChunk(ctx context.Context, arg InsertChunkParams) error
-	InsertFile(ctx context.Context, name string) (uint64, error)
-	InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error)
-	InsertVersion(ctx context.Context, tag string) (uint64, error)
-	LockFileForCheckpoint(ctx context.Context, fileid int64) error
-	ReserveCheckpointUpload(ctx context.Context, arg ReserveCheckpointUploadParams) error
+	InsertDatabaseFile(ctx context.Context, name string) (uint64, error)
+	InsertSnapshotLayer(ctx context.Context, arg InsertSnapshotLayerParams) (uint64, error)
+	InsertVersionTag(ctx context.Context, tag string) (uint64, error)
+	LockDatabaseFileForCheckpoint(ctx context.Context, databasefileid int64) error
+	Reserve(ctx context.Context, arg ReserveParams) error
 	SetHead(ctx context.Context, arg SetHeadParams) error
 }
 

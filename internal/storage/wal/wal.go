@@ -20,15 +20,15 @@ type databaseStore interface {
 	WithWritableWAL(ctx context.Context, dbFilename string, mutate func() error) error
 }
 
-// WALManager handles operations for DuckDB WAL (Write-Ahead Log) files.
-// It provides functionality to read, write, and manage WAL files on the filesystem.
+// WALManager handles operations for DuckDB WAL (Write-Ahead Log) Files.
+// It provides functionality to read, write, and manage WAL Files on the filesystem.
 type WALManager struct {
-	walPath string        // Path where WAL files are stored
+	walPath string        // Path where WAL Files are stored
 	log     *log.Logger   // Logger for WAL operations
 	mgr     databaseStore // Storage for the associated Database File
 	mu      sync.RWMutex  // Mutex to protect concurrent operations
 
-	// A nil fingerprint means the companion could not be read after the failed removal.
+	// A nil fingerprint means the WAL File could not be read after the failed removal.
 	failedRemovals map[string]*[sha256.Size]byte
 }
 
@@ -55,12 +55,12 @@ func IsWALFile(filename string) bool {
 	return strings.HasSuffix(filename, ".wal") && IsLegacyDatabaseFile(strings.TrimSuffix(filename, ".wal"))
 }
 
-func (wm *WALManager) GetDBFilename(walFilename string) string {
+func (wm *WALManager) GetDatabaseFilename(walFilename string) string {
 	return strings.TrimSuffix(walFilename, ".wal")
 }
 
 func (wm *WALManager) CheckWritable(ctx context.Context, walFilename string) error {
-	return wm.mgr.CheckWALWritable(ctx, wm.GetDBFilename(walFilename))
+	return wm.mgr.CheckWALWritable(ctx, wm.GetDatabaseFilename(walFilename))
 }
 
 func (wm *WALManager) GetFilePath(filename string) string {
@@ -106,24 +106,24 @@ func (wm *WALManager) Create(ctx context.Context, filename string) error {
 	defer wm.mu.Unlock()
 
 	if !IsWALFile(filename) {
-		return fmt.Errorf("invalid WAL file name: %s", filename)
+		return fmt.Errorf("invalid WAL File name: %s", filename)
 	}
 
 	filePath := wm.GetFilePath(filename)
 
-	return wm.mgr.WithWritableWAL(ctx, wm.GetDBFilename(filename), func() error {
+	return wm.mgr.WithWritableWAL(ctx, wm.GetDatabaseFilename(filename), func() error {
 		dir := filepath.Dir(filePath)
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("failed to create directory for WAL file: %w", err)
+			return fmt.Errorf("failed to create directory for WAL File: %w", err)
 		}
 
 		file, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0644)
 		if err != nil {
-			return fmt.Errorf("failed to create WAL file: %w", err)
+			return fmt.Errorf("failed to create WAL File: %w", err)
 		}
 		defer file.Close()
 
-		wm.log.Debug("Created WAL file", "filename", filename)
+		wm.log.Debug("Created WAL File", "filename", filename)
 		return nil
 	})
 }
@@ -174,7 +174,7 @@ func (wm *WALManager) Read(filename string, offset uint64, size uint64) ([]byte,
 	defer wm.mu.RUnlock()
 
 	if !IsWALFile(filename) {
-		return nil, fmt.Errorf("invalid WAL file name: %s", filename)
+		return nil, fmt.Errorf("invalid WAL File name: %s", filename)
 	}
 
 	filePath := wm.GetFilePath(filename)
@@ -184,7 +184,7 @@ func (wm *WALManager) Read(filename string, offset uint64, size uint64) ([]byte,
 		if os.IsNotExist(err) {
 			return []byte{}, nil
 		}
-		return nil, fmt.Errorf("failed to open WAL file: %w", err)
+		return nil, fmt.Errorf("failed to open WAL File: %w", err)
 	}
 	defer file.Close()
 
@@ -192,44 +192,44 @@ func (wm *WALManager) Read(filename string, offset uint64, size uint64) ([]byte,
 
 	_, err = file.Seek(int64(offset), 0)
 	if err != nil {
-		return nil, fmt.Errorf("failed to seek in WAL file: %w", err)
+		return nil, fmt.Errorf("failed to seek in WAL File: %w", err)
 	}
 
 	n, err := file.Read(data)
 	if err != nil && err.Error() != "EOF" {
-		return nil, fmt.Errorf("failed to read from WAL file: %w", err)
+		return nil, fmt.Errorf("failed to read from WAL File: %w", err)
 	}
 
-	wm.log.Debug("Read from WAL file", "filename", filename, "offset", offset, "bytesRead", n)
+	wm.log.Debug("Read from WAL File", "filename", filename, "offset", offset, "bytesRead", n)
 	return data[:n], nil
 }
 
-// Write writes data to a WAL file at the specified offset
+// Write writes data to a WAL File at the specified offset
 func (wm *WALManager) Write(ctx context.Context, filename string, data []byte, offset uint64) (int, error) {
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
 
 	if !IsWALFile(filename) {
-		return 0, fmt.Errorf("invalid WAL file name: %s", filename)
+		return 0, fmt.Errorf("invalid WAL File name: %s", filename)
 	}
 
 	filePath := wm.GetFilePath(filename)
 
 	var written int
-	err := wm.mgr.WithWritableWAL(ctx, wm.GetDBFilename(filename), func() error {
+	err := wm.mgr.WithWritableWAL(ctx, wm.GetDatabaseFilename(filename), func() error {
 		file, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0644)
 		if err != nil {
-			return fmt.Errorf("failed to open WAL file for writing: %w", err)
+			return fmt.Errorf("failed to open WAL File for writing: %w", err)
 		}
 		defer file.Close()
 
 		if _, err := file.Seek(int64(offset), 0); err != nil {
-			return fmt.Errorf("failed to seek in WAL file: %w", err)
+			return fmt.Errorf("failed to seek in WAL File: %w", err)
 		}
 
 		n, err := file.Write(data)
 		if err != nil {
-			return fmt.Errorf("failed to write to WAL file: %w", err)
+			return fmt.Errorf("failed to write to WAL File: %w", err)
 		}
 		written = n
 		return nil
@@ -238,20 +238,20 @@ func (wm *WALManager) Write(ctx context.Context, filename string, data []byte, o
 		return 0, err
 	}
 
-	wm.log.Debug("Wrote to WAL file", "filename", filename, "offset", offset, "bytesWritten", written)
+	wm.log.Debug("Wrote to WAL File", "filename", filename, "offset", offset, "bytesWritten", written)
 	return written, nil
 }
 
-// Remove removes a WAL file and checkpoints the associated database
+// Remove removes a WAL File and Checkpoints its associated Database File.
 func (wm *WALManager) Remove(ctx context.Context, filename string) error {
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
 
 	if !IsWALFile(filename) {
-		return fmt.Errorf("invalid WAL file name: %s", filename)
+		return fmt.Errorf("invalid WAL File name: %s", filename)
 	}
-	dbFilename := wm.GetDBFilename(filename)
-	if err := wm.mgr.CheckWALWritable(ctx, dbFilename); err != nil {
+	databaseFilename := wm.GetDatabaseFilename(filename)
+	if err := wm.mgr.CheckWALWritable(ctx, databaseFilename); err != nil {
 		return err
 	}
 
@@ -259,35 +259,35 @@ func (wm *WALManager) Remove(ctx context.Context, filename string) error {
 	baseline, retry := wm.failedRemovals[filePath]
 	if retry {
 		if baseline == nil {
-			return fmt.Errorf("cannot retry removal of WAL file %s: contents at first failure are unknown", filename)
+			return fmt.Errorf("cannot retry removal of WAL File %s: contents at first failure are unknown", filename)
 		}
 		current, err := fingerprintWAL(filePath)
 		if err != nil {
-			return fmt.Errorf("cannot read WAL file %s for removal retry: %w", filename, err)
+			return fmt.Errorf("cannot read WAL File %s for removal retry: %w", filename, err)
 		}
 		if *current != *baseline {
-			return fmt.Errorf("cannot retry removal of WAL file %s: contents changed after failed removal", filename)
+			return fmt.Errorf("cannot retry removal of WAL File %s: contents changed after failed removal", filename)
 		}
 	}
 
-	if err := wm.mgr.CheckpointWAL(ctx, dbFilename); err != nil {
+	if err := wm.mgr.CheckpointWAL(ctx, databaseFilename); err != nil {
 		if !retry {
 			wm.recordFailedRemoval(filePath)
 		}
-		wm.log.Error("Failed to checkpoint database", "dbFilename", dbFilename, "error", err)
-		return fmt.Errorf("failed to checkpoint database: %w", err)
+		wm.log.Error("Failed to Checkpoint Database File", "databaseFilename", databaseFilename, "error", err)
+		return fmt.Errorf("failed to Checkpoint Database File: %w", err)
 	}
 
 	if err := os.Remove(filePath); err != nil {
 		if !retry && !os.IsNotExist(err) {
 			wm.recordFailedRemoval(filePath)
 		}
-		wm.log.Error("Failed to delete WAL file", "filename", filename, "error", err)
+		wm.log.Error("Failed to delete WAL File", "filename", filename, "error", err)
 		return err
 	}
 	delete(wm.failedRemovals, filePath)
 
-	wm.log.Info("WAL file removed successfully", "filename", filename)
+	wm.log.Info("WAL File removed successfully", "filename", filename)
 	return nil
 }
 
@@ -319,21 +319,21 @@ func (wm *WALManager) Sync(filename string) error {
 	defer wm.mu.Unlock()
 
 	if !IsWALFile(filename) {
-		return fmt.Errorf("invalid WAL file name: %s", filename)
+		return fmt.Errorf("invalid WAL File name: %s", filename)
 	}
 
 	filePath := wm.GetFilePath(filename)
 
 	file, err := os.OpenFile(filePath, os.O_RDWR, 0644)
 	if err != nil {
-		return fmt.Errorf("failed to open WAL file for syncing: %w", err)
+		return fmt.Errorf("failed to open WAL File for syncing: %w", err)
 	}
 	defer file.Close()
 
 	if err := file.Sync(); err != nil {
-		return fmt.Errorf("failed to sync WAL file: %w", err)
+		return fmt.Errorf("failed to sync WAL File: %w", err)
 	}
 
-	wm.log.Debug("Synced WAL file", "filename", filename)
+	wm.log.Debug("Synced WAL File", "filename", filename)
 	return nil
 }
