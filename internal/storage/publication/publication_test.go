@@ -315,6 +315,33 @@ func TestReconcileConfirmsLostReplyCommit(t *testing.T) {
 	require.Equal(t, 3, layers)
 }
 
+func TestWALPublicationRetryMatchesCandidate(t *testing.T) {
+	db, metaStore := setup(t)
+	store := newMemObjectStore()
+	committer := newFakeCommitter(publication.NewDBCommitter(db))
+	pub := publication.New(committer, metaStore, store, logger.New(os.Stderr))
+	ctx := context.Background()
+	fileID := insertFile(t, db, "wal_candidate_retry.duckdb")
+
+	committer.loseReplyOn = 2
+	_, err := pub.Publish(ctx, candidateFor(fileID, "wal-v1", "first", true))
+	require.ErrorContains(t, err, "commit reply lost")
+
+	confirmed, err := pub.Publish(ctx, candidateFor(fileID, "wal-v1-retry", "first", true))
+	require.NoError(t, err)
+	require.Equal(t, "wal-v1", confirmed.Tag)
+	require.Equal(t, 1, store.objectCount())
+
+	committer.loseReplyOn = 4
+	_, err = pub.Publish(ctx, candidateFor(fileID, "wal-v2", "second", true))
+	require.ErrorContains(t, err, "commit reply lost")
+
+	published, err := pub.Publish(ctx, candidateFor(fileID, "wal-v3", "third", true))
+	require.NoError(t, err)
+	require.Equal(t, "wal-v3", published.Tag)
+	require.Equal(t, 3, store.objectCount())
+}
+
 // TestPublishAfterReconciledUncertainCommitRepublishesUnderNewTag pins the
 // deliberate divergence from the pre-extraction Manager recorded in
 // ADR-0001: once an uncertain commit under one tag is confirmed, a

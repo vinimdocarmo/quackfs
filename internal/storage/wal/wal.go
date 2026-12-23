@@ -2,7 +2,9 @@ package wal
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,8 +14,7 @@ import (
 	"github.com/charmbracelet/log"
 )
 
-// DBCheckpointer is an interface that defines the methods needed by WALManager
-// to checkpoint a database file
+// DBCheckpointer checkpoints the database file associated with a WAL.
 type DBCheckpointer interface {
 	CheckpointWAL(ctx context.Context, filename string) error
 }
@@ -25,6 +26,9 @@ type WALManager struct {
 	log     *log.Logger    // Logger for WAL operations
 	mgr     DBCheckpointer // Reference to the storage manager for checkpointing
 	mu      sync.RWMutex   // Mutex to protect concurrent operations
+
+	// A nil fingerprint means the companion could not be read after the failed removal.
+	failedRemovals map[string]*[sha256.Size]byte
 }
 
 func NewWALManager(walPath string, mgr DBCheckpointer, logger *log.Logger) *WALManager {
@@ -32,9 +36,10 @@ func NewWALManager(walPath string, mgr DBCheckpointer, logger *log.Logger) *WALM
 	walLog.SetPrefix("📝 WAL")
 
 	return &WALManager{
-		walPath: walPath,
-		log:     walLog,
-		mgr:     mgr,
+		walPath:        walPath,
+		log:            walLog,
+		mgr:            mgr,
+		failedRemovals: make(map[string]*[sha256.Size]byte),
 	}
 }
 
@@ -225,20 +230,64 @@ func (wm *WALManager) Remove(ctx context.Context, filename string) error {
 		return fmt.Errorf("invalid WAL file name: %s", filename)
 	}
 
-	dbFilename := wm.GetDBFilename(filename)
+	filePath := wm.GetFilePath(filename)
+	baseline, retry := wm.failedRemovals[filePath]
+	if retry {
+		if baseline == nil {
+			return fmt.Errorf("cannot retry removal of WAL file %s: contents at first failure are unknown", filename)
+		}
+		current, err := fingerprintWAL(filePath)
+		if err != nil {
+			return fmt.Errorf("cannot read WAL file %s for removal retry: %w", filename, err)
+		}
+		if *current != *baseline {
+			return fmt.Errorf("cannot retry removal of WAL file %s: contents changed after failed removal", filename)
+		}
+	}
 
+	dbFilename := wm.GetDBFilename(filename)
 	if err := wm.mgr.CheckpointWAL(ctx, dbFilename); err != nil {
+		if !retry {
+			wm.recordFailedRemoval(filePath)
+		}
 		wm.log.Error("Failed to checkpoint database", "dbFilename", dbFilename, "error", err)
 		return fmt.Errorf("failed to checkpoint database: %w", err)
 	}
 
-	if err := os.Remove(wm.GetFilePath(filename)); err != nil {
+	if err := os.Remove(filePath); err != nil {
+		if !retry && !os.IsNotExist(err) {
+			wm.recordFailedRemoval(filePath)
+		}
 		wm.log.Error("Failed to delete WAL file", "filename", filename, "error", err)
 		return err
 	}
+	delete(wm.failedRemovals, filePath)
 
 	wm.log.Info("WAL file removed successfully", "filename", filename)
 	return nil
+}
+
+// recordFailedRemoval captures the first failure's contents with wm.mu held.
+func (wm *WALManager) recordFailedRemoval(filePath string) {
+	baseline, err := fingerprintWAL(filePath)
+	if !os.IsNotExist(err) {
+		wm.failedRemovals[filePath] = baseline
+	}
+}
+
+func fingerprintWAL(filePath string) (*[sha256.Size]byte, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return nil, err
+	}
+	fingerprint := [sha256.Size]byte(hash.Sum(nil))
+	return &fingerprint, nil
 }
 
 func (wm *WALManager) Sync(filename string) error {
