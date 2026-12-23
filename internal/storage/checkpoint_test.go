@@ -177,8 +177,8 @@ func (t *lostReplyTx) Commit() error {
 	if err := t.Tx.Commit(); err != nil {
 		return err
 	}
-	const firstPublicationCommit = 2
-	if t.commits.Add(1) == firstPublicationCommit {
+	const firstSnapshotCommitTransaction = 2
+	if t.commits.Add(1) == firstSnapshotCommitTransaction {
 		return errors.New("commit reply lost")
 	}
 	return nil
@@ -220,16 +220,16 @@ func TestCheckpointReplayReusesUploadAfterManagerRestart(t *testing.T) {
 	require.Equal(t, "first", string(readFull(t, restarted, filename)))
 }
 
-func TestCheckpointRetryPreservesPublicationOrder(t *testing.T) {
+func TestCheckpointRetryPreservesSnapshotCommitOrder(t *testing.T) {
 	t.Run("different pending writes", func(t *testing.T) {
-		testCheckpointRetryAfterAnotherPublication(t, "other")
+		testCheckpointRetryAfterAnotherSnapshotCommit(t, "other")
 	})
 	t.Run("identical pending writes", func(t *testing.T) {
-		testCheckpointRetryAfterAnotherPublication(t, "first")
+		testCheckpointRetryAfterAnotherSnapshotCommit(t, "first")
 	})
 }
 
-func testCheckpointRetryAfterAnotherPublication(t *testing.T, otherData string) {
+func testCheckpointRetryAfterAnotherSnapshotCommit(t *testing.T, otherData string) {
 	t.Helper()
 	ctx := context.Background()
 	store := newRecordingObjectStore()
@@ -272,7 +272,7 @@ func testCheckpointRetryAfterAnotherPublication(t *testing.T, otherData string) 
 }
 
 // rejectCheckpointCommits installs a Postgres deferred constraint trigger
-// that makes every Checkpoint Publication transaction fail at commit. The
+// that makes every Snapshot Commit transaction fail at commit. The
 // kept multi-manager scenarios go through Manager's external interface, so
 // the database itself is the only injection point for commit failures.
 func rejectCheckpointCommits(t *testing.T) func() {

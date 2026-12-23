@@ -15,8 +15,8 @@ import (
 
 // Chunk holds information about where data was written in a Snapshot Layer.
 type Chunk struct {
-	SnapshotLayerID    uint64    // 0 if Published is false
-	Published          bool      // whether the chunk belongs to a published Snapshot Layer
+	SnapshotLayerID    uint64    // 0 if Committed is false
+	Committed          bool      // whether the chunk belongs to a committed Snapshot Layer
 	SnapshotLayerRange [2]uint64 // Range within a Snapshot Layer as an array of two integers
 	DatabaseFileRange  [2]uint64 // Range within the logical Database File as an array of two integers
 	// Gap is true only for an Active Snapshot Layer chunk holding implicit zero
@@ -26,12 +26,12 @@ type Chunk struct {
 
 // SnapshotLayer represents a Snapshot Layer.
 // When Active is true, it is the current Active Snapshot Layer: held in memory
-// and not yet published. The Active Snapshot Layer is where written data
+// and not yet committed. The Active Snapshot Layer is where written data
 // accumulates.
 //
 // On DuckDB CHECKPOINT, the WAL File is removed, which triggers a
 // Manager.CheckpointWAL() call. The Active Snapshot Layer, its data and chunks
-// are published as an immutable Snapshot Layer. A new empty Active Snapshot
+// are committed as an immutable Snapshot Layer. A new empty Active Snapshot
 // Layer then starts, and the cycle continues.
 //
 // Data is always written in an append-only fashion; the writes and their
@@ -255,7 +255,7 @@ func (ms *MetadataStore) GetObjectKey(ctx context.Context, snapshotLayerID uint6
 }
 
 // GetSnapshotLayerIDByDatabaseFileAndVersionTagID resolves the Snapshot Layer associated
-// with a Database File through a Publication without loading its chunks.
+// with a Database File through a Snapshot Commit without loading its chunks.
 func (ms *MetadataStore) GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx context.Context, databaseFileID, versionTagID uint64) (uint64, error) {
 	snapshotLayerID, err := ms.queries.GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx, sqlc.GetSnapshotLayerIDByDatabaseFileAndVersionTagIDParams{
 		DatabaseFileID: databaseFileID,
@@ -297,10 +297,10 @@ func RangesOverlap(range1 [2]uint64, range2 [2]uint64) bool {
 }
 
 // toChunk converts chunk row data into a Chunk.
-func toChunk(snapshotLayerID uint64, snapshotLayerRange types.Range, databaseFileRange types.Range, published bool) Chunk {
+func toChunk(snapshotLayerID uint64, snapshotLayerRange types.Range, databaseFileRange types.Range, committed bool) Chunk {
 	return Chunk{
 		SnapshotLayerID:    snapshotLayerID,
-		Published:          published,
+		Committed:          committed,
 		SnapshotLayerRange: [2]uint64(snapshotLayerRange),
 		DatabaseFileRange:  [2]uint64(databaseFileRange),
 	}

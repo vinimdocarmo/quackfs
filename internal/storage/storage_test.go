@@ -97,9 +97,9 @@ func TestReadFromActiveSnapshotLayer(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, input1, 0)
 	require.NoError(t, err, "Write error")
 
-	// Publish the Active Snapshot Layer
+	// Commit the Active Snapshot Layer.
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to publish Snapshot Layer")
+	require.NoError(t, err, "failed to commit Snapshot Layer")
 
 	// Write more data
 	input2 := []byte(" world")
@@ -187,9 +187,9 @@ func TestStorageManagerPersistence(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, data1, 0)
 	require.NoError(t, err, "Failed to write initial data")
 
-	// Publish the Snapshot Layer to simulate a checkpoint
+	// Commit the Active Snapshot Layer.
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to publish Snapshot Layer")
+	require.NoError(t, err, "failed to commit Snapshot Layer")
 
 	// Write more data to the Active Snapshot Layer
 	data2 := []byte("more data")
@@ -198,7 +198,7 @@ func TestStorageManagerPersistence(t *testing.T) {
 
 	// Checkpoint again to persist the second data
 	err = mgr.Checkpoint(ctx, filename, "v2")
-	require.NoError(t, err, "Failed to publish second Snapshot Layer")
+	require.NoError(t, err, "failed to commit second Snapshot Layer")
 
 	// Verify the data is correct
 	fileSize, err := mgr.SizeOf(ctx, filename)
@@ -234,7 +234,7 @@ func TestStorageManagerPersistence(t *testing.T) {
 
 	// Checkpoint again to persist the third data
 	err = mgr2.Checkpoint(ctx, filename, "v3")
-	require.NoError(t, err, "Failed to publish third Snapshot Layer")
+	require.NoError(t, err, "failed to commit third Snapshot Layer")
 
 	// Create yet another storage manager to verify all three checkpoints persist
 	mgr3, mgr3Cleanup := quackfstest.SetupStorageManager(t)
@@ -271,7 +271,7 @@ func TestFuseScenario(t *testing.T) {
 
 	// Simulate a checkpoint
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to publish Snapshot Layer")
+	require.NoError(t, err, "failed to commit Snapshot Layer")
 
 	// Write more data
 	additionalData := []byte(" - additional data")
@@ -291,7 +291,7 @@ func TestFuseScenario(t *testing.T) {
 
 	// Create checkpoint for additional data
 	err = mgr.Checkpoint(ctx, filename, "v2")
-	require.NoError(t, err, "Failed to publish second Snapshot Layer")
+	require.NoError(t, err, "failed to commit second Snapshot Layer")
 
 	// Create a new storage manager to simulate restarting
 	mgr2, cleanup2 := quackfstest.SetupStorageManager(t)
@@ -382,9 +382,9 @@ func TestCalculateVirtualFileSize(t *testing.T) {
 	expectedSize := uint64(10 + len([]byte("end")))
 	assert.Equal(t, expectedSize, size, "File size should be based on highest offset + data length")
 
-	// Publish the Snapshot Layer and write more data at a higher offset
+	// Commit the Snapshot Layer and write more data at a higher offset.
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to publish Snapshot Layer")
+	require.NoError(t, err, "failed to commit Snapshot Layer")
 
 	// Write at an even higher offset
 	finalData := []byte("final")
@@ -419,7 +419,7 @@ func TestExampleWorkflow(t *testing.T) {
 
 	// Simulate a checkpoint using our test instance.
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to publish Snapshot Layer")
+	require.NoError(t, err, "failed to commit Snapshot Layer")
 
 	// Write additional data.
 	data2 := []byte("More data after checkpoint.")
@@ -763,7 +763,7 @@ func TestReadFileStartingMidChunk(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, initialData, 0)
 	require.NoError(t, err, "Failed to write initial data")
 
-	// Create a Checkpoint to publish this Snapshot Layer
+	// Commit the Active Snapshot Layer with a Checkpoint.
 	err = mgr.Checkpoint(ctx, filename, "v1")
 	require.NoError(t, err, "Failed to checkpoint")
 

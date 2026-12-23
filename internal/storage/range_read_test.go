@@ -10,7 +10,7 @@ import (
 )
 
 // TestSmallReadOfLargeChunkDownloadsOnlyTheWindow covers Specular finding
-// CR-D-9: a page-sized read of a large published chunk must download and
+// CR-D-9: a page-sized read of a large committed chunk must download and
 // return only the requested window, not the whole chunk.
 func TestSmallReadOfLargeChunkDownloadsOnlyTheWindow(t *testing.T) {
 	store := &countingObjectStore{inner: quackfstest.NewTestObjectStore(t)}

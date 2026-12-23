@@ -8,11 +8,11 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
-// TestPublishedOneByteChunkReadsBack covers Specular finding CR-D-6: a
-// published Snapshot Layer that contains a one-byte chunk must remain
+// TestCommittedOneByteChunkReadsBack covers Specular finding CR-D-6: a
+// committed Snapshot Layer that contains a one-byte chunk must remain
 // readable through the production S3 adapter. getChunkData maps SnapshotLayerRange
 // [X, X+1) to the inclusive object range {X, X}.
-func TestPublishedOneByteChunkReadsBack(t *testing.T) {
+func TestCommittedOneByteChunkReadsBack(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
@@ -30,7 +30,7 @@ func TestPublishedOneByteChunkReadsBack(t *testing.T) {
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 
 	latestV1, err := mgr.ReadFile(ctx, filename, 0, 1)
-	require.NoError(t, err, "latest Snapshot of a published one-byte chunk must be readable")
+	require.NoError(t, err, "the latest Snapshot containing a committed one-byte chunk must be readable")
 	require.Equal(t, []byte{'A'}, latestV1)
 
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("BC"), 1))
@@ -47,13 +47,13 @@ func TestPublishedOneByteChunkReadsBack(t *testing.T) {
 
 	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
 	pinnedV1, err := mgr.ReadFile(ctx, filename, 0, 1)
-	require.NoError(t, err, "time-travel pin at the one-byte chunk's Publication must be readable")
+	require.NoError(t, err, "a Head pinned to the Snapshot containing a one-byte chunk must be readable")
 	require.Equal(t, []byte{'A'}, pinnedV1)
 }
 
-// TestPublishedSparseOneByteGapReadsBack covers the other public path to a
+// TestCommittedSparseOneByteGapReadsBack covers the other public path to a
 // one-byte chunk: a sparse write whose implicit zero-fill is a single byte.
-func TestPublishedSparseOneByteGapReadsBack(t *testing.T) {
+func TestCommittedSparseOneByteGapReadsBack(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
@@ -67,6 +67,6 @@ func TestPublishedSparseOneByteGapReadsBack(t *testing.T) {
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 
 	data, err := mgr.ReadFile(ctx, filename, 0, 2)
-	require.NoError(t, err, "published sparse write with a one-byte zero-fill chunk must be readable")
+	require.NoError(t, err, "committed sparse write with a one-byte zero-fill chunk must be readable")
 	require.Equal(t, []byte{0x00, 'B'}, data)
 }

@@ -95,7 +95,7 @@ Use `op log` to see the Snapshot history of a Database File. Press `Enter` on a 
 $ LOG_LEVEL=error go run cmd/op/main.go log -file db.duckdb
 ```
 
-A DuckDB Checkpoint that publishes new contents creates a Snapshot identified by a generated Version Tag. Try running the following command:
+A DuckDB Checkpoint that commits new contents creates a Snapshot Commit with a generated Version Tag. Try running the following command:
 
 ```bash
 $ duckdb /tmp/fuse/db.duckdb -c "CREATE TABLE test (id INTEGER, data TEXT); INSERT INTO test (id, data) VALUES (1, 'data1'), (2, 'data2'); CHECKPOINT; INSERT INTO test (id, data) VALUES (3, 'data3'), (4, 'data4'); CHECKPOINT;"

@@ -16,7 +16,7 @@ import (
 	"github.com/vinimdocarmo/quackfs/db/sqlc"
 	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/storage/metadata"
-	"github.com/vinimdocarmo/quackfs/internal/storage/publication"
+	"github.com/vinimdocarmo/quackfs/internal/storage/snapshotcommit"
 )
 
 type objectStore interface {
@@ -35,7 +35,7 @@ type Manager struct {
 	activeSnapshotLayers map[uint64]*metadata.SnapshotLayer
 	objectStore          objectStore
 	metaStore            *metadata.MetadataStore
-	publisher            *publication.Publisher
+	snapshotCommitWriter *snapshotcommit.Writer
 }
 
 // NewManager creates (or reloads) a StorageManager using the provided metadataStore.
@@ -52,7 +52,7 @@ func NewManager(db *sql.DB, store objectStore, log *log.Logger) *Manager {
 		activeSnapshotLayers: make(map[uint64]*metadata.SnapshotLayer),
 		objectStore:          store,
 		metaStore:            metaStore,
-		publisher:            publication.New(publication.NewDBCommitter(db), metaStore, store, managerLog),
+		snapshotCommitWriter: snapshotcommit.New(snapshotcommit.NewDBCommitter(db), metaStore, store, managerLog),
 	}
 
 	return sm
@@ -83,12 +83,12 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 		return fmt.Errorf("failed to check Head Version Tag: %w", err)
 	}
 
-	if mgr.publisher.HasUncertainCommit(databaseFileID) {
-		published, err := mgr.publisher.Reconcile(ctx, databaseFileID)
+	if mgr.snapshotCommitWriter.HasUncertainCommit(databaseFileID) {
+		confirmed, err := mgr.snapshotCommitWriter.Reconcile(ctx, databaseFileID)
 		if err != nil {
 			return err
 		}
-		if published != nil {
+		if confirmed != nil {
 			// The Uncertain Commit landed; the stale Active Snapshot Layer must go.
 			delete(mgr.activeSnapshotLayers, databaseFileID)
 		}
@@ -140,7 +140,7 @@ func appendActiveSnapshotChunk(activeSnapshotLayer *metadata.SnapshotLayer, data
 	activeSnapshotLayer.Chunks = append(activeSnapshotLayer.Chunks, metadata.Chunk{
 		SnapshotLayerRange: [2]uint64{snapshotLayerStart, snapshotLayerStart + uint64(len(data))},
 		DatabaseFileRange:  databaseFileRange,
-		Published:          false, // data is in the Active Snapshot Layer, not a published Snapshot Layer
+		Committed:          false, // data is in the Active Snapshot Layer
 		Gap:                gap,
 	})
 	activeSnapshotLayer.Size = snapshotLayerStart + uint64(len(data))
@@ -276,9 +276,9 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 
 		var data []byte
 
-		// This chunk is not in a published Snapshot Layer yet; its bytes are
+		// This chunk is not in a committed Snapshot Layer yet; its bytes are
 		// in the Active Snapshot Layer.
-		if !chunk.Published {
+		if !chunk.Committed {
 			data = activeSnapshotLayer.Data[chunk.SnapshotLayerRange[0]:chunk.SnapshotLayerRange[1]]
 		} else {
 			data, err = mgr.getChunkData(ctx, meta, chunk)
@@ -480,8 +480,8 @@ func (mgr *Manager) calcSizeOf(ctx context.Context, databaseFileID, upToSnapshot
 	return max(highestOffsetCommitted, highestOffsetInActiveSnapshotLayer), nil
 }
 
-// Checkpoint publishes the Active Snapshot Layer as a new Snapshot. After
-// Reconciliation confirms an earlier Publication, it can tag the committed
+// Checkpoint creates a Snapshot Commit from the Active Snapshot Layer. After
+// Reconciliation confirms an earlier Snapshot Commit, it can tag the committed
 // contents without new writes.
 func (mgr *Manager) Checkpoint(ctx context.Context, filename string, versionTag string) error {
 	return mgr.checkpoint(ctx, filename, versionTag, false)
@@ -553,7 +553,7 @@ func (mgr *Manager) WithWritableWAL(ctx context.Context, dbFilename string, muta
 
 func lockWALHead(ctx context.Context, tx *sql.Tx, dbFilename string) error {
 	// Lock by name so an orphan WAL File and a later SetHead use the same key.
-	// PostgreSQL's two-integer keys are separate from the publication locks.
+	// PostgreSQL's two-integer keys are separate from the Checkpoint advisory locks.
 	const namespace = 0x57414c // WAL
 	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1::integer, hashtext($2))`, namespace, dbFilename)
 	if err != nil {
@@ -576,8 +576,8 @@ func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWA
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
-	result, err := mgr.publisher.Publish(ctx, mgr.captureCandidate(databaseFileID, filename, tag, fromWAL))
-	if result.Publication != nil || result.CandidateCommitReconciled {
+	result, err := mgr.snapshotCommitWriter.Commit(ctx, mgr.captureCandidate(databaseFileID, filename, tag, fromWAL))
+	if result.SnapshotCommit != nil || result.CandidateCommitReconciled {
 		delete(mgr.activeSnapshotLayers, databaseFileID)
 	}
 	return err
@@ -585,13 +585,13 @@ func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWA
 
 // captureCandidate copies the Database File's Active Snapshot Layer into an
 // immutable Candidate. The caller must hold mgr.mu.
-func (mgr *Manager) captureCandidate(databaseFileID uint64, filename, tag string, fromWAL bool) publication.Candidate {
+func (mgr *Manager) captureCandidate(databaseFileID uint64, filename, tag string, fromWAL bool) snapshotcommit.Candidate {
 	activeSnapshotLayer := mgr.activeSnapshotLayers[databaseFileID]
 	if activeSnapshotLayer == nil {
-		return publication.Candidate{DatabaseFileID: databaseFileID, Filename: filename, Tag: tag, FromWAL: fromWAL}
+		return snapshotcommit.Candidate{DatabaseFileID: databaseFileID, Filename: filename, Tag: tag, FromWAL: fromWAL}
 	}
 
-	return publication.Candidate{
+	return snapshotcommit.Candidate{
 		DatabaseFileID: databaseFileID,
 		Filename:       filename,
 		Tag:            tag,
@@ -638,8 +638,8 @@ func (mgr *Manager) getChunkData(ctx context.Context, meta *metadata.MetadataSto
 	return data, nil
 }
 
-// lockDatabaseFileForHeadUpdate takes the advisory lock that Publication holds
-// from its Head check through commit.
+// lockDatabaseFileForHeadUpdate takes the advisory lock held from a
+// Checkpoint's Head check through its database transaction commit.
 func (mgr *Manager) lockDatabaseFileForHeadUpdate(ctx context.Context, meta *metadata.MetadataStore, filename string) (uint64, error) {
 	databaseFileID, err := meta.GetDatabaseFileIDByName(ctx, filename)
 	if err != nil {

@@ -5,32 +5,32 @@ QuackFS is a FUSE filesystem whose file contents live in object storage, with me
 ## Language
 
 **Active Snapshot Layer**:
-The Snapshot Layer being accumulated in memory for a Database File since its last **Publication**. Writes land here before they are published, and a **Checkpoint** turns it into an immutable **Snapshot Layer**.
+The mutable layer accumulating writes for a **Database File** since its last **Snapshot Commit**.
 _Avoid_: active layer, memtable entry, working set, dirty layer
 
 **Candidate**:
-The immutable contents of an **Active Snapshot Layer** captured for **Publication**.
+The immutable contents of an **Active Snapshot Layer** captured for a **Snapshot Commit**.
 _Avoid_: pending layer, upload payload
 
-**Publication**:
-The committed result of publishing a **Candidate**: its **Version Tag**, **Snapshot Layer**, and, when there are new bytes, its object. Each **Publication** defines a new **Snapshot** and is the unit of durability for a Database File's history.
-_Avoid_: checkpoint result, snapshot commit
+**Snapshot Commit**:
+The durable entry a **Checkpoint** adds to a **Database File**'s history. It defines a **Snapshot** and associates it with a **Version Tag** and a **Snapshot Layer**, even when the file's contents have not changed.
+_Avoid_: publication, checkpoint result
 
 **Snapshot**:
-The logical contents of a Database File through one **Publication**, assembled from its ordered **Snapshot Layers**. A read sees the **Head**'s **Snapshot** when the file has a **Head**; otherwise it sees the latest **Snapshot** plus the **Active Snapshot Layer**.
+The logical contents of a **Database File** through one **Snapshot Commit**, assembled from its ordered **Snapshot Layers**. A read sees the **Head**'s **Snapshot** when the file has a **Head**; otherwise it sees the latest **Snapshot** plus the **Active Snapshot Layer**.
 _Avoid_: version state, view, point-in-time copy
 
 **Checkpoint**:
-The trigger for publishing a Database File's **Active Snapshot Layer** as a new **Snapshot** — by an explicit **Version Tag**, or by DuckDB checkpointing its WAL.
+The operation that attempts a **Snapshot Commit** for a **Database File**, triggered by a request with an explicit **Version Tag** or by DuckDB checkpointing its **WAL File**.
 _Avoid_: flush, save, persist
 
 **Reservation**:
-A claim, recorded in metadata, that a **Candidate** may be uploaded. Enables reuse of an upload after a failed **Publication**.
+A claim that a **Candidate** may be uploaded, allowing a retried **Checkpoint** to reuse the upload.
 _Avoid_: upload lock, lease
 
 **Uncertain Commit**:
-A **Publication** whose commit outcome is unknown — the reply was lost. Resolved by **Reconciliation**.
-_Avoid_: failed commit, pending publication
+An attempt to create a **Snapshot Commit** whose outcome is unknown. Resolved by **Reconciliation**.
+_Avoid_: failed commit
 
 **Reconciliation**:
 Determining whether an **Uncertain Commit** actually landed, and acting on the answer.
@@ -41,11 +41,11 @@ A pointer pinning a Database File to one **Snapshot**, making the file read-only
 _Avoid_: branch, tag pointer
 
 **Version Tag**:
-The name identifying a **Publication**, and therefore the **Snapshot** it defines, for a Database File. A **Checkpoint** can take a caller-supplied name or generate one when DuckDB checkpoints its **WAL File**. Names are scoped to a Database File: unrelated files may reuse the same tag.
+The file-scoped name of a **Snapshot Commit** and the **Snapshot** it defines. A **Checkpoint** accepts a caller-supplied name or generates one when DuckDB checkpoints its **WAL File**.
 _Avoid_: version number, revision
 
 **Snapshot Layer**:
-An immutable layer of a Database File's contents created by one **Publication** and shared by clones through **Layer References**. A **Snapshot** is an ordered sequence of **Snapshot Layers**.
+An immutable layer of a **Database File**'s contents created by one **Snapshot Commit** and shared by clones through **Layer References**.
 _Avoid_: chunk set, file version data, layer
 
 **Layer Reference**:
@@ -73,12 +73,12 @@ The file DuckDB writes alongside a **Database File**, named by appending `.wal` 
 _Avoid_: WAL sidecar, WAL companion, journal
 
 **Merged Base**:
-An immutable object holding the complete bytes of one **Snapshot**, created by merge to serve reads from that **Snapshot** onward. It creates no **Publication** and is not a **Snapshot Layer**.
+An immutable representation of a complete **Snapshot**, created by merge to serve reads from that **Snapshot** onward. It creates no **Snapshot Commit** and is not a **Snapshot Layer**.
 _Avoid_: merged layer, snapshot file, checkpoint object
 
 **Anchor Snapshot**:
-The **Snapshot** a **Merged Base** materializes, identified by that **Snapshot**'s **Publication** rather than by its **Version Tag** text.
-_Avoid_: merge point, anchor publication
+The **Snapshot** a **Merged Base** materializes, identified by its **Snapshot Commit** rather than by its **Version Tag** text.
+_Avoid_: merge point
 
 **Root Set**:
 The committed holds that keep **Snapshot Layers** **Reachable**: **Layer References** of **Live Database Files**, **Heads**, **Reservations**, and **Anchor Snapshots** of existing **Merged Bases**.

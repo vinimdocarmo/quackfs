@@ -13,8 +13,8 @@ import (
 
 // TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite is derived from
 // Specular finding MC-7. Manager A stages an implicit zero-fill gap [0,4)
-// plus an explicit write [4,6). Manager B then writes [0,2) and publishes v1.
-// When A later publishes its stale Active Snapshot Layer as v2, its gap zeros must not
+// plus an explicit write [4,6). Manager B then writes [0,2) and commits v1.
+// When A later commits its stale Active Snapshot Layer as v2, its gap zeros must not
 // overwrite B's committed bytes in the latest Snapshot.
 func TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite(t *testing.T) {
 	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
@@ -60,7 +60,7 @@ func TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite(t *testing.T) {
 }
 
 // TestSparseGapPreservedWithoutCommittedOverlap is the control: a sparse write
-// that does not race a committed write still publishes its zero-filled gap.
+// that does not race a committed write still commits its zero-filled gap.
 func TestSparseGapPreservedWithoutCommittedOverlap(t *testing.T) {
 	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
 	defer cleanupA()
@@ -93,7 +93,7 @@ func TestSparseGapPreservedWithoutCommittedOverlap(t *testing.T) {
 	gap, err := mgrC.ReadFile(ctx, filename, 2, 2)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x00, 0x00}, gap,
-		"control: the gap chunk must be published, not just zero-filled by the reader")
+		"control: the gap chunk must be committed, not just zero-filled by the reader")
 }
 
 // TestStaleSparseGapPartialOverlapLeavesReadableLatestSnapshot covers a partial

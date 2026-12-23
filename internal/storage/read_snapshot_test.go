@@ -12,9 +12,9 @@ import (
 
 // TestReadFileHeadAndVisibleChunksShareSnapshot widens the window between
 // ReadFile resolving the unpinned Head and reading Visible Chunks. While the
-// reader is held on its chunk query, v2 is published and v1 is pinned. The
-// read must use one repeatable-read snapshot, never bytes from the layer
-// published after it resolved its Head.
+// reader is held on its chunk query, v2 is committed and v1 is pinned. The
+// read must use one repeatable-read snapshot, never bytes from a Snapshot
+// Commit that landed after its Head lookup.
 func TestReadFileHeadAndVisibleChunksShareSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -41,15 +41,15 @@ func TestReadFileHeadAndVisibleChunksShareSnapshot(t *testing.T) {
 	readerProxy.SetHolds(map[string]time.Duration{"GetCommittedChunksInRange": 2 * time.Second})
 
 	var (
-		readData []byte
-		readErr  error
-		pubErr   error
-		wg       sync.WaitGroup
+		readData      []byte
+		readErr       error
+		checkpointErr error
+		wg            sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		pubErr = writer.Checkpoint(ctx, filename, "v2")
+		checkpointErr = writer.Checkpoint(ctx, filename, "v2")
 	}()
 	go func() {
 		defer wg.Done()
@@ -57,17 +57,17 @@ func TestReadFileHeadAndVisibleChunksShareSnapshot(t *testing.T) {
 	}()
 
 	require.NoError(t, writerProxy.WaitForHold("InsertChunk", 10*time.Second),
-		"writer never reached the publication's chunk insert")
+		"writer never reached the Snapshot Commit's chunk insert")
 	require.NoError(t, readerProxy.WaitForHold("GetCommittedChunksInRange", 10*time.Second),
 		"reader never reached its Visible Chunks query")
 
 	require.NoError(t, pinner.SetHead(ctx, filename, "v1"))
 	require.NoError(t, quackfstest.WaitForDone(ctx, &wg))
 
-	require.NoError(t, pubErr)
+	require.NoError(t, checkpointErr)
 	require.NoError(t, readErr)
 	require.Equal(t, "AAAA", string(readData),
-		"read must use the snapshot it resolved its Head from, not post-pin publication bytes")
+		"read must use the same PostgreSQL snapshot as its Head lookup")
 
 	fresh, err := pinner.ReadFile(ctx, filename, 0, 16)
 	require.NoError(t, err)

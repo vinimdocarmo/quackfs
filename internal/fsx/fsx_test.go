@@ -178,7 +178,7 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 				require.FileExists(t, dbPath+".wal")
 				versionTags, err := sm.GetVersionTags(ctx, name)
 				require.NoError(t, err)
-				require.Empty(t, versionTags, "writes should stay unpublished until CHECKPOINT")
+				require.Empty(t, versionTags, "no Snapshot Commit should exist before DuckDB CHECKPOINT")
 
 				output, err = exec.Command("duckdb", dbPath, "-c", "CHECKPOINT;").CombinedOutput()
 				require.NoError(t, err, "Failed to checkpoint: %s", output)
@@ -194,7 +194,7 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 
 				versionTags, err = sm.GetVersionTags(ctx, name)
 				require.NoError(t, err)
-				require.Len(t, versionTags, 1, "CHECKPOINT should publish one version")
+				require.Len(t, versionTags, 1, "CHECKPOINT should create one Snapshot Commit")
 				select {
 				case err := <-errChan:
 					require.NoError(t, err, "FUSE server reported an error")

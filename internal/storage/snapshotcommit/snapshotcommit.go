@@ -1,11 +1,11 @@
-// Package publication owns the Checkpoint commit protocol: it turns a
-// Candidate into a Publication by committing Version Tag and Snapshot Layer
-// metadata, along with an object and chunks when the Candidate has data.
+// Package snapshotcommit owns the Checkpoint commit protocol: it turns a
+// Candidate into a Snapshot Commit with a Version Tag and a Snapshot Layer,
+// uploading an object and recording its chunks when the Candidate has data.
 //
-// See docs/adr/0001-publication-module-contract.md for the recorded
+// See docs/adr/0001-snapshot-commit-module-contract.md for the recorded
 // constraints: the module is single-threaded by contract, and the candidate
 // digest is a persisted wire format.
-package publication
+package snapshotcommit
 
 import (
 	"cmp"
@@ -23,7 +23,7 @@ import (
 )
 
 // Candidate is the immutable contents of a Database File's Active Snapshot
-// Layer captured for Publication. The storage Manager captures it under its
+// Layer captured for a Snapshot Commit. The storage Manager captures it under its
 // lock; the Active Snapshot Layer never crosses this seam. Filename is
 // request context carried for error reporting, not Active Snapshot Layer
 // state; it may be empty.
@@ -36,24 +36,24 @@ type Candidate struct {
 	Chunks         []metadata.Chunk
 }
 
-// Publication is the committed result of publishing a Candidate: its
-// Snapshot Layer, Version Tag, and the request identity that produced it.
-type Publication struct {
+// SnapshotCommit identifies a durable history entry by its Snapshot Layer,
+// Version Tag, and request kind.
+type SnapshotCommit struct {
 	SnapshotLayerID uint64
 	VersionTagID    uint64
 	Tag             string
 	FromWAL         bool
 }
 
-// PublishResult reports the Publication that satisfies the current request.
+// CommitResult reports the Snapshot Commit that satisfies the current request.
 // CandidateCommitReconciled reports whether this call confirmed an earlier
 // commit of the same Candidate, even if the current request fails.
-type PublishResult struct {
-	Publication               *Publication
+type CommitResult struct {
+	SnapshotCommit            *SnapshotCommit
 	CandidateCommitReconciled bool
 }
 
-// ObjectStore is the subset of object storage used by the Publisher.
+// ObjectStore is the subset of object storage used by the Writer.
 type ObjectStore interface {
 	// PutObject stores an immutable object or succeeds if it already exists.
 	PutObject(ctx context.Context, key string, data []byte) error
@@ -62,9 +62,9 @@ type ObjectStore interface {
 	GetObject(ctx context.Context, key string, dataRange [2]uint64) ([]byte, error)
 }
 
-// Committer begins the transactions a Publisher runs its protocol in.
+// Committer begins the database transactions used by the Writer.
 type Committer interface {
-	// Begin starts a transaction the publisher runs inside.
+	// Begin starts a database transaction.
 	Begin(ctx context.Context) (Tx, error)
 }
 
@@ -95,7 +95,7 @@ func (c dbCommitter) Begin(ctx context.Context) (Tx, error) {
 	return dbTx{tx: tx}, nil
 }
 
-// dbTx wraps *sql.Tx so fakes can intercept Commit while the publisher can
+// dbTx wraps *sql.Tx so fakes can intercept Commit while the Writer can
 // still reach the concrete transaction for metadata store calls.
 type dbTx struct {
 	tx *sql.Tx
@@ -105,7 +105,8 @@ func (t dbTx) Commit() error   { return t.tx.Commit() }
 func (t dbTx) Rollback() error { return t.tx.Rollback() }
 func (t dbTx) SQLTx() *sql.Tx  { return t.tx }
 
-// request is the publication request identity for reservation and reconciliation.
+// request identifies an attempt to create a Snapshot Commit for Reservation
+// lookup and Reconciliation.
 type request struct {
 	tag     string
 	fromWAL bool
@@ -113,7 +114,7 @@ type request struct {
 }
 
 type uncertainCommit struct {
-	Publication
+	SnapshotCommit
 	digest [sha256.Size]byte
 	chunks []metadata.Chunk
 }
@@ -124,7 +125,7 @@ func (u uncertainCommit) matchesCandidate(digest [sha256.Size]byte, chunks []met
 }
 
 // reservationKey is the reservation key namespace: WAL Checkpoints share the
-// "wal" key; named Publications use "version_tag:"+Version Tag.
+// "wal" key; named Checkpoints use "version_tag:"+Version Tag.
 func (r request) reservationKey() string {
 	if r.fromWAL {
 		return "wal"
@@ -134,31 +135,30 @@ func (r request) reservationKey() string {
 
 // WAL checkpoints generate a fresh tag on each call, so a retry matches by
 // candidate.
-func (r request) matches(confirmed Publication, sameCandidate bool) bool {
+func (r request) matches(confirmed SnapshotCommit, sameCandidate bool) bool {
 	if r.fromWAL {
 		return confirmed.FromWAL && sameCandidate
 	}
 	return r.tag == confirmed.Tag
 }
 
-// Publisher publishes Candidates using the Checkpoint commit protocol.
+// Writer creates Snapshot Commits using the Checkpoint commit protocol.
 // For Candidates with data, it records a Reservation in one transaction, then
-// uploads the object and publishes the metadata in a second transaction.
+// uploads the object and commits the metadata in a second transaction.
 //
-// A Publisher is single-threaded by contract: it takes no locks of its own,
-// and callers must serialize calls to Publish and Reconcile (the storage
+// A Writer is single-threaded by contract: it takes no locks of its own,
+// and callers must serialize calls to Commit and Reconcile (the storage
 // Manager holds its mutex around both). The object store upload happens
-// inside the Publication transaction, under the caller's lock and the
+// inside the Snapshot Commit transaction, under the caller's lock and the
 // Postgres advisory lock, preserving the cross-manager safety argument
 // recorded in ADR-0001.
-type Publisher struct {
+type Writer struct {
 	committer Committer
 	meta      *metadata.MetadataStore
 	objects   ObjectStore
 	log       *log.Logger
 
-	// uncertainCommits records Publications whose commit outcome is unknown
-	// (the reply was lost).
+	// uncertainCommits records attempts whose database commit outcome is unknown.
 	uncertainCommits map[uint64]uncertainCommit
 
 	// A failed request can reconcile and retire the Candidate. The next
@@ -166,17 +166,17 @@ type Publisher struct {
 	tagCommittedOnRetry map[uint64]bool
 }
 
-// New creates a Publisher. See the Publisher documentation for the
+// New creates a Writer. See the Writer documentation for the
 // single-threaded contract callers must uphold.
-func New(committer Committer, metaStore *metadata.MetadataStore, objects ObjectStore, log *log.Logger) *Publisher {
-	pubLog := log.With()
-	pubLog.SetPrefix("📤 publication")
+func New(committer Committer, metaStore *metadata.MetadataStore, objects ObjectStore, log *log.Logger) *Writer {
+	commitLog := log.With()
+	commitLog.SetPrefix("📤 snapshot commit")
 
-	return &Publisher{
+	return &Writer{
 		committer:           committer,
 		meta:                metaStore,
 		objects:             objects,
-		log:                 pubLog,
+		log:                 commitLog,
 		uncertainCommits:    make(map[uint64]uncertainCommit),
 		tagCommittedOnRetry: make(map[uint64]bool),
 	}
@@ -184,61 +184,60 @@ func New(committer Committer, metaStore *metadata.MetadataStore, objects ObjectS
 
 // HasUncertainCommit reports whether databaseFileID has an Uncertain Commit
 // awaiting Reconciliation. It is a cheap in-memory check.
-func (p *Publisher) HasUncertainCommit(databaseFileID uint64) bool {
-	_, ok := p.uncertainCommits[databaseFileID]
+func (w *Writer) HasUncertainCommit(databaseFileID uint64) bool {
+	_, ok := w.uncertainCommits[databaseFileID]
 	return ok
 }
 
-// Publish commits a new Publication with its Version Tag and Snapshot Layer.
+// Commit creates a Snapshot Commit with its Version Tag and Snapshot Layer.
 // With Candidate data, it records a Reservation first and writes the object
-// and chunks in the Publication transaction. If a failed Checkpoint reconciled
+// and chunks in the Snapshot Commit transaction. If a failed Checkpoint reconciled
 // the Candidate, a later named Checkpoint can tag the committed contents
 // without uploading data.
 //
-// Publish reconciles any Uncertain Commit for the file first; if that
-// publication already satisfies this request, it returns the confirmed
-// Publication without publishing again.
+// Commit reconciles any Uncertain Commit for the file first. If that Snapshot
+// Commit already satisfies the request, it returns it without creating another.
 //
-// A nil Publication with a nil error means the checkpoint was a no-op.
-func (p *Publisher) Publish(ctx context.Context, candidate Candidate) (PublishResult, error) {
+// A nil SnapshotCommit with a nil error means the Checkpoint was a no-op.
+func (w *Writer) Commit(ctx context.Context, candidate Candidate) (CommitResult, error) {
 	req := request{tag: candidate.Tag, fromWAL: candidate.FromWAL, digest: candidateDigest(candidate)}
 	var candidateCommitReconciled bool
 	for {
-		retryInNewTransaction, result, err := p.publishTransaction(ctx, candidate, req)
+		retryInNewTransaction, result, err := w.tryCommit(ctx, candidate, req)
 		candidateCommitReconciled = candidateCommitReconciled || result.CandidateCommitReconciled
 		if err != nil || !retryInNewTransaction {
 			result.CandidateCommitReconciled = candidateCommitReconciled
 			if err != nil && candidateCommitReconciled {
-				p.tagCommittedOnRetry[candidate.DatabaseFileID] = true
+				w.tagCommittedOnRetry[candidate.DatabaseFileID] = true
 			}
-			if result.Publication != nil && !candidate.FromWAL {
-				delete(p.tagCommittedOnRetry, candidate.DatabaseFileID)
+			if result.SnapshotCommit != nil && !candidate.FromWAL {
+				delete(w.tagCommittedOnRetry, candidate.DatabaseFileID)
 			}
 			return result, err
 		}
 	}
 }
 
-// publishTransaction reports whether it committed a new Reservation
+// tryCommit reports whether it committed a new Reservation
 // and the caller must retry under a fresh transaction before uploading.
-func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, result PublishResult, err error) {
-	tx, err := p.committer.Begin(ctx)
+func (w *Writer) tryCommit(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, result CommitResult, err error) {
+	tx, err := w.committer.Begin(ctx)
 	if err != nil {
-		p.log.Error("Failed to begin transaction", "error", err)
+		w.log.Error("Failed to begin transaction", "error", err)
 		return false, result, err
 	}
 	defer tx.Rollback()
 
-	meta := p.meta.WithTx(tx.SQLTx())
+	meta := w.meta.WithTx(tx.SQLTx())
 
-	confirmed, err := p.lockAndReconcile(ctx, meta, candidate.DatabaseFileID)
+	confirmed, err := w.lockAndReconcile(ctx, meta, candidate.DatabaseFileID)
 	if err != nil {
 		return false, result, err
 	}
 	if confirmed != nil {
 		result.CandidateCommitReconciled = confirmed.matchesCandidate(req.digest, candidate.Chunks)
-		if req.matches(confirmed.Publication, result.CandidateCommitReconciled) {
-			result.Publication = &confirmed.Publication
+		if req.matches(confirmed.SnapshotCommit, result.CandidateCommitReconciled) {
+			result.SnapshotCommit = &confirmed.SnapshotCommit
 			return false, result, nil
 		}
 	}
@@ -246,11 +245,11 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 	// Check if the Database File has a Head; if so, it is in read-only mode.
 	_, headTag, err := meta.GetHeadVersionTag(ctx, candidate.DatabaseFileID)
 	if err == nil {
-		p.log.Error("Cannot publish file while a Head pins a Snapshot", "filename", candidate.Filename, "databaseFileID", candidate.DatabaseFileID, "tag", headTag)
+		w.log.Error("Cannot checkpoint while a Head pins a Snapshot", "filename", candidate.Filename, "databaseFileID", candidate.DatabaseFileID, "tag", headTag)
 		return false, result, fmt.Errorf("cannot checkpoint file: %w, use DeleteHead first", &types.ReadOnlyError{Filename: candidate.Filename, Head: headTag})
 	}
 	if err != types.ErrNotFound {
-		p.log.Error("Failed to check Head Version Tag", "databaseFileID", candidate.DatabaseFileID, "error", err)
+		w.log.Error("Failed to check Head Version Tag", "databaseFileID", candidate.DatabaseFileID, "error", err)
 		return false, result, fmt.Errorf("failed to check Head Version Tag: %w", err)
 	}
 
@@ -260,17 +259,17 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		if name == "" {
 			name = fmt.Sprintf("file %d", candidate.DatabaseFileID)
 		}
-		p.log.Error("Version Tag already exists for file", "filename", name, "databaseFileID", candidate.DatabaseFileID, "tag", candidate.Tag)
+		w.log.Error("Version Tag already exists for file", "filename", name, "databaseFileID", candidate.DatabaseFileID, "tag", candidate.Tag)
 		return false, result, fmt.Errorf("Version Tag %q already exists for file %s", candidate.Tag, name)
 	}
 	if err != types.ErrNotFound {
-		p.log.Error("Failed to check existing Version Tag", "tag", candidate.Tag, "error", err)
+		w.log.Error("Failed to check existing Version Tag", "tag", candidate.Tag, "error", err)
 		return false, result, fmt.Errorf("failed to check existing Version Tag: %w", err)
 	}
 
 	hasData := len(candidate.Data) != 0
-	if !hasData && (candidate.FromWAL || candidate.Tag == "" || !p.tagCommittedOnRetry[candidate.DatabaseFileID]) {
-		p.log.Warn("No data to publish", "databaseFileID", candidate.DatabaseFileID)
+	if !hasData && (candidate.FromWAL || candidate.Tag == "" || !w.tagCommittedOnRetry[candidate.DatabaseFileID]) {
+		w.log.Warn("No data to commit", "databaseFileID", candidate.DatabaseFileID)
 		return false, result, nil
 	}
 
@@ -300,26 +299,26 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 
 	versionTagID, err := meta.InsertVersionTag(ctx, candidate.Tag)
 	if err != nil {
-		p.log.Error("Failed to insert Version Tag", "tag", candidate.Tag, "error", err)
+		w.log.Error("Failed to insert Version Tag", "tag", candidate.Tag, "error", err)
 		return false, result, fmt.Errorf("failed to insert Version Tag: %w", err)
 	}
 
 	snapshotLayerID, err := meta.InsertSnapshotLayer(ctx, versionTagID, objectKey)
 	if err != nil {
-		p.log.Error("Failed to insert Snapshot Layer", "error", err)
+		w.log.Error("Failed to insert Snapshot Layer", "error", err)
 		return false, result, err
 	}
 
 	if hasData {
-		if err := p.objects.PutObject(ctx, objectKey, candidate.Data); err != nil {
-			p.log.Error("Failed to upload data to object store", "error", err)
+		if err := w.objects.PutObject(ctx, objectKey, candidate.Data); err != nil {
+			w.log.Error("Failed to upload data to object store", "error", err)
 			return false, result, fmt.Errorf("failed to upload data to object store: %w", err)
 		}
 	}
 
 	err = meta.AddLayerReference(ctx, candidate.DatabaseFileID, snapshotLayerID)
 	if err != nil {
-		p.log.Error("Failed to add Layer Reference", "error", err)
+		w.log.Error("Failed to add Layer Reference", "error", err)
 		return false, result, fmt.Errorf("failed to add Layer Reference: %w", err)
 	}
 
@@ -330,7 +329,7 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		}
 		for _, c := range chunks {
 			if err := meta.InsertChunk(ctx, snapshotLayerID, c); err != nil {
-				p.log.Error("Failed to commit Snapshot Layer's chunks", "error", err)
+				w.log.Error("Failed to commit Snapshot Layer's chunks", "error", err)
 				return false, result, fmt.Errorf("failed to commit Snapshot Layer's chunks: %w", err)
 			}
 		}
@@ -340,30 +339,28 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		}
 	}
 
-	published := Publication{SnapshotLayerID: snapshotLayerID, VersionTagID: versionTagID, Tag: req.tag, FromWAL: req.fromWAL}
+	snapshotCommit := SnapshotCommit{SnapshotLayerID: snapshotLayerID, VersionTagID: versionTagID, Tag: req.tag, FromWAL: req.fromWAL}
 	err = tx.Commit()
 	if err != nil {
-		p.uncertainCommits[candidate.DatabaseFileID] = uncertainCommit{
-			Publication: published,
-			digest:      req.digest,
-			chunks:      candidate.Chunks,
+		w.uncertainCommits[candidate.DatabaseFileID] = uncertainCommit{
+			SnapshotCommit: snapshotCommit,
+			digest:         req.digest,
+			chunks:         candidate.Chunks,
 		}
-		p.log.Error("Failed to commit transaction", "error", err)
+		w.log.Error("Failed to commit transaction", "error", err)
 		return false, result, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
-	p.log.Debug("Publication successful", "snapshotLayerID", snapshotLayerID, "objectKey", objectKey)
+	w.log.Debug("Snapshot Commit succeeded", "snapshotLayerID", snapshotLayerID, "objectKey", objectKey)
 
-	result.Publication = &published
+	result.SnapshotCommit = &snapshotCommit
 	return false, result, nil
 }
 
-// Reconcile resolves an Uncertain Commit for databaseFileID: it determines
-// whether the Publication actually landed. It returns the confirmed
-// Publication, or nil if the Uncertain Commit did not land (the caller may
-// republish).
-func (p *Publisher) Reconcile(ctx context.Context, databaseFileID uint64) (*Publication, error) {
-	tx, err := p.committer.Begin(ctx)
+// Reconcile returns the confirmed Snapshot Commit for databaseFileID, or nil
+// if there was no Uncertain Commit or it did not land.
+func (w *Writer) Reconcile(ctx context.Context, databaseFileID uint64) (*SnapshotCommit, error) {
+	tx, err := w.committer.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin checkpoint reconciliation: %w", err)
 	}
@@ -371,44 +368,43 @@ func (p *Publisher) Reconcile(ctx context.Context, databaseFileID uint64) (*Publ
 
 	defer tx.Rollback()
 
-	confirmed, err := p.lockAndReconcile(ctx, p.meta.WithTx(tx.SQLTx()), databaseFileID)
+	confirmed, err := w.lockAndReconcile(ctx, w.meta.WithTx(tx.SQLTx()), databaseFileID)
 	if err != nil || confirmed == nil {
 		return nil, err
 	}
-	return &confirmed.Publication, nil
+	return &confirmed.SnapshotCommit, nil
 }
 
 // lockAndReconcile takes the Database File's advisory lock and resolves any
 // Uncertain Commit for it. It runs inside the caller's transaction (through the
 // WithTx-bound store) and holds the file lock until that transaction ends.
-func (p *Publisher) lockAndReconcile(ctx context.Context, meta *metadata.MetadataStore, databaseFileID uint64) (*uncertainCommit, error) {
+func (w *Writer) lockAndReconcile(ctx context.Context, meta *metadata.MetadataStore, databaseFileID uint64) (*uncertainCommit, error) {
 	if err := meta.LockDatabaseFileForCheckpoint(ctx, databaseFileID); err != nil {
 		return nil, err
 	}
-	uncertain, ok := p.uncertainCommits[databaseFileID]
+	uncertain, ok := w.uncertainCommits[databaseFileID]
 	if !ok {
 		return nil, nil
 	}
 
 	// The Snapshot Layer ID distinguishes our commit from another Manager
-	// publishing the same reserved Candidate after our transaction rolled back.
+	// committing the same reserved Candidate after our transaction rolled back.
 	snapshotLayerID, err := meta.GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx, databaseFileID, uncertain.VersionTagID)
 	if err != nil && err != types.ErrNotFound {
 		return nil, fmt.Errorf("failed to reconcile checkpoint: %w", err)
 	}
 	if snapshotLayerID == uncertain.SnapshotLayerID {
-		delete(p.uncertainCommits, databaseFileID)
+		delete(w.uncertainCommits, databaseFileID)
 		return &uncertain, nil
 	}
-	delete(p.uncertainCommits, databaseFileID)
+	delete(w.uncertainCommits, databaseFileID)
 	return nil, nil
 }
 
 // rebaseGapChunks removes from implicit zero-fill gap chunks any range covered
 // by the Database File's committed chunks. A gap is staged against the EOF
-// observed at write time; committed chunks overlapping it at Publication were therefore
-// written after staging and must win over the stale zeros. Explicit chunks are
-// kept unchanged.
+// observed at write time. Chunks committed over the gap since then win over
+// the stale zeros. Explicit chunks are kept unchanged.
 func rebaseGapChunks(ctx context.Context, meta *metadata.MetadataStore, databaseFileID uint64, chunks []metadata.Chunk) ([]metadata.Chunk, error) {
 	rebased := make([]metadata.Chunk, 0, len(chunks))
 	for _, c := range chunks {
