@@ -44,7 +44,7 @@ func NewWALManager(walPath string, mgr DBCheckpointer, logger *log.Logger) *WALM
 }
 
 func IsWALFile(filename string) bool {
-	return strings.HasSuffix(filename, ".duckdb.wal")
+	return filename == "duckdb.wal" || filename == "tmp.wal" || strings.HasSuffix(filename, ".duckdb.wal")
 }
 
 func (wm *WALManager) GetDBFilename(walFilename string) string {
