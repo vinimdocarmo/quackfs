@@ -132,10 +132,15 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 			defer cleanup()
 
 			if !t.Run("checkpoint", func(t *testing.T) {
+				ctx := context.Background()
+				if name == "duckdb" {
+					_, err := sm.InsertFile(ctx, "duckdb.wal")
+					require.NoError(t, err)
+				}
+
 				mountDir, unmount, _ := mountFuse(t, sm, walDir)
 				defer unmount()
 
-				ctx := context.Background()
 				dbPath := filepath.Join(mountDir, name)
 				output, err := exec.Command("duckdb", dbPath, "-c", `
 					PRAGMA disable_checkpoint_on_shutdown;
@@ -155,6 +160,12 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 				_, err = os.Stat(dbPath + ".wal")
 				require.ErrorIs(t, err, os.ErrNotExist, "CHECKPOINT should remove the WAL companion")
 
+				entries, err := os.ReadDir(mountDir)
+				require.NoError(t, err)
+				for _, entry := range entries {
+					require.NotEqual(t, name+".wal", entry.Name(), "directory should not list a removed WAL companion")
+				}
+
 				versions, err = sm.GetFileVersions(ctx, name)
 				require.NoError(t, err)
 				require.Len(t, versions, 1, "CHECKPOINT should publish one version")
@@ -162,8 +173,9 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 				return
 			}
 
-			restarted, cleanupRestart := quackfstest.SetupStorageManager(t)
-			defer cleanupRestart()
+			db := quackfstest.SetupDB(t)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			restarted := storage.NewManager(db, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
 			mountDir, unmount, _ := mountFuse(t, restarted, walDir)
 			defer unmount()
 
