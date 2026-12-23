@@ -454,7 +454,7 @@ func (f *dbFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.Rea
 	data, err := f.sm.ReadFile(ctx, f.name, uint64(req.Offset), uint64(req.Size))
 	if err != nil {
 		f.log.Error("Failed to read data", "name", f.name, "error", err)
-		if errors.Is(err, types.ErrNotFound) {
+		if err == types.ErrNotFound {
 			return syscall.ENOENT
 		}
 		return err

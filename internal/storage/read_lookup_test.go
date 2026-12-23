@@ -46,12 +46,12 @@ func TestReadFileLookup(t *testing.T) {
 		require.ErrorIs(t, err, types.ErrNotFound)
 	})
 
-	locker := quackfstest.SetupDB(t)
-	defer locker.Close()
-	lock, err := locker.BeginTx(ctx, nil)
+	lockDB := quackfstest.SetupDB(t)
+	defer lockDB.Close()
+	blockingTx, err := lockDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	defer lock.Rollback()
-	_, err = lock.ExecContext(ctx, "LOCK TABLE files IN ACCESS EXCLUSIVE MODE")
+	defer blockingTx.Rollback()
+	_, err = blockingTx.ExecContext(ctx, "LOCK TABLE files IN ACCESS EXCLUSIVE MODE")
 	require.NoError(t, err)
 
 	t.Run("statement timeout", func(t *testing.T) {
@@ -83,7 +83,7 @@ func TestReadFileLookup(t *testing.T) {
 		defer ticker.Stop()
 		for {
 			var blocked bool
-			err := lock.QueryRowContext(ctx, `
+			err := blockingTx.QueryRowContext(ctx, `
 				SELECT EXISTS (
 					SELECT 1 FROM pg_locks
 					WHERE pid = $1 AND relation = 'files'::regclass AND NOT granted
