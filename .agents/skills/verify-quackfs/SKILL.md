@@ -20,7 +20,7 @@ Keep the same shell or set `run` to the printed ID when resuming. `--run-id` tak
 
 ## Doctor
 
-Run `qfs doctor` before driving a feature and when anything looks off. This read-only check verifies the recorded process, mount and backend identity, launched binary hashes, live directory listing, authenticated database access and schema, and bucket access. If the code changed since launch, start a new run to verify the new build.
+Run `qfs doctor` before driving a feature and when anything looks off. This read-only check verifies the recorded process, mount and backend identity, launched binary hashes, live directory listing, authenticated database access and schema, and bucket access. If the code changed since launch, start a new run to verify the new build. The doctor's `git_rev`/`clean|dirty` are captured on the host at launch — not inside the container — so a git-worktree checkout (whose `.git` points at a host path the container cannot see) is still reported honestly.
 
 ## Drive
 
