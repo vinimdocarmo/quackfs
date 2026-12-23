@@ -196,8 +196,11 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 		"offset", offset,
 		"size", size)
 
+	// Head resolution and visible-chunk lookup must share one snapshot so a
+	// concurrent pin cannot pair a pre-pin cutoff with post-pin chunks.
 	tx, err := mgr.db.BeginTx(ctx, &sql.TxOptions{
-		ReadOnly: true,
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
 	})
 	if err != nil {
 		mgr.log.Error("Failed to begin transaction", "error", err)
@@ -662,6 +665,11 @@ func (mgr *Manager) SetHead(ctx context.Context, filename string, version string
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
+	// Publications hold this lock from their Head check through commit.
+	if err = meta.LockFileForCheckpoint(ctx, fileID); err != nil {
+		return err
+	}
+
 	versionID, err := meta.GetVersionIDByFileAndTag(ctx, fileID, version)
 	if err != nil {
 		mgr.log.Error("Failed to resolve version tag", "version", version, "error", err)
@@ -717,18 +725,37 @@ func (mgr *Manager) DeleteHead(ctx context.Context, filename string) error {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 
+	tx, err := mgr.db.BeginTx(ctx, nil)
+	if err != nil {
+		mgr.log.Error("Failed to begin transaction", "error", err)
+		return err
+	}
+	defer tx.Rollback()
+
+	meta := mgr.metaStore.WithTx(tx)
+
 	// Get the file ID
-	fileID, err := mgr.metaStore.GetFileIDByName(ctx, filename)
+	fileID, err := meta.GetFileIDByName(ctx, filename)
 	if err != nil {
 		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
+	// Publications hold this lock from their Head check through commit.
+	if err = meta.LockFileForCheckpoint(ctx, fileID); err != nil {
+		return err
+	}
+
 	// Delete the head
-	err = mgr.metaStore.DeleteHead(ctx, fileID)
+	err = meta.DeleteHead(ctx, fileID)
 	if err != nil {
 		mgr.log.Error("Failed to delete head", "filename", filename, "error", err)
 		return fmt.Errorf("failed to delete head: %w", err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		mgr.log.Error("Failed to commit transaction", "error", err)
+		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	mgr.log.Info("Head deleted successfully", "filename", filename)
