@@ -53,6 +53,7 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 		name     string
 		mutate   func(context.Context, *storage.Manager, string) error
 		wantHead string
+		wantRead string
 	}{
 		{
 			name: "set head",
@@ -60,6 +61,7 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 				return mgr.SetHead(ctx, filename, "v1")
 			},
 			wantHead: "v1",
+			wantRead: "v1-data",
 		},
 		{
 			name: "delete head",
@@ -67,6 +69,7 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 				return mgr.DeleteHead(ctx, filename)
 			},
 			wantHead: "",
+			wantRead: "v2-data",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,6 +159,10 @@ func TestHeadMutationsSerializeWithPublication(t *testing.T) {
 			head, err := actor.GetHead(ctx, filename)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantHead, head)
+
+			data, err := actor.ReadFile(ctx, filename, 0, 64)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantRead, string(data))
 
 			versions, err := writer.GetFileVersions(ctx, filename)
 			require.NoError(t, err)
