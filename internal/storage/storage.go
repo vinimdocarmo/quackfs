@@ -698,6 +698,46 @@ func (mgr *Manager) GetFileVersions(ctx context.Context, filename string) ([]sql
 	return versions, nil
 }
 
+// GetVersionHistory returns a file's newest-first versions and head tag from
+// the same snapshot. The head tag is empty when there is no head.
+func (mgr *Manager) GetVersionHistory(ctx context.Context, filename string) ([]sqlc.Version, string, error) {
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+
+	tx, err := mgr.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	meta := mgr.metaStore.WithTx(tx)
+	fileID, err := meta.GetFileIDByName(ctx, filename)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to get file ID: %w", err)
+	}
+
+	versions, err := meta.GetFileVersions(ctx, fileID)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var headTag string
+	if len(versions) != 0 {
+		_, headTag, err = meta.GetHeadVersion(ctx, fileID)
+		if err != nil && !errors.Is(err, types.ErrNotFound) {
+			return nil, "", fmt.Errorf("failed to get head version: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, "", fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return versions, headTag, nil
+}
+
 // close closes the database.
 func (mgr *Manager) Close() error {
 	mgr.log.Debug("Closing metadata store database connection")
