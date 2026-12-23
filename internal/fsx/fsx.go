@@ -401,12 +401,18 @@ func (f *walFile) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.Op
 }
 
 func (f *walFile) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
-	// The WAL manager has no truncate operation. Keep the existing no-op for
-	// unpinned files, but reject size changes through a cached handle.
-	if req.Valid.Size() {
-		return mutationError(ctx, f.wm.CheckWritable(ctx, f.name))
+	if !req.Valid.Size() {
+		return nil
 	}
-	return nil
+
+	// Reject truncation of a pinned companion, mirroring the main-file write
+	// guard. For an unpinned companion there is no truncate operation — the
+	// backing WAL is append/remove-only — so refuse the size change instead of
+	// reporting a success that left the file size unchanged.
+	if err := f.wm.CheckWritable(ctx, f.name); err != nil {
+		return mutationError(ctx, err)
+	}
+	return syscall.EOPNOTSUPP
 }
 
 func (f *walFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {
