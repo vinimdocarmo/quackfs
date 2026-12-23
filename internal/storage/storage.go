@@ -269,7 +269,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 		if !chunk.Flushed {
 			data = activeLayer.Data[chunk.LayerRange[0]:chunk.LayerRange[1]]
 		} else {
-			data, err = mgr.getChunkData(ctx, chunk)
+			data, err = mgr.getChunkData(ctx, meta, chunk)
 			if err != nil {
 				mgr.log.Error("Failed to get chunk data", "error", err)
 				return nil, fmt.Errorf("failed to get chunk data: %w", err)
@@ -546,9 +546,11 @@ func (mgr *Manager) LoadLayersByFileID(ctx context.Context, fileID uint64) ([]*m
 	return mgr.metaStore.LoadLayersByFileID(ctx, fileID)
 }
 
-// getChunkData retrieves chunk data from the object store using range requests
-func (mgr *Manager) getChunkData(ctx context.Context, c metadata.Chunk) ([]byte, error) {
-	objectKey, err := mgr.metaStore.GetObjectKey(ctx, c.LayerID)
+// getChunkData retrieves chunk data from the object store using range requests.
+// Inside a transaction, meta must be its WithTx-bound copy: the pool-backed
+// store needs a second connection and parks forever on a capped pool.
+func (mgr *Manager) getChunkData(ctx context.Context, meta *metadata.MetadataStore, c metadata.Chunk) ([]byte, error) {
+	objectKey, err := meta.GetObjectKey(ctx, c.LayerID)
 	if err != nil {
 		return nil, fmt.Errorf("error retrieving object key: %w", err)
 	}
