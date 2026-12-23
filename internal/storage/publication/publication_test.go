@@ -330,19 +330,19 @@ func TestWALPublicationRetryMatchesCandidate(t *testing.T) {
 	_, err := pub.Publish(ctx, candidateFor(fileID, "wal-v1", "first", true))
 	require.ErrorContains(t, err, "commit reply lost")
 
-	confirmed, err := pub.Publish(ctx, candidateFor(fileID, "wal-v1-retry", "first", true))
+	result, err := pub.Publish(ctx, candidateFor(fileID, "wal-v1-retry", "first", true))
 	require.NoError(t, err)
-	require.Equal(t, "wal-v1", confirmed.Publication.Tag)
+	require.Equal(t, "wal-v1", result.Publication.Tag)
 	require.Equal(t, 1, store.objectCount())
 
 	committer.loseReplyOn = 4
 	_, err = pub.Publish(ctx, candidateFor(fileID, "wal-v2", "second", true))
 	require.ErrorContains(t, err, "commit reply lost")
 
-	published, err := pub.Publish(ctx, candidateFor(fileID, "wal-v3", "third", true))
+	result, err = pub.Publish(ctx, candidateFor(fileID, "wal-v3", "third", true))
 	require.NoError(t, err)
-	require.Equal(t, "wal-v3", published.Publication.Tag)
-	require.False(t, published.CandidateAlreadyCommitted)
+	require.Equal(t, "wal-v3", result.Publication.Tag)
+	require.False(t, result.CandidateCommitReconciled)
 	require.Equal(t, 3, store.objectCount())
 }
 
@@ -375,7 +375,7 @@ func TestPublishAfterReconciledUncertainCommitRepublishesUnderNewTag(t *testing.
 	// version under B, not a silent no-op.
 	result, err := pub.Publish(ctx, candidateFor(fileID, "v2", "same data", false))
 	require.NoError(t, err)
-	require.True(t, result.CandidateAlreadyCommitted)
+	require.True(t, result.CandidateCommitReconciled)
 	published := result.Publication
 	require.NotNil(t, published, "the unchanged data republishes under the new tag")
 	require.Equal(t, "v2", published.Tag)
@@ -389,12 +389,17 @@ func TestPublishAfterReconciledUncertainCommitRepublishesUnderNewTag(t *testing.
 func TestPublishReportsCandidateConfirmationAfterReservationRetryFails(t *testing.T) {
 	db, metaStore := setup(t)
 	committer := newFakeCommitter(publication.NewDBCommitter(db))
-	pub := publication.New(committer, metaStore, newMemObjectStore(), logger.New(os.Stderr))
+	store := newMemObjectStore()
+	pub := publication.New(committer, metaStore, store, logger.New(os.Stderr))
 	ctx := context.Background()
 	fileID := insertFile(t, db, "reconcile_then_fail.duckdb")
 
+	empty, err := pub.Publish(ctx, publication.Candidate{FileID: fileID, Tag: "empty"})
+	require.NoError(t, err)
+	require.Nil(t, empty.Publication)
+
 	committer.loseReplyOn = 2
-	_, err := pub.Publish(ctx, candidateFor(fileID, "v1", "same data", false))
+	_, err = pub.Publish(ctx, candidateFor(fileID, "v1", "same data", false))
 	require.ErrorContains(t, err, "commit reply lost")
 
 	// Commit #3 reserves a fresh upload for v2; commit #4 fails after upload.
@@ -402,7 +407,30 @@ func TestPublishReportsCandidateConfirmationAfterReservationRetryFails(t *testin
 	result, err := pub.Publish(ctx, candidateFor(fileID, "v2", "same data", false))
 	require.ErrorContains(t, err, "synthetic commit failure")
 	require.Nil(t, result.Publication)
-	require.True(t, result.CandidateAlreadyCommitted)
+	require.True(t, result.CandidateCommitReconciled)
+
+	wal, err := pub.Publish(ctx, publication.Candidate{FileID: fileID, Tag: "wal", FromWAL: true})
+	require.NoError(t, err)
+	require.Nil(t, wal.Publication)
+
+	// With the reconciled Active Layer gone, the retry tags the committed data.
+	// Lose that commit reply too, then verify the same tag is recovered.
+	committer.loseReplyOn = 5
+	retry := publication.Candidate{FileID: fileID, Tag: "v2"}
+	_, err = pub.Publish(ctx, retry)
+	require.ErrorContains(t, err, "commit reply lost")
+	versionID, err := metaStore.GetVersionIDByFileAndTag(ctx, fileID, "v2")
+	require.NoError(t, err)
+
+	recovered, err := pub.Publish(ctx, retry)
+	require.NoError(t, err)
+	require.NotNil(t, recovered.Publication)
+	require.Equal(t, versionID, recovered.Publication.VersionID)
+	require.Equal(t, 2, store.objectCount(), "tagging committed data must not upload another object")
+
+	empty, err = pub.Publish(ctx, publication.Candidate{FileID: fileID, Tag: "after"})
+	require.NoError(t, err)
+	require.Nil(t, empty.Publication)
 }
 
 // TestPublishRejectsHeadPinnedFile covers the read-only head precondition.
@@ -413,9 +441,9 @@ func TestPublishRejectsHeadPinnedFile(t *testing.T) {
 	ctx := context.Background()
 	fileID := insertFile(t, db, "head_pinned.duckdb")
 
-	published, err := pub.Publish(ctx, candidateFor(fileID, "v1", "first", false))
+	result, err := pub.Publish(ctx, candidateFor(fileID, "v1", "first", false))
 	require.NoError(t, err)
-	require.NoError(t, metaStore.SetHead(ctx, fileID, published.Publication.VersionID))
+	require.NoError(t, metaStore.SetHead(ctx, fileID, result.Publication.VersionID))
 
 	candidate := candidateFor(fileID, "v2", "more", false)
 	candidate.Filename = "head_pinned.duckdb"

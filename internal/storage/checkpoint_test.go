@@ -133,6 +133,11 @@ func TestFailedCheckpointRetryDropsReconciledActiveLayer(t *testing.T) {
 			assert.Equal(t, tt.want, string(readFull(t, writer, filename)))
 			require.NoError(t, writer.Checkpoint(ctx, filename, "v3"))
 			require.Equal(t, tt.want, string(readFull(t, other, filename)))
+
+			require.NoError(t, other.WriteFile(ctx, filename, []byte("DDDD"), 0))
+			require.NoError(t, other.Checkpoint(ctx, filename, "v4"))
+			require.NoError(t, other.SetHead(ctx, filename, "v3"))
+			require.Equal(t, tt.want, string(readFull(t, other, filename)))
 		})
 	}
 }

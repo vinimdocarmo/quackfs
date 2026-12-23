@@ -487,7 +487,8 @@ func (mgr *Manager) calcSizeOf(ctx context.Context, fileID, versionedLayerID uin
 	return max(highestOffsetCommitted, highestOffsetInActiveLayer), nil
 }
 
-// Checkpoint persists the active layer to storage and creates a new version
+// Checkpoint creates a new version from the active layer. If a failed
+// checkpoint reconciled that layer, it can tag the committed contents.
 func (mgr *Manager) Checkpoint(ctx context.Context, filename string, version string) error {
 	return mgr.checkpoint(ctx, filename, version, false)
 }
@@ -511,7 +512,7 @@ func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWA
 	}
 
 	result, err := mgr.publisher.Publish(ctx, mgr.snapshotCandidate(fileID, filename, tag, fromWAL))
-	if result.Publication != nil || result.CandidateAlreadyCommitted {
+	if result.Publication != nil || result.CandidateCommitReconciled {
 		delete(mgr.activeLayers, fileID)
 	}
 	return err

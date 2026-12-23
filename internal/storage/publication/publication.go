@@ -1,6 +1,6 @@
 // Package publication owns the checkpoint commit protocol: it turns a
-// Candidate into a Publication by reserving an upload, writing the object,
-// and committing version, layer, and chunk metadata.
+// Candidate into a Publication by committing version and layer metadata,
+// along with an object and chunks when the Candidate has data.
 //
 // See docs/adr/0001-publication-module-contract.md for the recorded
 // constraints: the module is single-threaded by contract, and the candidate
@@ -17,6 +17,7 @@ import (
 	"slices"
 
 	"github.com/charmbracelet/log"
+	"github.com/google/uuid"
 	"github.com/vinimdocarmo/quackfs/db/types"
 	"github.com/vinimdocarmo/quackfs/internal/storage/metadata"
 )
@@ -44,11 +45,11 @@ type Publication struct {
 }
 
 // PublishResult reports the Publication that satisfies the current request.
-// CandidateAlreadyCommitted reports whether this call confirmed an earlier
+// CandidateCommitReconciled reports whether this call confirmed an earlier
 // commit of the same Candidate, even if the current request fails.
 type PublishResult struct {
 	Publication               *Publication
-	CandidateAlreadyCommitted bool
+	CandidateCommitReconciled bool
 }
 
 // ObjectStore is the subset of object storage used by the Publisher.
@@ -139,10 +140,9 @@ func (r request) matches(confirmed Publication, sameCandidate bool) bool {
 	return r.tag == confirmed.Tag
 }
 
-// Publisher publishes Candidates using the checkpoint commit protocol:
-// reserve the upload in one transaction, then upload the object and publish
-// the metadata in a second transaction, retrying under a fresh transaction
-// after a new reservation.
+// Publisher publishes Candidates using the checkpoint commit protocol.
+// For Candidates with data, it reserves the upload in one transaction, then
+// uploads the object and publishes the metadata in a second transaction.
 //
 // A Publisher is single-threaded by contract: it takes no locks of its own,
 // and callers must serialize calls to Publish and Reconcile (the storage
@@ -157,9 +157,12 @@ type Publisher struct {
 	log       *log.Logger
 
 	// uncertainCommits records Publications whose commit outcome is unknown
-	// (the reply was lost). It is the in-memory half of uncertain-commit
-	// tracking; the Postgres reservation row is the cross-crash half.
+	// (the reply was lost).
 	uncertainCommits map[uint64]uncertainCommit
+
+	// A failed request can reconcile and retire the Candidate. The next
+	// named checkpoint for that file can tag the committed contents instead.
+	tagCommittedOnRetry map[uint64]bool
 }
 
 // New creates a Publisher. See the Publisher documentation for the
@@ -169,11 +172,12 @@ func New(committer Committer, metaStore *metadata.MetadataStore, objects ObjectS
 	pubLog.SetPrefix("📤 publication")
 
 	return &Publisher{
-		committer:        committer,
-		meta:             metaStore,
-		objects:          objects,
-		log:              pubLog,
-		uncertainCommits: make(map[uint64]uncertainCommit),
+		committer:           committer,
+		meta:                metaStore,
+		objects:             objects,
+		log:                 pubLog,
+		uncertainCommits:    make(map[uint64]uncertainCommit),
+		tagCommittedOnRetry: make(map[uint64]bool),
 	}
 }
 
@@ -184,23 +188,30 @@ func (p *Publisher) HasUncertainCommit(fileID uint64) bool {
 	return ok
 }
 
-// Publish publishes the Candidate: it reserves the upload, writes the object,
-// and commits version, layer, and chunk metadata in a single transaction.
+// Publish commits a new version and layer. With Candidate data, it reserves
+// an upload first and writes the object and chunks in the publication
+// transaction. If a failed checkpoint reconciled the Candidate, a later
+// named checkpoint can tag the committed contents without uploading data.
 //
 // Publish reconciles any uncertain commit for the file first; if that
 // publication already satisfies this request, it returns the confirmed
 // Publication without publishing again.
 //
-// A nil Publication with a nil error means nothing needed to be published
-// because the Candidate had no data.
+// A nil Publication with a nil error means the checkpoint was a no-op.
 func (p *Publisher) Publish(ctx context.Context, candidate Candidate) (PublishResult, error) {
 	req := request{tag: candidate.Tag, fromWAL: candidate.FromWAL, digest: candidateDigest(candidate)}
-	var candidateAlreadyCommitted bool
+	var candidateCommitReconciled bool
 	for {
 		retryInNewTransaction, result, err := p.publishTransaction(ctx, candidate, req)
-		candidateAlreadyCommitted = candidateAlreadyCommitted || result.CandidateAlreadyCommitted
+		candidateCommitReconciled = candidateCommitReconciled || result.CandidateCommitReconciled
 		if err != nil || !retryInNewTransaction {
-			result.CandidateAlreadyCommitted = candidateAlreadyCommitted
+			result.CandidateCommitReconciled = candidateCommitReconciled
+			if err != nil && candidateCommitReconciled {
+				p.tagCommittedOnRetry[candidate.FileID] = true
+			}
+			if result.Publication != nil && !candidate.FromWAL {
+				delete(p.tagCommittedOnRetry, candidate.FileID)
+			}
 			return result, err
 		}
 	}
@@ -223,8 +234,8 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, result, err
 	}
 	if confirmed != nil {
-		result.CandidateAlreadyCommitted = confirmed.matchesCandidate(req.digest, candidate.Chunks)
-		if req.matches(confirmed.Publication, result.CandidateAlreadyCommitted) {
+		result.CandidateCommitReconciled = confirmed.matchesCandidate(req.digest, candidate.Chunks)
+		if req.matches(confirmed.Publication, result.CandidateCommitReconciled) {
 			result.Publication = &confirmed.Publication
 			return false, result, nil
 		}
@@ -255,28 +266,34 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, result, fmt.Errorf("failed to check existing version tag: %w", err)
 	}
 
-	if len(candidate.Data) == 0 {
+	hasData := len(candidate.Data) != 0
+	if !hasData && (candidate.FromWAL || candidate.Tag == "" || !p.tagCommittedOnRetry[candidate.FileID]) {
 		p.log.Warn("No data to publish", "fileID", candidate.FileID)
 		return false, result, nil
 	}
 
-	key := metadata.CheckpointUploadKey{
-		FileID:     candidate.FileID,
-		RequestKey: req.reservationKey(),
-		Digest:     req.digest,
-	}
-	uploadID, err := meta.FindCheckpointUploadReservation(ctx, key)
-	if err == types.ErrNotFound {
-		if err := meta.ReserveCheckpointUpload(ctx, key); err != nil {
-			return false, result, fmt.Errorf("failed to reserve checkpoint upload: %w", err)
+	var uploadID uuid.UUID
+	var objectKey string
+	if hasData {
+		key := metadata.CheckpointUploadKey{
+			FileID:     candidate.FileID,
+			RequestKey: req.reservationKey(),
+			Digest:     req.digest,
 		}
-		if err := tx.Commit(); err != nil {
-			return false, result, fmt.Errorf("failed to commit checkpoint reservation: %w", err)
+		uploadID, err = meta.FindCheckpointUploadReservation(ctx, key)
+		if err == types.ErrNotFound {
+			if err := meta.ReserveCheckpointUpload(ctx, key); err != nil {
+				return false, result, fmt.Errorf("failed to reserve checkpoint upload: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return false, result, fmt.Errorf("failed to commit checkpoint reservation: %w", err)
+			}
+			return true, result, nil
 		}
-		return true, result, nil
-	}
-	if err != nil {
-		return false, result, fmt.Errorf("failed to find checkpoint reservation: %w", err)
+		if err != nil {
+			return false, result, fmt.Errorf("failed to find checkpoint reservation: %w", err)
+		}
+		objectKey = "layers/" + uploadID.String()
 	}
 
 	versionID, err := meta.InsertVersion(ctx, candidate.Tag)
@@ -285,17 +302,17 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, result, fmt.Errorf("failed to insert new version: %w", err)
 	}
 
-	objectKey := "layers/" + uploadID.String()
 	layerID, err := meta.InsertLayer(ctx, versionID, objectKey)
 	if err != nil {
 		p.log.Error("Failed to insert layer", "error", err)
 		return false, result, err
 	}
 
-	err = p.objects.PutObject(ctx, objectKey, candidate.Data)
-	if err != nil {
-		p.log.Error("Failed to upload data to object store", "error", err)
-		return false, result, fmt.Errorf("failed to upload data to object store: %w", err)
+	if hasData {
+		if err := p.objects.PutObject(ctx, objectKey, candidate.Data); err != nil {
+			p.log.Error("Failed to upload data to object store", "error", err)
+			return false, result, fmt.Errorf("failed to upload data to object store: %w", err)
+		}
 	}
 
 	err = meta.AttachLayerToFile(ctx, candidate.FileID, layerID)
@@ -304,20 +321,21 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, result, fmt.Errorf("failed to attach layer to file: %w", err)
 	}
 
-	chunks, err := rebaseGapChunks(ctx, meta, candidate.FileID, candidate.Chunks)
-	if err != nil {
-		return false, result, err
-	}
-	for _, c := range chunks {
-		err = meta.InsertChunk(ctx, layerID, c)
+	if hasData {
+		chunks, err := rebaseGapChunks(ctx, meta, candidate.FileID, candidate.Chunks)
 		if err != nil {
-			p.log.Error("Failed to commit layer's chunks", "error", err)
-			return false, result, fmt.Errorf("failed to commit layer's chunks: %w", err)
+			return false, result, err
 		}
-	}
+		for _, c := range chunks {
+			if err := meta.InsertChunk(ctx, layerID, c); err != nil {
+				p.log.Error("Failed to commit layer's chunks", "error", err)
+				return false, result, fmt.Errorf("failed to commit layer's chunks: %w", err)
+			}
+		}
 
-	if err := meta.DeleteCheckpointUploadReservation(ctx, uploadID); err != nil {
-		return false, result, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
+		if err := meta.DeleteCheckpointUploadReservation(ctx, uploadID); err != nil {
+			return false, result, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
+		}
 	}
 
 	published := Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}
