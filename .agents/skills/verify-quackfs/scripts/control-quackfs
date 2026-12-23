@@ -164,11 +164,21 @@ cmd_launch() {
   (cd "$REPO_ROOT" && GOEXPERIMENT=synctest go build -o "$RUN_DIR/bin/quackfs.exe" ./cmd/quackfs)
   (cd "$REPO_ROOT" && GOEXPERIMENT=synctest go build -o "$RUN_DIR/bin/op" ./cmd/op)
 
-  GIT_REV="$(cd "$REPO_ROOT" && git rev-parse HEAD 2>/dev/null || echo unknown)"
-  if [ -n "$(cd "$REPO_ROOT" && git status --porcelain 2>/dev/null || true)" ]; then
+  # Prefer the rev/dirty captured on the host (see main): a linked worktree's
+  # .git file references a host path absent inside the container, so the
+  # in-container git below fails. Fall back to in-container git only for runs
+  # started directly inside a container whose checkout is not a linked worktree.
+  GIT_REV="${QUACKFS_VERIFY_GIT_REV:-$(cd "$REPO_ROOT" && git rev-parse HEAD 2>/dev/null || echo unknown)}"
+  if [ "${QUACKFS_VERIFY_GIT_DIRTY:-}" = "dirty" ]; then
     GIT_DIRTY="dirty"
-  else
+  elif [ "${QUACKFS_VERIFY_GIT_DIRTY:-}" = "clean" ]; then
     GIT_DIRTY="clean"
+  else
+    if [ -n "$(cd "$REPO_ROOT" && git status --porcelain 2>/dev/null || true)" ]; then
+      GIT_DIRTY="dirty"
+    else
+      GIT_DIRTY="clean"
+    fi
   fi
   QUACKFS_SHA="$(sha256sum "$RUN_DIR/bin/quackfs.exe" | awk '{print $1}')"
   OP_SHA="$(sha256sum "$RUN_DIR/bin/op" | awk '{print $1}')"
@@ -598,10 +608,25 @@ main() {
     if [ -n "$id" ]; then
       args=(--run-id "$id")
     fi
+
+    # Capture repo identity on the host: a git-worktree checkout's .git points
+    # at a host-absolute gitdir that is not mounted in the Dev Container, so git
+    # fails there. Forward the values so doctor reports them honestly.
+    local host_rev host_dirty
+    host_rev="$(cd "$REPO_ROOT" && git rev-parse HEAD 2>/dev/null || echo unknown)"
+    if [ -n "$(cd "$REPO_ROOT" && git status --porcelain 2>/dev/null || true)" ]; then
+      host_dirty="dirty"
+    else
+      host_dirty="clean"
+    fi
+
     exec devcontainer exec --workspace-folder "$REPO_ROOT" bash -c '
       export QUACKFS_VERIFY_INNER=1
+      export QUACKFS_VERIFY_GIT_REV="$1"
+      export QUACKFS_VERIFY_GIT_DIRTY="$2"
+      shift 2
       exec ./.agents/skills/verify-quackfs/scripts/control-quackfs "$@"
-    ' _ "${args[@]}" "$cmd" "$@"
+    ' _ "$host_rev" "$host_dirty" "${args[@]}" "$cmd" "$@"
   fi
 
   case "$cmd" in

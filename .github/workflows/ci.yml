@@ -51,6 +51,9 @@ jobs:
         with:
           go-version: '1.24'
  
+      - name: Static checks
+        run: make check
+
       - name: Install dependencies
         run: |
           sudo apt-get update
