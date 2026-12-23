@@ -43,8 +43,15 @@ func NewWALManager(walPath string, mgr DBCheckpointer, logger *log.Logger) *WALM
 	}
 }
 
+func IsLegacyDatabaseFile(filename string) bool {
+	return filename == "duckdb" || filename == "tmp"
+}
+
 func IsWALFile(filename string) bool {
-	return filename == "duckdb.wal" || filename == "tmp.wal" || strings.HasSuffix(filename, ".duckdb.wal")
+	if strings.HasSuffix(filename, ".duckdb.wal") {
+		return true
+	}
+	return strings.HasSuffix(filename, ".wal") && IsLegacyDatabaseFile(strings.TrimSuffix(filename, ".wal"))
 }
 
 func (wm *WALManager) GetDBFilename(walFilename string) string {

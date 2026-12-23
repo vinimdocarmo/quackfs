@@ -24,7 +24,7 @@ const (
 // IsValidFileName reports whether filename follows the FUSE filesystem naming
 // rules for database files and their WAL companions, including legacy names.
 func IsValidFileName(filename string) bool {
-	return filename == "duckdb" || filename == "tmp" ||
+	return wal.IsLegacyDatabaseFile(filename) ||
 		(len(filename) > 0 && filename[0] != '.' && (strings.HasSuffix(filename, ".duckdb") ||
 			wal.IsWALFile(filename)))
 }
