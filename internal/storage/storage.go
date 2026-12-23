@@ -256,13 +256,16 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 
 	buf := []byte{}
 	if maxEndOffset > offset {
-		buf = make([]byte, maxEndOffset-offset)
+		buf = make([]byte, min(size, maxEndOffset-offset))
 	}
 
 	for _, chunk := range chunks {
-		var bufferPos uint64
-		var chunkStartPos uint64
-		var dataSize uint64
+		lo := max(chunk.FileRange[0], offset)
+		hi := min(chunk.FileRange[1], offset+size)
+		layerStart := chunk.LayerRange[0] + lo - chunk.FileRange[0]
+		chunk.FileRange = [2]uint64{lo, hi}
+		chunk.LayerRange = [2]uint64{layerStart, layerStart + hi - lo}
+
 		var data []byte
 
 		// The layer for this chunk hasn't been flushed to storage yet. It's in the active layer.
@@ -276,29 +279,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 			}
 		}
 
-		if chunk.FileRange[0] < offset {
-			// Chunk starts before the requested offset
-			// We only want to copy the portion starting from the requested offset
-			chunkStartPos = offset - chunk.FileRange[0]
-			bufferPos = 0
-
-			dataSize = uint64(len(data)) - chunkStartPos
-		} else {
-			bufferPos = chunk.FileRange[0] - offset
-			chunkStartPos = 0
-			dataSize = uint64(len(data))
-		}
-
-		// Calculate the end position in the buffer
-		endPos := bufferPos + dataSize
-
-		if endPos <= uint64(len(buf)) {
-			copy(buf[bufferPos:endPos], data[chunkStartPos:chunkStartPos+dataSize])
-		}
-	}
-
-	if uint64(len(buf)) > size {
-		buf = buf[:size]
+		copy(buf[lo-offset:], data)
 	}
 
 	if err = tx.Commit(); err != nil {
