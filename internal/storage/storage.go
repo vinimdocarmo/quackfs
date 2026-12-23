@@ -185,6 +185,15 @@ func (mgr *Manager) SizeOf(ctx context.Context, filename string) (uint64, error)
 	return mgr.calcSizeOf(ctx, databaseFileID, snapshotLayerID)
 }
 
+// beginReadSnapshot starts a read-only repeatable-read transaction so every
+// statement in a multi-statement read sees one snapshot.
+func (mgr *Manager) beginReadSnapshot(ctx context.Context) (*sql.Tx, error) {
+	return mgr.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+}
+
 // ReadFile returns a slice of data from the given offset up to size bytes.
 // It reads the Head's Snapshot when a Head is set, otherwise the latest Snapshot
 // plus any Active Snapshot Layer.
@@ -197,9 +206,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 		"offset", offset,
 		"size", size)
 
-	tx, err := mgr.db.BeginTx(ctx, &sql.TxOptions{
-		ReadOnly: true,
-	})
+	tx, err := mgr.beginReadSnapshot(ctx)
 	if err != nil {
 		mgr.log.Error("Failed to begin transaction", "error", err)
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
@@ -631,6 +638,20 @@ func (mgr *Manager) getChunkData(ctx context.Context, meta *metadata.MetadataSto
 	return data, nil
 }
 
+// lockDatabaseFileForHeadUpdate takes the advisory lock that Publication holds
+// from its Head check through commit.
+func (mgr *Manager) lockDatabaseFileForHeadUpdate(ctx context.Context, meta *metadata.MetadataStore, filename string) (uint64, error) {
+	databaseFileID, err := meta.GetDatabaseFileIDByName(ctx, filename)
+	if err != nil {
+		mgr.log.Error("Failed to get Database File ID", "filename", filename, "error", err)
+		return 0, fmt.Errorf("failed to get Database File ID: %w", err)
+	}
+	if err := meta.LockDatabaseFileForCheckpoint(ctx, databaseFileID); err != nil {
+		return 0, err
+	}
+	return databaseFileID, nil
+}
+
 // SetHead pins a Database File to the Snapshot named by the Version Tag.
 func (mgr *Manager) SetHead(ctx context.Context, filename string, versionTag string) error {
 	mgr.mu.Lock()
@@ -661,11 +682,9 @@ func (mgr *Manager) SetHead(ctx context.Context, filename string, versionTag str
 	}
 	meta := mgr.metaStore.WithTx(tx)
 
-	// Get the file ID
-	databaseFileID, err := meta.GetDatabaseFileIDByName(ctx, filename)
+	databaseFileID, err := mgr.lockDatabaseFileForHeadUpdate(ctx, meta, filename)
 	if err != nil {
-		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
-		return fmt.Errorf("failed to get file ID: %w", err)
+		return err
 	}
 
 	versionTagID, err := meta.GetVersionTagIDByDatabaseFileAndTag(ctx, databaseFileID, versionTag)
@@ -723,18 +742,29 @@ func (mgr *Manager) DeleteHead(ctx context.Context, filename string) error {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 
-	// Get the file ID
-	databaseFileID, err := mgr.metaStore.GetDatabaseFileIDByName(ctx, filename)
+	tx, err := mgr.db.BeginTx(ctx, nil)
 	if err != nil {
-		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
-		return fmt.Errorf("failed to get file ID: %w", err)
+		mgr.log.Error("Failed to begin transaction", "error", err)
+		return err
+	}
+	defer tx.Rollback()
+
+	meta := mgr.metaStore.WithTx(tx)
+
+	databaseFileID, err := mgr.lockDatabaseFileForHeadUpdate(ctx, meta, filename)
+	if err != nil {
+		return err
 	}
 
-	// Delete the Head
-	err = mgr.metaStore.DeleteHead(ctx, databaseFileID)
+	err = meta.DeleteHead(ctx, databaseFileID)
 	if err != nil {
 		mgr.log.Error("Failed to delete Head", "filename", filename, "error", err)
 		return fmt.Errorf("failed to delete Head: %w", err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		mgr.log.Error("Failed to commit transaction", "error", err)
+		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	mgr.log.Info("Head deleted successfully", "filename", filename)
@@ -785,10 +815,7 @@ func (mgr *Manager) GetSnapshotHistory(ctx context.Context, filename string) ([]
 	mgr.mu.RLock()
 	defer mgr.mu.RUnlock()
 
-	tx, err := mgr.db.BeginTx(ctx, &sql.TxOptions{
-		Isolation: sql.LevelRepeatableRead,
-		ReadOnly:  true,
-	})
+	tx, err := mgr.beginReadSnapshot(ctx)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to begin transaction: %w", err)
 	}
