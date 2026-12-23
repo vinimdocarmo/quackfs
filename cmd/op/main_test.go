@@ -52,13 +52,9 @@ func (f *fakeVersionStore) Clone(_ context.Context, source, target, version stri
 	return f.cloneErr
 }
 
-func (f *fakeVersionStore) GetFileVersions(_ context.Context, filename string) ([]sqlc.Version, error) {
+func (f *fakeVersionStore) GetVersionHistory(_ context.Context, filename string) ([]sqlc.Version, string, error) {
 	f.requestedFile = filename
-	return f.versions, nil
-}
-
-func (f *fakeVersionStore) GetHead(context.Context, string) (string, error) {
-	return f.head, nil
+	return f.versions, f.head, nil
 }
 
 func (f *fakeVersionStore) SetHead(_ context.Context, filename string, version string) error {
@@ -689,9 +685,7 @@ func TestInteractiveEnterPinsSelectedVersion(t *testing.T) {
 			assert.Nil(t, secondCmd, "a second mutation must not start while the first is pending")
 			ui, _ = ui.Update(cmd())
 
-			head, err := store.GetHead(context.Background(), fileName)
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantHead, head)
+			assert.Equal(t, tc.wantHead, store.head)
 			view := ui.View()
 			assert.NotContains(t, view, "Updating head")
 			assert.Regexp(t, tc.wantHead+"[^\n]*✓", view)
@@ -792,9 +786,7 @@ func TestInteractiveLogReportsHeadFailuresOnExit(t *testing.T) {
 				assert.Empty(t, result.stderr)
 			}
 			assert.Empty(t, result.stdout, "no plain output after an interactive head mutation")
-			head, err := store.GetHead(context.Background(), fileName)
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantHead, head)
+			assert.Equal(t, tc.wantHead, store.head)
 		})
 	}
 }

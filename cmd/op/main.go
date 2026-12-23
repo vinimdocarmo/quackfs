@@ -42,8 +42,7 @@ func (e headMutationError) Unwrap() error { return e.error }
 
 // versionStore is the subset of storage.Manager used by the op commands.
 type versionStore interface {
-	GetFileVersions(ctx context.Context, filename string) ([]sqlc.Version, error)
-	GetHead(ctx context.Context, filename string) (string, error)
+	GetVersionHistory(ctx context.Context, filename string) ([]sqlc.Version, string, error)
 	SetHead(ctx context.Context, filename string, version string) error
 	DeleteHead(ctx context.Context, filename string) error
 	Clone(ctx context.Context, source, target, version string) error
@@ -439,21 +438,15 @@ func runLog(args []string, stdout, stderr io.Writer, interactive bool, terminalW
 
 	ctx := context.Background()
 
-	versions, err := sm.GetFileVersions(ctx, *fileName)
+	versions, headVersion, err := sm.GetVersionHistory(ctx, *fileName)
 	if err != nil {
-		log.Error("Failed to get file versions", "error", err)
+		log.Error("Failed to get version history", "error", err)
 		return 1
 	}
 
 	if len(versions) == 0 {
 		fmt.Fprintf(stdout, "No versions found for file: %s\n", *fileName)
 		return 0
-	}
-
-	headVersion, err := sm.GetHead(ctx, *fileName)
-	if err != nil {
-		log.Error("Failed to get head version", "error", err)
-		return 1
 	}
 
 	if shouldUsePlainOutput(*plain, interactive, terminalWidth) {
