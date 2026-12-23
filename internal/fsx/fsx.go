@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -397,12 +398,13 @@ func (f *walFile) Poll(ctx context.Context, req *fuse.PollRequest, resp *fuse.Po
 // dbFile is a FUSE node for a database file. Its contents are assembled by the
 // storage manager; it deliberately holds no WAL manager.
 type dbFile struct {
-	name     string
-	created  time.Time
-	modified time.Time
-	accessed time.Time
-	sm       fileStore
-	log      *log.Logger
+	name       string
+	created    time.Time
+	modifiedMu sync.Mutex
+	modified   time.Time
+	accessed   time.Time
+	sm         fileStore
+	log        *log.Logger
 }
 
 var _ fs.Node = (*dbFile)(nil)
@@ -428,7 +430,9 @@ func (f *dbFile) Attr(ctx context.Context, a *fuse.Attr) error {
 
 	a.Mode = 0644
 	a.Size = size
+	f.modifiedMu.Lock()
 	a.Mtime = f.modified
+	f.modifiedMu.Unlock()
 	a.Ctime = f.created
 	a.Atime = f.accessed
 	// Another process can change the visible size by switching heads.
@@ -478,7 +482,9 @@ func (f *dbFile) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.W
 		return fmt.Errorf("failed to write data: %v", err)
 	}
 
+	f.modifiedMu.Lock()
 	f.modified = time.Now()
+	f.modifiedMu.Unlock()
 
 	resp.Size = len(req.Data)
 	f.log.Debug("Write successful", "name", f.name, "bytesWritten", resp.Size)
