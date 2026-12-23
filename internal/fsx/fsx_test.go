@@ -138,7 +138,7 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				mountDir, unmount, _ := mountFuse(t, sm, walDir)
+				mountDir, unmount, errChan := mountFuse(t, sm, walDir)
 				defer unmount()
 
 				dbPath := filepath.Join(mountDir, name)
@@ -169,6 +169,11 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 				versions, err = sm.GetFileVersions(ctx, name)
 				require.NoError(t, err)
 				require.Len(t, versions, 1, "CHECKPOINT should publish one version")
+				select {
+				case err := <-errChan:
+					require.NoError(t, err, "FUSE server reported an error")
+				default:
+				}
 			}) {
 				return
 			}
@@ -176,13 +181,18 @@ func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 			db := quackfstest.SetupDB(t)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			restarted := storage.NewManager(db, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
-			mountDir, unmount, _ := mountFuse(t, restarted, walDir)
+			mountDir, unmount, errChan := mountFuse(t, restarted, walDir)
 			defer unmount()
 
 			output, err := exec.Command("duckdb", filepath.Join(mountDir, name),
 				"-readonly", "-csv", "-noheader", "-c", "SELECT id FROM test_table ORDER BY id;").CombinedOutput()
 			require.NoError(t, err, "Failed to query after restarting: %s", output)
 			require.Equal(t, "1\n2", strings.TrimSpace(string(output)))
+			select {
+			case err := <-errChan:
+				require.NoError(t, err, "FUSE server reported an error")
+			default:
+			}
 		})
 	}
 }
