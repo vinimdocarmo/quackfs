@@ -27,15 +27,23 @@ type objectStore interface {
 	GetObject(ctx context.Context, key string, dataRange [2]uint64) ([]byte, error)
 }
 
+type walCheckpointState uint8
+
+const (
+	walCheckpointFailed walCheckpointState = iota + 1
+	walAdvancedSinceFailedCheckpoint
+)
+
 type Manager struct {
-	db           *sql.DB
-	queries      *sqlc.Queries
-	log          *log.Logger
-	mu           sync.RWMutex
-	activeLayers map[uint64]*metadata.Layer
-	objectStore  objectStore
-	metaStore    *metadata.MetadataStore
-	publisher    *publication.Publisher
+	db             *sql.DB
+	queries        *sqlc.Queries
+	log            *log.Logger
+	mu             sync.RWMutex
+	activeLayers   map[uint64]*metadata.Layer
+	walCheckpoints map[string]walCheckpointState
+	objectStore    objectStore
+	metaStore      *metadata.MetadataStore
+	publisher      *publication.Publisher
 }
 
 // NewManager creates (or reloads) a StorageManager using the provided metadataStore.
@@ -46,13 +54,14 @@ func NewManager(db *sql.DB, store objectStore, log *log.Logger) *Manager {
 	metaStore := metadata.NewMetadataStore(db)
 
 	sm := &Manager{
-		db:           db,
-		queries:      sqlc.New(db),
-		log:          managerLog,
-		activeLayers: make(map[uint64]*metadata.Layer),
-		objectStore:  store,
-		metaStore:    metaStore,
-		publisher:    publication.New(publication.NewDBCommitter(db), metaStore, store, managerLog),
+		db:             db,
+		queries:        sqlc.New(db),
+		log:            managerLog,
+		activeLayers:   make(map[uint64]*metadata.Layer),
+		walCheckpoints: make(map[string]walCheckpointState),
+		objectStore:    store,
+		metaStore:      metaStore,
+		publisher:      publication.New(publication.NewDBCommitter(db), metaStore, store, managerLog),
 	}
 
 	return sm
@@ -124,6 +133,9 @@ func (mgr *Manager) WriteFile(ctx context.Context, filename string, data []byte,
 	mgr.log.Debug("active layer info", "chunks", len(active.Chunks), "bytes", humanize.Bytes(active.Size))
 
 	appendActiveChunk(active, data, [2]uint64{offset, offset + uint64(len(data))}, false)
+	if len(data) > 0 && mgr.walCheckpoints[filename] == walAdvancedSinceFailedCheckpoint {
+		mgr.walCheckpoints[filename] = walCheckpointFailed
+	}
 
 	return nil
 }
@@ -496,9 +508,32 @@ func (mgr *Manager) CheckpointWAL(ctx context.Context, filename string) error {
 	return mgr.checkpoint(ctx, filename, uuid.NewString(), true)
 }
 
-func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool) error {
+// RecordWALWrite invalidates a failed checkpoint attempt when its WAL companion changes.
+func (mgr *Manager) RecordWALWrite(filename string) {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
+
+	if mgr.walCheckpoints[filename] == walCheckpointFailed {
+		mgr.walCheckpoints[filename] = walAdvancedSinceFailedCheckpoint
+	}
+}
+
+func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool) (err error) {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+
+	if fromWAL {
+		if mgr.walCheckpoints[filename] == walAdvancedSinceFailedCheckpoint {
+			return fmt.Errorf("cannot checkpoint %s: WAL advanced after a failed checkpoint without a new database write", filename)
+		}
+		defer func() {
+			if err != nil {
+				mgr.walCheckpoints[filename] = walCheckpointFailed
+			} else {
+				delete(mgr.walCheckpoints, filename)
+			}
+		}()
+	}
 
 	fileID, err := mgr.metaStore.GetFileIDByName(ctx, filename)
 	if err != nil {

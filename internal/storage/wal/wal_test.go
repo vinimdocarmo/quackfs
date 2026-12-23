@@ -25,6 +25,8 @@ func (m *mockStorageManager) CheckpointWAL(ctx context.Context, filename string)
 	return nil
 }
 
+func (m *mockStorageManager) RecordWALWrite(string) {}
+
 func TestIsWALFile(t *testing.T) {
 	tests := []struct {
 		name     string

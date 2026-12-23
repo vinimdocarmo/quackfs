@@ -95,11 +95,17 @@ func (t dbTx) Commit() error   { return t.tx.Commit() }
 func (t dbTx) Rollback() error { return t.tx.Rollback() }
 func (t dbTx) SQLTx() *sql.Tx  { return t.tx }
 
-// request is the publication request identity: the version tag and whether
-// the checkpoint came from a WAL removal.
+// request is the publication request identity for reservation and reconciliation.
 type request struct {
 	tag     string
 	fromWAL bool
+	digest  [sha256.Size]byte
+}
+
+type uncertainCommit struct {
+	Publication
+	digest [sha256.Size]byte
+	chunks []metadata.Chunk
 }
 
 // reservationKey is the reservation key namespace: WAL checkpoints share the
@@ -111,14 +117,13 @@ func (r request) reservationKey() string {
 	return "version:" + r.tag
 }
 
-// matches reports whether a confirmed publication already satisfies this
-// request. Any WAL publication satisfies a WAL request; otherwise the tags
-// must be equal.
-func (r request) matches(published Publication) bool {
+// WAL checkpoints generate a fresh tag on each call, so a retry matches by
+// candidate. The chunk comparison also covers gap flags absent from the digest.
+func (r request) matches(confirmed uncertainCommit, chunks []metadata.Chunk) bool {
 	if r.fromWAL {
-		return published.FromWAL
+		return confirmed.FromWAL && r.digest == confirmed.digest && slices.Equal(chunks, confirmed.chunks)
 	}
-	return r.tag == published.Tag
+	return r.tag == confirmed.Tag
 }
 
 // Publisher publishes Candidates using the checkpoint commit protocol:
@@ -141,7 +146,7 @@ type Publisher struct {
 	// uncertainCommits records Publications whose commit outcome is unknown
 	// (the reply was lost). It is the in-memory half of uncertain-commit
 	// tracking; the Postgres reservation row is the cross-crash half.
-	uncertainCommits map[uint64]Publication
+	uncertainCommits map[uint64]uncertainCommit
 }
 
 // New creates a Publisher. See the Publisher documentation for the
@@ -155,7 +160,7 @@ func New(committer Committer, metaStore *metadata.MetadataStore, objects ObjectS
 		meta:             metaStore,
 		objects:          objects,
 		log:              pubLog,
-		uncertainCommits: make(map[uint64]Publication),
+		uncertainCommits: make(map[uint64]uncertainCommit),
 	}
 }
 
@@ -176,7 +181,7 @@ func (p *Publisher) HasUncertainCommit(fileID uint64) bool {
 // A nil *Publication with a nil error means nothing was published and
 // nothing needed to be: the candidate had no data.
 func (p *Publisher) Publish(ctx context.Context, candidate Candidate) (*Publication, error) {
-	req := request{tag: candidate.Tag, fromWAL: candidate.FromWAL}
+	req := request{tag: candidate.Tag, fromWAL: candidate.FromWAL, digest: candidateDigest(candidate)}
 	for {
 		retryInNewTransaction, published, err := p.publishTransaction(ctx, candidate, req)
 		if err != nil || !retryInNewTransaction {
@@ -201,8 +206,8 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 	if err != nil {
 		return false, nil, err
 	}
-	if confirmed != nil && req.matches(*confirmed) {
-		return false, confirmed, nil
+	if confirmed != nil && req.matches(*confirmed, candidate.Chunks) {
+		return false, &confirmed.Publication, nil
 	}
 
 	// Check if file has a head pointer, if so it's in read-only mode
@@ -238,7 +243,7 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 	key := metadata.CheckpointUploadKey{
 		FileID:     candidate.FileID,
 		RequestKey: req.reservationKey(),
-		Digest:     candidateDigest(candidate),
+		Digest:     req.digest,
 	}
 	uploadID, err := meta.FindCheckpointUploadReservation(ctx, key)
 	if err == types.ErrNotFound {
@@ -295,16 +300,21 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 		return false, nil, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
 	}
 
+	result := Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}
 	err = tx.Commit()
 	if err != nil {
-		p.uncertainCommits[candidate.FileID] = Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}
+		p.uncertainCommits[candidate.FileID] = uncertainCommit{
+			Publication: result,
+			digest:      req.digest,
+			chunks:      candidate.Chunks,
+		}
 		p.log.Error("Failed to commit transaction", "error", err)
 		return false, nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	p.log.Debug("Publication successful", "layerID", layerID, "objectKey", objectKey)
 
-	return false, &Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}, nil
+	return false, &result, nil
 }
 
 // Reconcile resolves an uncertain commit for fileID: it determines whether
@@ -319,13 +329,17 @@ func (p *Publisher) Reconcile(ctx context.Context, fileID uint64) (*Publication,
 
 	defer tx.Rollback()
 
-	return p.lockAndReconcile(ctx, p.meta.WithTx(tx.SQLTx()), fileID)
+	confirmed, err := p.lockAndReconcile(ctx, p.meta.WithTx(tx.SQLTx()), fileID)
+	if err != nil || confirmed == nil {
+		return nil, err
+	}
+	return &confirmed.Publication, nil
 }
 
 // lockAndReconcile takes the file's advisory lock and resolves any uncertain
 // commit for the file. It runs inside the caller's transaction (through the
 // WithTx-bound store) and holds the file lock until that transaction ends.
-func (p *Publisher) lockAndReconcile(ctx context.Context, meta *metadata.MetadataStore, fileID uint64) (*Publication, error) {
+func (p *Publisher) lockAndReconcile(ctx context.Context, meta *metadata.MetadataStore, fileID uint64) (*uncertainCommit, error) {
 	if err := meta.LockFileForCheckpoint(ctx, fileID); err != nil {
 		return nil, err
 	}
