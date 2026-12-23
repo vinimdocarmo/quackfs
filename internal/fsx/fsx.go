@@ -29,7 +29,8 @@ type fileStore interface {
 
 // walStore is what fsx needs to manage WAL Companions.
 type walStore interface {
-	Create(filename string) error
+	CheckWritable(ctx context.Context, filename string) error
+	Create(ctx context.Context, filename string) error
 	Exists(filename string) (bool, error)
 	GetFileSize(filename string) (uint64, error)
 	GetModTime(filename string) (time.Time, error)
@@ -37,7 +38,7 @@ type walStore interface {
 	Remove(ctx context.Context, filename string) error
 	Read(filename string, offset uint64, size uint64) ([]byte, error)
 	Sync(filename string) error
-	Write(filename string, data []byte, offset uint64) (int, error)
+	Write(ctx context.Context, filename string, data []byte, offset uint64) (int, error)
 }
 
 // FS implements the FUSE filesystem.
@@ -80,7 +81,7 @@ type Dir struct {
 }
 
 var _ fs.Node = (*Dir)(nil)
-var _ fs.NodeStringLookuper = (*Dir)(nil)
+var _ fs.NodeRequestLookuper = (*Dir)(nil)
 var _ fs.HandleReadDirAller = (*Dir)(nil)
 var _ fs.NodeCreater = (*Dir)(nil)
 var _ fs.NodeRemover = (*Dir)(nil)
@@ -96,7 +97,8 @@ func (dir Dir) Attr(ctx context.Context, a *fuse.Attr) error {
 	return nil
 }
 
-func (dir Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
+func (dir Dir) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.LookupResponse) (fs.Node, error) {
+	name := req.Name
 	dir.log.Debug("Looking up file", "name", name)
 
 	if !checkValidExtension(name) {
@@ -105,6 +107,10 @@ func (dir Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
 	}
 
 	if wal.IsWALFile(name) {
+		if err := checkWALVisible(ctx, dir.wm, name); err != nil {
+			return nil, err
+		}
+
 		exists, err := dir.wm.Exists(name)
 		if err != nil {
 			dir.log.Error("Failed to check if WAL file exists", "name", name, "error", err)
@@ -138,6 +144,7 @@ func (dir Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
 			log:      dir.log,
 		}
 
+		resp.EntryValid = 0
 		return file, nil
 	}
 
@@ -186,6 +193,12 @@ func (dir Dir) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	}
 
 	for _, walName := range walFiles {
+		if err := checkWALVisible(ctx, dir.wm, walName); err != nil {
+			if err == syscall.ENOENT {
+				continue
+			}
+			return nil, err
+		}
 		all = append(all, fuse.Dirent{Name: walName, Type: fuse.DT_File})
 	}
 
@@ -215,7 +228,7 @@ func (dir Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {
 	err := dir.wm.Remove(ctx, req.Name)
 	if err != nil {
 		dir.log.Error("Failed to remove WAL file", "name", req.Name, "error", err)
-		return err
+		return mutationError(ctx, err)
 	}
 
 	dir.log.Info("WAL file removed successfully", "name", req.Name)
@@ -233,10 +246,10 @@ func (dir Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.C
 	if wal.IsWALFile(req.Name) {
 		dir.log.Info("Creating WAL file", "filename", req.Name)
 
-		err := dir.wm.Create(req.Name)
+		err := dir.wm.Create(ctx, req.Name)
 		if err != nil {
 			dir.log.Error("Failed to create WAL file", "name", req.Name, "error", err)
-			return nil, nil, err
+			return nil, nil, mutationError(ctx, err)
 		}
 
 		now := time.Now()
@@ -249,6 +262,8 @@ func (dir Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.C
 			log:      dir.log,
 		}
 
+		resp.EntryValid = 0
+		resp.Flags |= fuse.OpenDirectIO
 		dir.log.Debug("WAL file created successfully", "filename", req.Name)
 		return file, file, nil
 	}
@@ -279,6 +294,40 @@ func checkValidExtension(filename string) bool {
 	return storage.IsValidFileName(filename)
 }
 
+func isReadOnly(err error) bool {
+	var readOnlyErr *types.ReadOnlyError
+	return errors.As(err, &readOnlyErr)
+}
+
+// mutationError maps a storage-layer mutation failure to an errno: EROFS
+// when a Head pin rejects the mutation, EINTR when the request was
+// interrupted.
+func mutationError(ctx context.Context, err error) error {
+	if isReadOnly(err) {
+		return syscall.EROFS
+	}
+	return interruptError(ctx, err)
+}
+
+func checkWALVisible(ctx context.Context, wm walStore, filename string) error {
+	err := wm.CheckWritable(ctx, filename)
+	if isReadOnly(err) {
+		return syscall.ENOENT
+	}
+	return interruptError(ctx, err)
+}
+
+// interruptError maps a failure from a canceled request to EINTR. bazil
+// cancels request contexts on FUSE_INTERRUPT, and the client restarts its
+// syscall after EINTR; any other errno would surface the interrupt as a
+// spurious EIO.
+func interruptError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return syscall.EINTR
+	}
+	return err
+}
+
 // walFile is a FUSE node for a WAL companion file. Its contents are managed
 // entirely by the WAL manager; it deliberately holds no storage manager.
 type walFile struct {
@@ -292,6 +341,7 @@ type walFile struct {
 
 var _ fs.Node = (*walFile)(nil)
 var _ fs.NodeOpener = (*walFile)(nil)
+var _ fs.NodeSetattrer = (*walFile)(nil)
 var _ fs.HandleReader = (*walFile)(nil)
 var _ fs.HandleWriter = (*walFile)(nil)
 var _ fs.NodeFsyncer = (*walFile)(nil)
@@ -304,6 +354,11 @@ var _ fs.HandlePoller = (*walFile)(nil)
 
 func (f *walFile) Attr(ctx context.Context, a *fuse.Attr) error {
 	f.log.Debug("Getting file attributes", "name", f.name)
+
+	if err := checkWALVisible(ctx, f.wm, f.name); err != nil {
+		return err
+	}
+	a.Valid = 0
 
 	size, err := f.wm.GetFileSize(f.name)
 	if err != nil {
@@ -319,7 +374,6 @@ func (f *walFile) Attr(ctx context.Context, a *fuse.Attr) error {
 			a.Mtime = f.modified
 			a.Ctime = f.created
 			a.Atime = f.accessed
-			a.Valid = 1 * time.Second
 			return nil
 		}
 		f.log.Error("Failed to get WAL file mod time", "name", f.name, "error", err)
@@ -331,7 +385,6 @@ func (f *walFile) Attr(ctx context.Context, a *fuse.Attr) error {
 	a.Mtime = modTime
 	a.Ctime = modTime
 	a.Atime = time.Now()
-	a.Valid = 1 * time.Second
 
 	f.log.Debug("Retrieved WAL file attributes", "name", f.name, "size", a.Size)
 	return nil
@@ -340,13 +393,34 @@ func (f *walFile) Attr(ctx context.Context, a *fuse.Attr) error {
 func (f *walFile) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	f.log.Debug("Opening file", "name", f.name, "flags", req.Flags)
 
+	if err := checkWALVisible(ctx, f.wm, f.name); err != nil {
+		return nil, err
+	}
+	resp.Flags |= fuse.OpenDirectIO
 	return f, nil
+}
+
+func (f *walFile) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	if !req.Valid.Size() {
+		return nil
+	}
+
+	// Reject truncation of a pinned companion, mirroring the main-file write
+	// guard. For an unpinned companion there is no truncate operation — the
+	// backing WAL is append/remove-only — so refuse the size change instead of
+	// reporting a success that left the file size unchanged.
+	if err := f.wm.CheckWritable(ctx, f.name); err != nil {
+		return mutationError(ctx, err)
+	}
+	return syscall.EOPNOTSUPP
 }
 
 func (f *walFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {
 	f.log.Debug("Reading file", "name", f.name, "offset", req.Offset, "size", req.Size)
 
-	f.log.Debug("Reading WAL file", "name", f.name)
+	if err := checkWALVisible(ctx, f.wm, f.name); err != nil {
+		return err
+	}
 	data, err := f.wm.Read(f.name, uint64(req.Offset), uint64(req.Size))
 	if err != nil {
 		f.log.Error("Failed to read WAL file", "name", f.name, "error", err)
@@ -359,10 +433,10 @@ func (f *walFile) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.Re
 
 func (f *walFile) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
 	f.log.Info("Writing WAL file", "name", f.name, "size", len(req.Data), "offset", req.Offset, "flags", req.FileFlags)
-	bytesWritten, err := f.wm.Write(f.name, req.Data, uint64(req.Offset))
+	bytesWritten, err := f.wm.Write(ctx, f.name, req.Data, uint64(req.Offset))
 	if err != nil {
 		f.log.Error("Failed to write WAL file", "name", f.name, "error", err)
-		return fmt.Errorf("failed to write WAL data: %v", err)
+		return mutationError(ctx, fmt.Errorf("failed to write WAL data: %w", err))
 	}
 
 	f.modified = time.Now()
@@ -474,12 +548,7 @@ func (f *dbFile) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.W
 	err := f.sm.WriteFile(ctx, f.name, req.Data, uint64(req.Offset))
 	if err != nil {
 		f.log.Error("Failed to write data", "name", f.name, "error", err)
-		// Check if this is a read-only error due to head being set
-		var readOnlyErr *types.ReadOnlyError
-		if errors.As(err, &readOnlyErr) {
-			return syscall.EROFS // Return read-only filesystem error
-		}
-		return fmt.Errorf("failed to write data: %v", err)
+		return mutationError(ctx, fmt.Errorf("failed to write data: %w", err))
 	}
 
 	f.modifiedMu.Lock()

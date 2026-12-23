@@ -55,7 +55,7 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 			const walName = filename + ".wal"
 			_, err = writer.InsertFile(ctx, filename)
 			require.NoError(t, err)
-			_, err = wm.Write(walName, []byte("R1"), 0)
+			_, err = wm.Write(ctx, walName, []byte("R1"), 0)
 			require.NoError(t, err)
 			require.NoError(t, wm.Sync(walName))
 			require.NoError(t, writer.WriteFile(ctx, filename, []byte("gen1"), 0))
@@ -70,7 +70,7 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 			require.Equal(t, "gen1", string(readFull(t, reader, filename)))
 
 			if tt.walWrite != "" {
-				_, err := wm.Write(walName, []byte(tt.walWrite), tt.walOffset)
+				_, err := wm.Write(ctx, walName, []byte(tt.walWrite), tt.walOffset)
 				require.NoError(t, err)
 				require.NoError(t, wm.Sync(walName))
 			}
@@ -198,7 +198,7 @@ func TestCheckpointReplayReusesUploadAfterManagerRestart(t *testing.T) {
 	wm := wal.NewWALManager(walDir, mgr, log)
 	_, err := mgr.InsertFile(ctx, filename)
 	require.NoError(t, err)
-	require.NoError(t, wm.Create(walName))
+	require.NoError(t, wm.Create(ctx, walName))
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("first"), 0))
 	require.ErrorContains(t, wm.Remove(ctx, walName), "check_violation")
 	require.FileExists(t, wm.GetFilePath(walName))
