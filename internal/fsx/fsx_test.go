@@ -120,62 +120,80 @@ func TestFileEmptyWriteNonZeroOffset(t *testing.T) {
 	require.Equal(t, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00hello", string(data))
 }
 
-// TestStorageCheckpointOnDuckDBCheckpoint tests removal of .duckdb.wal files with checkpointing
 func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
 	}
 
-	// Create and mount the FUSE filesystem
-	mountDir, _, cleanup, errChan := setupFuseMount(t)
-	defer cleanup()
+	for _, name := range []string{"test_db.duckdb", "duckdb", "tmp"} {
+		t.Run(name, func(t *testing.T) {
+			walDir := t.TempDir()
+			sm, cleanup := quackfstest.SetupStorageManager(t)
+			defer cleanup()
 
-	// Create a DuckDB database file path in the mounted filesystem
-	dbFile := "test_db.duckdb"
-	dbFilePath := filepath.Join(mountDir, dbFile)
+			if !t.Run("checkpoint", func(t *testing.T) {
+				ctx := context.Background()
+				if name == "duckdb" {
+					_, err := sm.InsertFile(ctx, "duckdb.wal")
+					require.NoError(t, err)
+				}
 
-	// Create a simple table and insert some data to generate WAL file
-	createTableCmd := exec.Command("duckdb", dbFilePath, "-c",
-		`
-		PRAGMA disable_checkpoint_on_shutdown;
-		CREATE TABLE test_table(id INTEGER, value VARCHAR);
-		INSERT INTO test_table VALUES (1, 'test value 1'), (2, 'test value 2');
-		`)
-	output, err := createTableCmd.CombinedOutput()
-	require.NoError(t, err, "Failed to create table: %s", string(output))
+				mountDir, unmount, errChan := mountFuse(t, sm, walDir)
+				defer unmount()
 
-	// The WAL file should now exist
-	walFile := dbFile + ".wal"
-	walFilePath := filepath.Join(mountDir, walFile)
-	_, err = os.Stat(walFilePath)
-	require.NoError(t, err, "WAL file should exist after database operations")
+				dbPath := filepath.Join(mountDir, name)
+				output, err := exec.Command("duckdb", dbPath, "-c", `
+					PRAGMA disable_checkpoint_on_shutdown;
+					CREATE TABLE test_table(id INTEGER);
+					INSERT INTO test_table VALUES (1), (2);
+				`).CombinedOutput()
+				require.NoError(t, err, "Failed to create table: %s", output)
 
-	// Now run a CHECKPOINT command that should flush the WAL to the database and delelte it
-	checkpointCmd := exec.Command("duckdb", dbFilePath, "-c", "CHECKPOINT;")
-	output, err = checkpointCmd.CombinedOutput()
-	require.NoError(t, err, "Failed to checkpoint: %s", string(output))
+				require.FileExists(t, dbPath+".wal")
+				versions, err := sm.GetFileVersions(ctx, name)
+				require.NoError(t, err)
+				require.Empty(t, versions, "writes should stay unpublished until CHECKPOINT")
 
-	// WAL file should not exist anymore
-	_, err = os.Stat(walFilePath)
-	require.Error(t, err, "WAL file should not exist after checkpoint")
-	require.True(t, os.IsNotExist(err), "Error should indicate WAL file does not exist")
+				output, err = exec.Command("duckdb", dbPath, "-c", "CHECKPOINT;").CombinedOutput()
+				require.NoError(t, err, "Failed to checkpoint: %s", output)
 
-	// Now try to read from the database to verify it's still functional
-	// The data should have been properly saved during checkpoint
-	queryCmd := exec.Command("duckdb", dbFilePath, "-c", "SELECT * FROM test_table;")
-	output, err = queryCmd.CombinedOutput()
-	require.NoError(t, err, "Failed to query database: %s", string(output))
+				_, err = os.Stat(dbPath + ".wal")
+				require.ErrorIs(t, err, os.ErrNotExist, "CHECKPOINT should remove the WAL companion")
 
-	// Verify the output contains our test value
-	require.Contains(t, string(output), "test value 1", "Database should contain our test data")
-	require.Contains(t, string(output), "test value 2", "Database should contain our test data")
+				entries, err := os.ReadDir(mountDir)
+				require.NoError(t, err)
+				for _, entry := range entries {
+					require.NotEqual(t, name+".wal", entry.Name(), "directory should not list a removed WAL companion")
+				}
 
-	// Check for any errors from the FUSE server
-	select {
-	case err := <-errChan:
-		require.NoError(t, err, "FUSE server reported an error")
-	default:
-		// No error, which is good
+				versions, err = sm.GetFileVersions(ctx, name)
+				require.NoError(t, err)
+				require.Len(t, versions, 1, "CHECKPOINT should publish one version")
+				select {
+				case err := <-errChan:
+					require.NoError(t, err, "FUSE server reported an error")
+				default:
+				}
+			}) {
+				return
+			}
+
+			db := quackfstest.SetupDB(t)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			restarted := storage.NewManager(db, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
+			mountDir, unmount, errChan := mountFuse(t, restarted, walDir)
+			defer unmount()
+
+			output, err := exec.Command("duckdb", filepath.Join(mountDir, name),
+				"-readonly", "-csv", "-noheader", "-c", "SELECT id FROM test_table ORDER BY id;").CombinedOutput()
+			require.NoError(t, err, "Failed to query after restarting: %s", output)
+			require.Equal(t, "1\n2", strings.TrimSpace(string(output)))
+			select {
+			case err := <-errChan:
+				require.NoError(t, err, "FUSE server reported an error")
+			default:
+			}
+		})
 	}
 }
 
@@ -417,13 +435,19 @@ func setupFuseMount(t *testing.T) (string, *storage.Manager, func(), chan error)
 }
 
 func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Manager, func(), chan error) {
+	sm, smCleanup := quackfstest.SetupStorageManager(t)
+	t.Cleanup(smCleanup)
+	mountDir, unmount, errChan := mountFuse(t, sm, walDir)
+	return mountDir, sm, unmount, errChan
+}
+
+func mountFuse(t *testing.T, sm *storage.Manager, walDir string) (string, func(), chan error) {
+	t.Helper()
 	// Create a temporary mount directory
 	mountDir, err := os.MkdirTemp("", "fusemnt")
 	if err != nil {
 		t.Fatalf("TempDir error: %v", err)
 	}
-
-	sm, smCleanup := quackfstest.SetupStorageManager(t)
 
 	// Create a test log
 	log := logger.New(os.Stderr)
@@ -451,7 +475,6 @@ func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Man
 		fuse.Unmount(mountDir)
 		conn.Close()
 		os.RemoveAll(mountDir)
-		smCleanup()
 	}
 
 	if err := waitForMount(mountDir); err != nil {
@@ -459,7 +482,7 @@ func setupFuseMountWithWALDir(t *testing.T, walDir string) (string, *storage.Man
 		t.Fatal(err)
 	}
 
-	return mountDir, sm, cleanup, errChan
+	return mountDir, cleanup, errChan
 }
 
 func TestOpenDatabaseFileUsesDirectIO(t *testing.T) {

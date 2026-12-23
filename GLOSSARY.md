@@ -49,9 +49,9 @@ The set of chunks a read assembles: all chunks in **Snapshot Layers** up to and 
 _Avoid_: overlapping chunks, visible layers
 
 **Database File**:
-A `.duckdb` file in the mount whose contents are assembled from **Snapshot Layers** plus the **Active Layer**.
+A DuckDB file in the mount whose contents are assembled from **Snapshot Layers** plus the **Active Layer**. Its name ends in `.duckdb` or is one of the legacy names `duckdb` and `tmp`.
 _Avoid_: db file, main file
 
 **WAL Companion**:
-The `.duckdb.wal` file DuckDB writes alongside a **Database File**; DuckDB CHECKPOINT removes it, which triggers a **Checkpoint**.
+The file DuckDB writes alongside a **Database File**, named by appending `.wal` to the database filename. DuckDB's `CHECKPOINT` removes it, which triggers a **Checkpoint**.
 _Avoid_: WAL sidecar, journal

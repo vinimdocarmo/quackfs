@@ -3,6 +3,8 @@ package storage
 import (
 	"fmt"
 	"strings"
+
+	"github.com/vinimdocarmo/quackfs/internal/storage/wal"
 )
 
 const (
@@ -19,13 +21,12 @@ const (
 	MaxCloneTargetBytes = maxFilenameComponentBytes - walSuffixBytes
 )
 
-// IsValidFileName reports whether filename follows the legacy FUSE filesystem
-// naming rules for database and WAL files. This intentionally keeps accepting
-// bare names like "tmp", "duckdb", and "duckdb.wal" for existing files.
+// IsValidFileName reports whether filename follows the FUSE filesystem naming
+// rules for database files and their WAL companions, including legacy names.
 func IsValidFileName(filename string) bool {
-	return filename == "duckdb.wal" || filename == "duckdb" || filename == "tmp" ||
+	return wal.IsLegacyDatabaseFile(filename) ||
 		(len(filename) > 0 && filename[0] != '.' && (strings.HasSuffix(filename, ".duckdb") ||
-			strings.HasSuffix(filename, ".duckdb.wal")))
+			wal.IsWALFile(filename)))
 }
 
 // IsValidDatabaseFilename reports whether filename can be used as the target

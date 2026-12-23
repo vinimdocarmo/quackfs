@@ -56,8 +56,7 @@ func TestCloneTargetCompanionWALAndLegacyFUSENames(t *testing.T) {
 	assert.True(t, storage.IsValidFileName(walName))
 	assert.True(t, wal.IsWALFile(walName))
 
-	// The general FUSE whitelist remains unchanged for legacy files.
-	for _, legacyName := range []string{"tmp", "duckdb", "duckdb.wal"} {
+	for _, legacyName := range []string{"tmp", "duckdb", "duckdb.wal", "tmp.wal"} {
 		assert.True(t, storage.IsValidFileName(legacyName), legacyName)
 		assert.False(t, storage.IsValidDatabaseFilename(legacyName), legacyName)
 	}

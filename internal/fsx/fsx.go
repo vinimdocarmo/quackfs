@@ -172,6 +172,9 @@ func (dir Dir) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	}
 
 	for _, file := range files {
+		if wal.IsWALFile(file.Name) {
+			continue
+		}
 		all = append(all, fuse.Dirent{Name: file.Name, Type: fuse.DT_File})
 	}
 
