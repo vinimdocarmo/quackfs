@@ -510,15 +510,11 @@ func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWA
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
-	published, err := mgr.publisher.Publish(ctx, mgr.snapshotCandidate(fileID, filename, tag, fromWAL))
-	if err != nil {
-		return err
-	}
-	if published != nil {
+	result, err := mgr.publisher.Publish(ctx, mgr.snapshotCandidate(fileID, filename, tag, fromWAL))
+	if result.Publication != nil || result.CandidateAlreadyCommitted {
 		delete(mgr.activeLayers, fileID)
 	}
-
-	return nil
+	return err
 }
 
 // snapshotCandidate copies the file's active layer into an immutable

@@ -43,6 +43,14 @@ type Publication struct {
 	FromWAL   bool
 }
 
+// PublishResult reports the Publication that satisfies the current request.
+// CandidateAlreadyCommitted reports whether this call confirmed an earlier
+// commit of the same Candidate, even if the current request fails.
+type PublishResult struct {
+	Publication               *Publication
+	CandidateAlreadyCommitted bool
+}
+
 // ObjectStore is the subset of object storage used by the Publisher.
 type ObjectStore interface {
 	// PutObject stores an immutable object or succeeds if it already exists.
@@ -108,6 +116,11 @@ type uncertainCommit struct {
 	chunks []metadata.Chunk
 }
 
+// The chunk comparison also covers gap flags absent from the digest.
+func (u uncertainCommit) matchesCandidate(digest [sha256.Size]byte, chunks []metadata.Chunk) bool {
+	return u.digest == digest && slices.Equal(u.chunks, chunks)
+}
+
 // reservationKey is the reservation key namespace: WAL checkpoints share the
 // "wal" key; tagged versions use "version:"+tag.
 func (r request) reservationKey() string {
@@ -118,10 +131,10 @@ func (r request) reservationKey() string {
 }
 
 // WAL checkpoints generate a fresh tag on each call, so a retry matches by
-// candidate. The chunk comparison also covers gap flags absent from the digest.
-func (r request) matches(confirmed uncertainCommit, chunks []metadata.Chunk) bool {
+// candidate.
+func (r request) matches(confirmed Publication, sameCandidate bool) bool {
 	if r.fromWAL {
-		return confirmed.FromWAL && r.digest == confirmed.digest && slices.Equal(chunks, confirmed.chunks)
+		return confirmed.FromWAL && sameCandidate
 	}
 	return r.tag == confirmed.Tag
 }
@@ -178,25 +191,28 @@ func (p *Publisher) HasUncertainCommit(fileID uint64) bool {
 // publication already satisfies this request, it returns the confirmed
 // Publication without publishing again.
 //
-// A nil *Publication with a nil error means nothing was published and
-// nothing needed to be: the candidate had no data.
-func (p *Publisher) Publish(ctx context.Context, candidate Candidate) (*Publication, error) {
+// A nil Publication with a nil error means nothing needed to be published
+// because the Candidate had no data.
+func (p *Publisher) Publish(ctx context.Context, candidate Candidate) (PublishResult, error) {
 	req := request{tag: candidate.Tag, fromWAL: candidate.FromWAL, digest: candidateDigest(candidate)}
+	var candidateAlreadyCommitted bool
 	for {
-		retryInNewTransaction, published, err := p.publishTransaction(ctx, candidate, req)
+		retryInNewTransaction, result, err := p.publishTransaction(ctx, candidate, req)
+		candidateAlreadyCommitted = candidateAlreadyCommitted || result.CandidateAlreadyCommitted
 		if err != nil || !retryInNewTransaction {
-			return published, err
+			result.CandidateAlreadyCommitted = candidateAlreadyCommitted
+			return result, err
 		}
 	}
 }
 
 // publishTransaction reports whether it committed a new upload reservation
 // and the caller must retry under a fresh transaction before uploading.
-func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, published *Publication, err error) {
+func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate, req request) (retryInNewTransaction bool, result PublishResult, err error) {
 	tx, err := p.committer.Begin(ctx)
 	if err != nil {
 		p.log.Error("Failed to begin transaction", "error", err)
-		return false, nil, err
+		return false, result, err
 	}
 	defer tx.Rollback()
 
@@ -204,21 +220,25 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 
 	confirmed, err := p.lockAndReconcile(ctx, meta, candidate.FileID)
 	if err != nil {
-		return false, nil, err
+		return false, result, err
 	}
-	if confirmed != nil && req.matches(*confirmed, candidate.Chunks) {
-		return false, &confirmed.Publication, nil
+	if confirmed != nil {
+		result.CandidateAlreadyCommitted = confirmed.matchesCandidate(req.digest, candidate.Chunks)
+		if req.matches(confirmed.Publication, result.CandidateAlreadyCommitted) {
+			result.Publication = &confirmed.Publication
+			return false, result, nil
+		}
 	}
 
 	// Check if file has a head pointer, if so it's in read-only mode
 	_, headTag, err := meta.GetHeadVersion(ctx, candidate.FileID)
 	if err == nil {
 		p.log.Error("Cannot publish file with head pointing to version", "filename", candidate.Filename, "fileID", candidate.FileID, "tag", headTag)
-		return false, nil, fmt.Errorf("cannot checkpoint file: %w, use DeleteHead first", &types.ReadOnlyError{Filename: candidate.Filename, Head: headTag})
+		return false, result, fmt.Errorf("cannot checkpoint file: %w, use DeleteHead first", &types.ReadOnlyError{Filename: candidate.Filename, Head: headTag})
 	}
 	if err != types.ErrNotFound {
 		p.log.Error("Failed to check head version", "fileID", candidate.FileID, "error", err)
-		return false, nil, fmt.Errorf("failed to check head version: %w", err)
+		return false, result, fmt.Errorf("failed to check head version: %w", err)
 	}
 
 	_, err = meta.GetVersionIDByFileAndTag(ctx, candidate.FileID, candidate.Tag)
@@ -228,16 +248,16 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 			name = fmt.Sprintf("file %d", candidate.FileID)
 		}
 		p.log.Error("Version tag already exists for file", "filename", name, "fileID", candidate.FileID, "tag", candidate.Tag)
-		return false, nil, fmt.Errorf("version tag %q already exists for file %s", candidate.Tag, name)
+		return false, result, fmt.Errorf("version tag %q already exists for file %s", candidate.Tag, name)
 	}
 	if err != types.ErrNotFound {
 		p.log.Error("Failed to check existing version tag", "tag", candidate.Tag, "error", err)
-		return false, nil, fmt.Errorf("failed to check existing version tag: %w", err)
+		return false, result, fmt.Errorf("failed to check existing version tag: %w", err)
 	}
 
 	if len(candidate.Data) == 0 {
 		p.log.Warn("No data to publish", "fileID", candidate.FileID)
-		return false, nil, nil
+		return false, result, nil
 	}
 
 	key := metadata.CheckpointUploadKey{
@@ -248,73 +268,74 @@ func (p *Publisher) publishTransaction(ctx context.Context, candidate Candidate,
 	uploadID, err := meta.FindCheckpointUploadReservation(ctx, key)
 	if err == types.ErrNotFound {
 		if err := meta.ReserveCheckpointUpload(ctx, key); err != nil {
-			return false, nil, fmt.Errorf("failed to reserve checkpoint upload: %w", err)
+			return false, result, fmt.Errorf("failed to reserve checkpoint upload: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
-			return false, nil, fmt.Errorf("failed to commit checkpoint reservation: %w", err)
+			return false, result, fmt.Errorf("failed to commit checkpoint reservation: %w", err)
 		}
-		return true, nil, nil
+		return true, result, nil
 	}
 	if err != nil {
-		return false, nil, fmt.Errorf("failed to find checkpoint reservation: %w", err)
+		return false, result, fmt.Errorf("failed to find checkpoint reservation: %w", err)
 	}
 
 	versionID, err := meta.InsertVersion(ctx, candidate.Tag)
 	if err != nil {
 		p.log.Error("Failed to insert new version", "tag", candidate.Tag, "error", err)
-		return false, nil, fmt.Errorf("failed to insert new version: %w", err)
+		return false, result, fmt.Errorf("failed to insert new version: %w", err)
 	}
 
 	objectKey := "layers/" + uploadID.String()
 	layerID, err := meta.InsertLayer(ctx, versionID, objectKey)
 	if err != nil {
 		p.log.Error("Failed to insert layer", "error", err)
-		return false, nil, err
+		return false, result, err
 	}
 
 	err = p.objects.PutObject(ctx, objectKey, candidate.Data)
 	if err != nil {
 		p.log.Error("Failed to upload data to object store", "error", err)
-		return false, nil, fmt.Errorf("failed to upload data to object store: %w", err)
+		return false, result, fmt.Errorf("failed to upload data to object store: %w", err)
 	}
 
 	err = meta.AttachLayerToFile(ctx, candidate.FileID, layerID)
 	if err != nil {
 		p.log.Error("Failed to attach layer to file", "error", err)
-		return false, nil, fmt.Errorf("failed to attach layer to file: %w", err)
+		return false, result, fmt.Errorf("failed to attach layer to file: %w", err)
 	}
 
 	chunks, err := rebaseGapChunks(ctx, meta, candidate.FileID, candidate.Chunks)
 	if err != nil {
-		return false, nil, err
+		return false, result, err
 	}
 	for _, c := range chunks {
 		err = meta.InsertChunk(ctx, layerID, c)
 		if err != nil {
 			p.log.Error("Failed to commit layer's chunks", "error", err)
-			return false, nil, fmt.Errorf("failed to commit layer's chunks: %w", err)
+			return false, result, fmt.Errorf("failed to commit layer's chunks: %w", err)
 		}
 	}
 
 	if err := meta.DeleteCheckpointUploadReservation(ctx, uploadID); err != nil {
-		return false, nil, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
+		return false, result, fmt.Errorf("failed to delete checkpoint reservation: %w", err)
 	}
 
-	result := Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}
+	published := Publication{LayerID: layerID, VersionID: versionID, Tag: req.tag, FromWAL: req.fromWAL}
 	err = tx.Commit()
 	if err != nil {
 		p.uncertainCommits[candidate.FileID] = uncertainCommit{
-			Publication: result,
+			Publication: published,
 			digest:      req.digest,
 			chunks:      candidate.Chunks,
 		}
 		p.log.Error("Failed to commit transaction", "error", err)
-		return false, nil, fmt.Errorf("failed to commit transaction: %w", err)
+		return false, result, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	p.log.Debug("Publication successful", "layerID", layerID, "objectKey", objectKey)
 
-	return false, &result, nil
+	result.Publication = &published
+	return false, result, nil
 }
 
 // Reconcile resolves an uncertain commit for fileID: it determines whether
