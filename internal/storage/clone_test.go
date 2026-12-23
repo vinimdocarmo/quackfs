@@ -67,10 +67,11 @@ func (s *recordingObjectStore) objectCount() int {
 }
 
 type countingObjectStore struct {
-	inner quackfstest.ObjectStore
-	mu    sync.Mutex
-	puts  int
-	gets  int
+	inner      quackfstest.ObjectStore
+	mu         sync.Mutex
+	puts       int
+	gets       int
+	downloaded int
 }
 
 func (s *countingObjectStore) PutObject(ctx context.Context, key string, data []byte) error {
@@ -81,10 +82,19 @@ func (s *countingObjectStore) PutObject(ctx context.Context, key string, data []
 }
 
 func (s *countingObjectStore) GetObject(ctx context.Context, key string, dataRange [2]uint64) ([]byte, error) {
+	data, err := s.inner.GetObject(ctx, key, dataRange)
 	s.mu.Lock()
 	s.gets++
+	s.downloaded += len(data)
 	s.mu.Unlock()
-	return s.inner.GetObject(ctx, key, dataRange)
+	return data, err
+}
+
+// downloadedBytes is the total number of bytes GetObject has returned.
+func (s *countingObjectStore) downloadedBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.downloaded
 }
 
 func (s *countingObjectStore) counts() (puts, gets int) {
