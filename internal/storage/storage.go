@@ -209,9 +209,9 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 	meta := mgr.metaStore.WithTx(tx)
 
 	fileID, err := meta.GetFileIDByName(ctx, filename)
-	if fileID == 0 {
+	if errors.Is(err, types.ErrNotFound) {
 		mgr.log.Error("File not found", "filename", filename)
-		return nil, fmt.Errorf("file not found")
+		return nil, types.ErrNotFound
 	}
 	if err != nil {
 		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)

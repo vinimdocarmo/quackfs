@@ -120,6 +120,30 @@ func TestFileEmptyWriteNonZeroOffset(t *testing.T) {
 	require.Equal(t, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00hello", string(data))
 }
 
+func TestDatabaseFileReadErrno(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want fuse.Errno
+	}{
+		{"missing file", types.ErrNotFound, fuse.ENOENT},
+		{"missing head layer", fmt.Errorf("failed to fetch layer for head version: %w", types.ErrNotFound), fuse.EIO},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file := &dbFile{
+				name: "test.duckdb",
+				sm:   &fakeFileStore{readErr: tt.err},
+				log:  log.New(io.Discard),
+			}
+
+			err := file.Read(context.Background(), &fuse.ReadRequest{Size: 1}, &fuse.ReadResponse{})
+			require.Equal(t, tt.want, fuse.ToErrno(err))
+		})
+	}
+}
+
 func TestStorageCheckpointOnDuckDBCheckpoint(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
