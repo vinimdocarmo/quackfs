@@ -96,7 +96,7 @@ class Screen:
             self.newline()
         if 0 <= self.row < self.rows and 0 <= self.col < self.cols:
             self.grid[self.row][self.col] = ch
-            # The first character of a version tag is in column 1. Its
+            # The first character of a Version Tag is in column 1. Its
             # background distinguishes the selected row even if the text is unchanged.
             if self.col == 1:
                 self.selected_rows[self.row] = self.selected_style
@@ -401,7 +401,7 @@ def main():
     try:
         if args.plain:
             terminal.wait_for(lambda: terminal.status is not None, "the narrow-terminal output")
-            if b"Version history for file:" not in terminal.raw or b"\x1b[?1049h" in terminal.raw:
+            if b"Snapshot history for Database File:" not in terminal.raw or b"\x1b[?1049h" in terminal.raw:
                 raise RuntimeError("expected plain history without an alternate screen")
         else:
             drive(terminal, keys, sent, snapshots)

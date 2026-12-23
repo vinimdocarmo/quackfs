@@ -26,12 +26,12 @@ func TestReadFileLookup(t *testing.T) {
 	mgr := storage.NewManager(reader, nil, logger.New(os.Stderr))
 
 	filename := "read-lookup-" + uuid.NewString() + ".duckdb"
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := reader.ExecContext(cleanupCtx, "DELETE FROM files WHERE id = $1", fileID)
+		_, err := reader.ExecContext(cleanupCtx, "DELETE FROM database_files WHERE id = $1", databaseFileID)
 		require.NoError(t, err)
 	})
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("hello from CR-D-10"), 0))
@@ -51,7 +51,7 @@ func TestReadFileLookup(t *testing.T) {
 	blockingTx, err := lockDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer blockingTx.Rollback()
-	_, err = blockingTx.ExecContext(ctx, "LOCK TABLE files IN ACCESS EXCLUSIVE MODE")
+	_, err = blockingTx.ExecContext(ctx, "LOCK TABLE database_files IN ACCESS EXCLUSIVE MODE")
 	require.NoError(t, err)
 
 	t.Run("statement timeout", func(t *testing.T) {
@@ -86,7 +86,7 @@ func TestReadFileLookup(t *testing.T) {
 			err := blockingTx.QueryRowContext(ctx, `
 				SELECT EXISTS (
 					SELECT 1 FROM pg_locks
-					WHERE pid = $1 AND relation = 'files'::regclass AND NOT granted
+					WHERE pid = $1 AND relation = 'database_files'::regclass AND NOT granted
 				)`, readerPID).Scan(&blocked)
 			require.NoError(t, err)
 			if blocked {

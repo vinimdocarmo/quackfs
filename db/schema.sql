@@ -1,13 +1,13 @@
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 
--- Create files table
-CREATE TABLE IF NOT EXISTS files (
+-- Create database_files table
+CREATE TABLE IF NOT EXISTS database_files (
     id BIGSERIAL PRIMARY KEY,
     name TEXT UNIQUE NOT NULL
 );
 
--- Create versions table
-CREATE TABLE IF NOT EXISTS versions (
+-- Create version_tags table
+CREATE TABLE IF NOT EXISTS version_tags (
     id BIGSERIAL PRIMARY KEY,
     tag TEXT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -17,46 +17,46 @@ CREATE TABLE IF NOT EXISTS versions (
 CREATE TABLE IF NOT EXISTS snapshot_layers (
     id BIGSERIAL PRIMARY KEY,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    version_id BIGINT NOT NULL UNIQUE REFERENCES versions(id),
+    version_tag_id BIGINT NOT NULL UNIQUE REFERENCES version_tags(id),
     object_key VARCHAR(255) NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS checkpoint_upload_reservations (
-    upload_id UUID PRIMARY KEY,
-    file_id BIGINT NOT NULL REFERENCES files(id),
+CREATE TABLE IF NOT EXISTS reservations (
+    reservation_id UUID PRIMARY KEY,
+    database_file_id BIGINT NOT NULL REFERENCES database_files(id),
     request_key TEXT NOT NULL,
     candidate_sha256 BYTEA NOT NULL CHECK (octet_length(candidate_sha256) = 32),
-    UNIQUE (file_id, request_key, candidate_sha256)
+    UNIQUE (database_file_id, request_key, candidate_sha256)
 );
 
--- Create file_snapshot_layers join table
-CREATE TABLE IF NOT EXISTS file_snapshot_layers (
-    file_id BIGINT NOT NULL REFERENCES files(id),
+-- Create layer_references join table
+CREATE TABLE IF NOT EXISTS layer_references (
+    database_file_id BIGINT NOT NULL REFERENCES database_files(id),
     snapshot_layer_id BIGINT NOT NULL REFERENCES snapshot_layers(id),
-    PRIMARY KEY (file_id, snapshot_layer_id)
+    PRIMARY KEY (database_file_id, snapshot_layer_id)
 );
 
 -- Create chunks table with proper index creation and range columns
 CREATE TABLE IF NOT EXISTS chunks (
     id BIGSERIAL PRIMARY KEY,
     snapshot_layer_id BIGINT NOT NULL REFERENCES snapshot_layers(id),
-    layer_range INT8RANGE NOT NULL,
-    file_range INT8RANGE NOT NULL,
+    snapshot_layer_range INT8RANGE NOT NULL,
+    database_file_range INT8RANGE NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    -- for any given snapshot_layer_id, there should be no overlapping layer_ranges
-    EXCLUDE USING GIST (snapshot_layer_id WITH =, layer_range WITH &&)
+    -- for any given snapshot_layer_id, there should be no overlapping snapshot_layer_ranges
+    EXCLUDE USING GIST (snapshot_layer_id WITH =, snapshot_layer_range WITH &&)
 );
 
--- Create heads table to track which version a file is currently pointing to
+-- Create heads table to track which Snapshot a Database File's Head pins
 CREATE TABLE IF NOT EXISTS heads (
     id BIGSERIAL PRIMARY KEY,
-    file_id BIGINT NOT NULL REFERENCES files(id),
-    version_id BIGINT NOT NULL REFERENCES versions(id),
+    database_file_id BIGINT NOT NULL REFERENCES database_files(id),
+    version_tag_id BIGINT NOT NULL REFERENCES version_tags(id),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (file_id)
+    UNIQUE (database_file_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
-CREATE INDEX IF NOT EXISTS idx_versions_tag ON versions(tag);
-CREATE INDEX IF NOT EXISTS idx_file_snapshot_layers_snapshot_layer_id ON file_snapshot_layers(snapshot_layer_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_layer_range ON chunks USING GIST(snapshot_layer_id, file_range);
+CREATE INDEX IF NOT EXISTS idx_database_files_name ON database_files(name);
+CREATE INDEX IF NOT EXISTS idx_version_tags_tag ON version_tags(tag);
+CREATE INDEX IF NOT EXISTS idx_layer_references_snapshot_layer_id ON layer_references(snapshot_layer_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_snapshot_layer_id_database_file_range ON chunks USING GIST(snapshot_layer_id, database_file_range);

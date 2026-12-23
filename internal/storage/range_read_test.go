@@ -22,7 +22,7 @@ func TestSmallReadOfLargeChunkDownloadsOnlyTheWindow(t *testing.T) {
 	const gapSize = 16 << 20
 	const readSize = 4096
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	// Writing past EOF stages the whole [0, gapSize) gap as one chunk.
@@ -44,17 +44,17 @@ func TestSmallReadOfLargeChunkDownloadsOnlyTheWindow(t *testing.T) {
 	require.LessOrEqual(t, store.downloadedBytes()-before, 8)
 }
 
-// TestRangeReadAcrossOverlappingLayersIsByteIdentical reads windows that cut
-// through chunks from several Snapshot Layers and the Active Layer.
-func TestRangeReadAcrossOverlappingLayersIsByteIdentical(t *testing.T) {
+// TestRangeReadAcrossSnapshotLayersIsByteIdentical reads windows that cut
+// through chunks from several Snapshot Layers and the Active Snapshot Layer.
+func TestRangeReadAcrossSnapshotLayersIsByteIdentical(t *testing.T) {
 	store := &countingObjectStore{inner: quackfstest.NewTestObjectStore(t)}
 	mgr, cleanup := quackfstest.SetupStorageManagerWithObjectStore(t, store)
 	defer cleanup()
 
 	ctx := context.Background()
-	filename := "layers.duckdb"
+	filename := "snapshot-layers.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	require.NoError(t, mgr.WriteFile(ctx, filename, bytes.Repeat([]byte{'A'}, 20), 0))
@@ -72,7 +72,7 @@ func TestRangeReadAcrossOverlappingLayersIsByteIdentical(t *testing.T) {
 			end := min(offset+size, len(want))
 			require.Equal(t, want[offset:end], got, "read [%d, %d)", offset, offset+size)
 			require.Len(t, got, cap(got), "read [%d, %d)", offset, offset+size)
-			require.LessOrEqual(t, store.downloadedBytes()-before, 2*size, "read [%d, %d) downloads at most one window per layer", offset, offset+size)
+			require.LessOrEqual(t, store.downloadedBytes()-before, 2*size, "read [%d, %d) downloads at most one window per Snapshot Layer", offset, offset+size)
 		}
 	}
 }

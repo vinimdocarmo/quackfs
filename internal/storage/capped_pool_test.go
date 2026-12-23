@@ -32,7 +32,7 @@ func TestCommittedChunkReadOnCappedPool(t *testing.T) {
 			ctx := context.Background()
 			const filename = "capped_pool.duckdb"
 			want := []byte("committed chunk")
-			_, err := mgr.InsertFile(ctx, filename)
+			_, err := mgr.InsertDatabaseFile(ctx, filename)
 			require.NoError(t, err)
 			require.NoError(t, mgr.WriteFile(ctx, filename, want, 0))
 			require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))

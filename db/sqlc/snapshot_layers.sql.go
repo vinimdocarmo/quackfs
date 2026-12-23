@@ -9,124 +9,45 @@ import (
 	"context"
 )
 
-const attachLayerToFile = `-- name: AttachLayerToFile :exec
+const addLayerReference = `-- name: AddLayerReference :exec
 INSERT INTO
-    file_snapshot_layers (file_id, snapshot_layer_id)
+    layer_references (database_file_id, snapshot_layer_id)
 VALUES
     ($1, $2)
 `
 
-type AttachLayerToFileParams struct {
-	FileID          uint64 `json:"fileId"`
+type AddLayerReferenceParams struct {
+	DatabaseFileID  uint64 `json:"databaseFileId"`
 	SnapshotLayerID uint64 `json:"snapshotLayerId"`
 }
 
-func (q *Queries) AttachLayerToFile(ctx context.Context, arg AttachLayerToFileParams) error {
-	_, err := q.exec(ctx, q.attachLayerToFileStmt, attachLayerToFile, arg.FileID, arg.SnapshotLayerID)
+func (q *Queries) AddLayerReference(ctx context.Context, arg AddLayerReferenceParams) error {
+	_, err := q.exec(ctx, q.addLayerReferenceStmt, addLayerReference, arg.DatabaseFileID, arg.SnapshotLayerID)
 	return err
 }
 
-const copyFileSnapshotLayers = `-- name: CopyFileSnapshotLayers :exec
+const copyLayerReferences = `-- name: CopyLayerReferences :exec
 INSERT INTO
-    file_snapshot_layers (file_id, snapshot_layer_id)
+    layer_references (database_file_id, snapshot_layer_id)
 SELECT
     $1::BIGINT,
-    fsl.snapshot_layer_id
+    lr.snapshot_layer_id
 FROM
-    file_snapshot_layers fsl
+    layer_references lr
 WHERE
-    fsl.file_id = $2::BIGINT
-    AND fsl.snapshot_layer_id <= $3::BIGINT
+    lr.database_file_id = $2::BIGINT
+    AND lr.snapshot_layer_id <= $3::BIGINT
 `
 
-type CopyFileSnapshotLayersParams struct {
-	TargetFileID int64 `json:"targetFileID"`
-	SourceFileID int64 `json:"sourceFileID"`
-	UpToLayerID  int64 `json:"upToLayerID"`
+type CopyLayerReferencesParams struct {
+	TargetDatabaseFileID int64 `json:"targetDatabaseFileID"`
+	SourceDatabaseFileID int64 `json:"sourceDatabaseFileID"`
+	UpToSnapshotLayerID  int64 `json:"upToSnapshotLayerID"`
 }
 
-func (q *Queries) CopyFileSnapshotLayers(ctx context.Context, arg CopyFileSnapshotLayersParams) error {
-	_, err := q.exec(ctx, q.copyFileSnapshotLayersStmt, copyFileSnapshotLayers, arg.TargetFileID, arg.SourceFileID, arg.UpToLayerID)
+func (q *Queries) CopyLayerReferences(ctx context.Context, arg CopyLayerReferencesParams) error {
+	_, err := q.exec(ctx, q.copyLayerReferencesStmt, copyLayerReferences, arg.TargetDatabaseFileID, arg.SourceDatabaseFileID, arg.UpToSnapshotLayerID)
 	return err
-}
-
-const getLayerIDByFileAndVersionID = `-- name: GetLayerIDByFileAndVersionID :one
-SELECT
-    snapshot_layers.id
-FROM
-    snapshot_layers
-INNER JOIN
-    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
-WHERE
-    file_snapshot_layers.file_id = $1 AND snapshot_layers.version_id = $2
-`
-
-type GetLayerIDByFileAndVersionIDParams struct {
-	FileID    uint64 `json:"fileId"`
-	VersionID uint64 `json:"versionId"`
-}
-
-func (q *Queries) GetLayerIDByFileAndVersionID(ctx context.Context, arg GetLayerIDByFileAndVersionIDParams) (uint64, error) {
-	row := q.queryRow(ctx, q.getLayerIDByFileAndVersionIDStmt, getLayerIDByFileAndVersionID, arg.FileID, arg.VersionID)
-	var id uint64
-	err := row.Scan(&id)
-	return id, err
-}
-
-const getLayersByFileID = `-- name: GetLayersByFileID :many
-SELECT
-    snapshot_layers.id,
-    file_snapshot_layers.file_id,
-    snapshot_layers.version_id,
-    versions.tag,
-    snapshot_layers.object_key
-FROM
-    snapshot_layers
-INNER JOIN
-    file_snapshot_layers ON file_snapshot_layers.snapshot_layer_id = snapshot_layers.id
-INNER JOIN
-    versions ON snapshot_layers.version_id = versions.id
-WHERE
-    file_snapshot_layers.file_id = $1
-ORDER BY
-    snapshot_layers.id ASC
-`
-
-type GetLayersByFileIDRow struct {
-	ID        uint64 `json:"id"`
-	FileID    uint64 `json:"fileId"`
-	VersionID uint64 `json:"versionId"`
-	Tag       string `json:"tag"`
-	ObjectKey string `json:"objectKey"`
-}
-
-func (q *Queries) GetLayersByFileID(ctx context.Context, fileID uint64) ([]GetLayersByFileIDRow, error) {
-	rows, err := q.query(ctx, q.getLayersByFileIDStmt, getLayersByFileID, fileID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []GetLayersByFileIDRow{}
-	for rows.Next() {
-		var i GetLayersByFileIDRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.FileID,
-			&i.VersionID,
-			&i.Tag,
-			&i.ObjectKey,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const getObjectKey = `-- name: GetObjectKey :one
@@ -145,21 +66,100 @@ func (q *Queries) GetObjectKey(ctx context.Context, id uint64) (string, error) {
 	return object_key, err
 }
 
-const insertLayer = `-- name: InsertLayer :one
+const getSnapshotLayerIDByDatabaseFileAndVersionTagID = `-- name: GetSnapshotLayerIDByDatabaseFileAndVersionTagID :one
+SELECT
+    snapshot_layers.id
+FROM
+    snapshot_layers
+INNER JOIN
+    layer_references ON layer_references.snapshot_layer_id = snapshot_layers.id
+WHERE
+    layer_references.database_file_id = $1 AND snapshot_layers.version_tag_id = $2
+`
+
+type GetSnapshotLayerIDByDatabaseFileAndVersionTagIDParams struct {
+	DatabaseFileID uint64 `json:"databaseFileId"`
+	VersionTagID   uint64 `json:"versionTagId"`
+}
+
+func (q *Queries) GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx context.Context, arg GetSnapshotLayerIDByDatabaseFileAndVersionTagIDParams) (uint64, error) {
+	row := q.queryRow(ctx, q.getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt, getSnapshotLayerIDByDatabaseFileAndVersionTagID, arg.DatabaseFileID, arg.VersionTagID)
+	var id uint64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getSnapshotLayersByDatabaseFileID = `-- name: GetSnapshotLayersByDatabaseFileID :many
+SELECT
+    snapshot_layers.id,
+    layer_references.database_file_id,
+    snapshot_layers.version_tag_id,
+    version_tags.tag,
+    snapshot_layers.object_key
+FROM
+    snapshot_layers
+INNER JOIN
+    layer_references ON layer_references.snapshot_layer_id = snapshot_layers.id
+INNER JOIN
+    version_tags ON snapshot_layers.version_tag_id = version_tags.id
+WHERE
+    layer_references.database_file_id = $1
+ORDER BY
+    snapshot_layers.id ASC
+`
+
+type GetSnapshotLayersByDatabaseFileIDRow struct {
+	ID             uint64 `json:"id"`
+	DatabaseFileID uint64 `json:"databaseFileId"`
+	VersionTagID   uint64 `json:"versionTagId"`
+	Tag            string `json:"tag"`
+	ObjectKey      string `json:"objectKey"`
+}
+
+func (q *Queries) GetSnapshotLayersByDatabaseFileID(ctx context.Context, databaseFileID uint64) ([]GetSnapshotLayersByDatabaseFileIDRow, error) {
+	rows, err := q.query(ctx, q.getSnapshotLayersByDatabaseFileIDStmt, getSnapshotLayersByDatabaseFileID, databaseFileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetSnapshotLayersByDatabaseFileIDRow{}
+	for rows.Next() {
+		var i GetSnapshotLayersByDatabaseFileIDRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DatabaseFileID,
+			&i.VersionTagID,
+			&i.Tag,
+			&i.ObjectKey,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const insertSnapshotLayer = `-- name: InsertSnapshotLayer :one
 INSERT INTO
-    snapshot_layers (version_id, object_key)
+    snapshot_layers (version_tag_id, object_key)
 VALUES
     ($1, $2)
 RETURNING id
 `
 
-type InsertLayerParams struct {
-	VersionID uint64 `json:"versionId"`
-	ObjectKey string `json:"objectKey"`
+type InsertSnapshotLayerParams struct {
+	VersionTagID uint64 `json:"versionTagId"`
+	ObjectKey    string `json:"objectKey"`
 }
 
-func (q *Queries) InsertLayer(ctx context.Context, arg InsertLayerParams) (uint64, error) {
-	row := q.queryRow(ctx, q.insertLayerStmt, insertLayer, arg.VersionID, arg.ObjectKey)
+func (q *Queries) InsertSnapshotLayer(ctx context.Context, arg InsertSnapshotLayerParams) (uint64, error) {
+	row := q.queryRow(ctx, q.insertSnapshotLayerStmt, insertSnapshotLayer, arg.VersionTagID, arg.ObjectKey)
 	var id uint64
 	err := row.Scan(&id)
 	return id, err

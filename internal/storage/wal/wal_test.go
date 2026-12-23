@@ -39,10 +39,10 @@ func TestIsWALFile(t *testing.T) {
 		filename string
 		want     bool
 	}{
-		{"Valid WAL file", "test.duckdb.wal", true},
-		{"Legacy duckdb companion", "duckdb.wal", true},
-		{"Legacy tmp companion", "tmp.wal", true},
-		{"Not a WAL file", "test.duckdb", false},
+		{"Valid WAL File", "test.duckdb.wal", true},
+		{"Legacy duckdb WAL File", "duckdb.wal", true},
+		{"Legacy tmp WAL File", "tmp.wal", true},
+		{"Not a WAL File", "test.duckdb", false},
 		{"Wrong extension", "test.wal", false},
 		{"Empty string", "", false},
 	}
@@ -55,7 +55,7 @@ func TestIsWALFile(t *testing.T) {
 	}
 }
 
-func TestGetDBFilename(t *testing.T) {
+func TestGetDatabaseFilename(t *testing.T) {
 	// Setup
 	logger := log.NewWithOptions(os.Stderr, log.Options{Level: log.FatalLevel})
 	mockSM := &mockStorageManager{}
@@ -63,19 +63,19 @@ func TestGetDBFilename(t *testing.T) {
 
 	// Test cases
 	tests := []struct {
-		name       string
-		walFile    string
-		wantDBFile string
+		name                 string
+		walFilename          string
+		wantDatabaseFilename string
 	}{
-		{"Simple WAL file", "test.duckdb.wal", "test.duckdb"},
+		{"Simple WAL File", "test.duckdb.wal", "test.duckdb"},
 		{"Already missing .wal", "test.duckdb", "test.duckdb"},
 		{"Empty string", "", ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := wm.GetDBFilename(tt.walFile)
-			assert.Equal(t, tt.wantDBFile, got)
+			got := wm.GetDatabaseFilename(tt.walFilename)
+			assert.Equal(t, tt.wantDatabaseFilename, got)
 		})
 	}
 }
@@ -96,7 +96,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 	testFilePath := filepath.Join(tmpDir, testFile)
 
 	// Test Create
-	t.Run("Create WAL file", func(t *testing.T) {
+	t.Run("Create WAL File", func(t *testing.T) {
 		err := wm.Create(ctx, testFile)
 		require.NoError(t, err)
 
@@ -106,7 +106,7 @@ func TestWALManagerBasicOperations(t *testing.T) {
 	})
 
 	// Test invalid file creation
-	t.Run("Create invalid WAL file", func(t *testing.T) {
+	t.Run("Create invalid WAL File", func(t *testing.T) {
 		err := wm.Create(ctx, "invalid.txt")
 		assert.Error(t, err)
 	})
@@ -140,19 +140,19 @@ func TestWALManagerBasicOperations(t *testing.T) {
 	})
 
 	// Test ListWALFiles
-	t.Run("List WAL files", func(t *testing.T) {
-		// Create another WAL file
+	t.Run("List WAL Files", func(t *testing.T) {
+		// Create another WAL File
 		anotherFile := "another.duckdb.wal"
 		err := wm.Create(ctx, anotherFile)
 		require.NoError(t, err)
 
-		// Also create a non-WAL file that should be ignored
+		// Also create a non-WAL File that should be ignored
 		nonWalFile := filepath.Join(tmpDir, "not-a-wal.txt")
 		f, err := os.Create(nonWalFile)
 		require.NoError(t, err)
 		f.Close()
 
-		// List WAL files
+		// List WAL Files
 		files, err := wm.ListWALFiles()
 		require.NoError(t, err)
 		assert.Len(t, files, 2)
@@ -225,7 +225,7 @@ func TestWALManagerRemove(t *testing.T) {
 	require.NoError(t, err)
 
 	// Test Remove
-	t.Run("Remove WAL file", func(t *testing.T) {
+	t.Run("Remove WAL File", func(t *testing.T) {
 		err := wm.Remove(ctx, testFile)
 		require.NoError(t, err)
 

@@ -11,18 +11,18 @@ const (
 	// maxFilenameComponentBytes is the filename component limit used by the
 	// Linux filesystems in the Dev Container and production environments.
 	maxFilenameComponentBytes = 255
-	// walSuffixBytes is the byte length of DuckDB's companion ".wal" suffix.
+	// walSuffixBytes is the byte length of DuckDB's ".wal" suffix for a WAL File.
 	walSuffixBytes = len(".wal")
 
 	// MaxCloneTargetBytes is the maximum byte length of a clone target.
-	// DuckDB opens a companion WAL file named <target>.wal, so the target must
+	// DuckDB opens a WAL File named <target>.wal, so the target must
 	// fit both itself and the 4-byte ".wal" suffix within the 255-byte
 	// filesystem filename component limit (255 - 4 = 251).
 	MaxCloneTargetBytes = maxFilenameComponentBytes - walSuffixBytes
 )
 
 // IsValidFileName reports whether filename follows the FUSE filesystem naming
-// rules for database files and their WAL companions, including legacy names.
+// rules for Database Files and their WAL Files, including legacy names.
 func IsValidFileName(filename string) bool {
 	return wal.IsLegacyDatabaseFile(filename) ||
 		(len(filename) > 0 && filename[0] != '.' && (strings.HasSuffix(filename, ".duckdb") ||
@@ -31,7 +31,7 @@ func IsValidFileName(filename string) bool {
 
 // IsValidDatabaseFilename reports whether filename can be used as the target
 // of a writable database clone. It is stricter than IsValidFileName: the target
-// must be a non-hidden .duckdb basename whose companion .wal fits within the
+// must be a non-hidden .duckdb basename whose WAL File fits within the
 // filesystem filename component limit, and must not contain path separators or
 // NUL bytes. Spaces, including leading spaces, are preserved verbatim.
 func IsValidDatabaseFilename(filename string) bool {

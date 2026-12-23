@@ -11,26 +11,26 @@ import (
 
 const deleteHead = `-- name: DeleteHead :exec
 DELETE FROM heads
-WHERE file_id = $1
+WHERE database_file_id = $1
 `
 
-func (q *Queries) DeleteHead(ctx context.Context, fileID uint64) error {
-	_, err := q.exec(ctx, q.deleteHeadStmt, deleteHead, fileID)
+func (q *Queries) DeleteHead(ctx context.Context, databaseFileID uint64) error {
+	_, err := q.exec(ctx, q.deleteHeadStmt, deleteHead, databaseFileID)
 	return err
 }
 
 const getAllHeads = `-- name: GetAllHeads :many
-SELECT h.file_id, f.name as file_name, v.id as version_id, v.tag as version_tag
+SELECT h.database_file_id, df.name as database_file_name, v.id as version_tag_id, v.tag as tag
 FROM heads h
-JOIN files f ON h.file_id = f.id
-JOIN versions v ON h.version_id = v.id
+JOIN database_files df ON h.database_file_id = df.id
+JOIN version_tags v ON h.version_tag_id = v.id
 `
 
 type GetAllHeadsRow struct {
-	FileID     uint64 `json:"fileId"`
-	FileName   string `json:"fileName"`
-	VersionID  uint64 `json:"versionId"`
-	VersionTag string `json:"versionTag"`
+	DatabaseFileID   uint64 `json:"databaseFileId"`
+	DatabaseFileName string `json:"databaseFileName"`
+	VersionTagID     uint64 `json:"versionTagId"`
+	Tag              string `json:"tag"`
 }
 
 func (q *Queries) GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error) {
@@ -43,10 +43,10 @@ func (q *Queries) GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error) {
 	for rows.Next() {
 		var i GetAllHeadsRow
 		if err := rows.Scan(
-			&i.FileID,
-			&i.FileName,
-			&i.VersionID,
-			&i.VersionTag,
+			&i.DatabaseFileID,
+			&i.DatabaseFileName,
+			&i.VersionTagID,
+			&i.Tag,
 		); err != nil {
 			return nil, err
 		}
@@ -61,38 +61,38 @@ func (q *Queries) GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error) {
 	return items, nil
 }
 
-const getHeadVersion = `-- name: GetHeadVersion :one
-SELECT v.id as version_id, v.tag as version_tag
+const getHeadVersionTag = `-- name: GetHeadVersionTag :one
+SELECT v.id as version_tag_id, v.tag as tag
 FROM heads h
-JOIN versions v ON h.version_id = v.id
-WHERE h.file_id = $1
+JOIN version_tags v ON h.version_tag_id = v.id
+WHERE h.database_file_id = $1
 `
 
-type GetHeadVersionRow struct {
-	VersionID  uint64 `json:"versionId"`
-	VersionTag string `json:"versionTag"`
+type GetHeadVersionTagRow struct {
+	VersionTagID uint64 `json:"versionTagId"`
+	Tag          string `json:"tag"`
 }
 
-func (q *Queries) GetHeadVersion(ctx context.Context, fileID uint64) (GetHeadVersionRow, error) {
-	row := q.queryRow(ctx, q.getHeadVersionStmt, getHeadVersion, fileID)
-	var i GetHeadVersionRow
-	err := row.Scan(&i.VersionID, &i.VersionTag)
+func (q *Queries) GetHeadVersionTag(ctx context.Context, databaseFileID uint64) (GetHeadVersionTagRow, error) {
+	row := q.queryRow(ctx, q.getHeadVersionTagStmt, getHeadVersionTag, databaseFileID)
+	var i GetHeadVersionTagRow
+	err := row.Scan(&i.VersionTagID, &i.Tag)
 	return i, err
 }
 
 const setHead = `-- name: SetHead :exec
-INSERT INTO heads (file_id, version_id)
+INSERT INTO heads (database_file_id, version_tag_id)
 VALUES ($1, $2)
-ON CONFLICT (file_id)
-DO UPDATE SET version_id = $2, created_at = CURRENT_TIMESTAMP
+ON CONFLICT (database_file_id)
+DO UPDATE SET version_tag_id = $2, created_at = CURRENT_TIMESTAMP
 `
 
 type SetHeadParams struct {
-	FileID    uint64 `json:"fileId"`
-	VersionID uint64 `json:"versionId"`
+	DatabaseFileID uint64 `json:"databaseFileId"`
+	VersionTagID   uint64 `json:"versionTagId"`
 }
 
 func (q *Queries) SetHead(ctx context.Context, arg SetHeadParams) error {
-	_, err := q.exec(ctx, q.setHeadStmt, setHead, arg.FileID, arg.VersionID)
+	_, err := q.exec(ctx, q.setHeadStmt, setHead, arg.DatabaseFileID, arg.VersionTagID)
 	return err
 }

@@ -113,7 +113,7 @@ func readFull(t *testing.T, mgr *storage.Manager, filename string) []byte {
 	return data
 }
 
-func TestCloneSharesCommittedLayersWithZeroCopy(t *testing.T) {
+func TestCloneSharesCommittedSnapshotLayersWithZeroCopy(t *testing.T) {
 	store := newRecordingObjectStore()
 	mgr, cleanup := quackfstest.SetupStorageManagerWithObjectStore(t, store)
 	defer cleanup()
@@ -122,7 +122,7 @@ func TestCloneSharesCommittedLayersWithZeroCopy(t *testing.T) {
 	source := "clone_zero_copy_source.duckdb"
 	target := "clone_zero_copy_target.duckdb"
 
-	fileID, err := mgr.InsertFile(ctx, source)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
 
 	v1 := []byte("version-one-data")
@@ -133,14 +133,14 @@ func TestCloneSharesCommittedLayersWithZeroCopy(t *testing.T) {
 	require.NoError(t, mgr.WriteFile(ctx, source, v2, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v2"))
 
-	// Uncommitted active-layer data must not be included in the clone.
-	active := []byte("uncommitted-active-layer")
+	// Uncommitted Active Snapshot Layer data must not be included in the clone.
+	active := []byte("uncommitted-active-snapshot-layer")
 	require.NoError(t, mgr.WriteFile(ctx, source, active, 0))
 
-	layersBefore, err := mgr.LoadLayersByFileID(ctx, fileID)
+	snapshotLayersBefore, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	require.NoError(t, err)
-	require.Len(t, layersBefore, 2)
-	v1LayerID := layersBefore[0].ID
+	require.Len(t, snapshotLayersBefore, 2)
+	v1SnapshotLayerID := snapshotLayersBefore[0].ID
 
 	putsBefore := store.putCount()
 	getsBefore := store.getCount()
@@ -152,25 +152,25 @@ func TestCloneSharesCommittedLayersWithZeroCopy(t *testing.T) {
 	assert.Equal(t, getsBefore, store.getCount(), "clone must not read any S3 objects")
 	assert.Equal(t, objectsBefore, store.objectCount(), "clone must not create any S3 objects")
 
-	targetVersions, err := mgr.GetFileVersions(ctx, target)
+	targetVersionTags, err := mgr.GetVersionTags(ctx, target)
 	require.NoError(t, err)
-	require.Len(t, targetVersions, 1, "clone must only include versions up to the requested tag")
-	assert.Equal(t, "v1", targetVersions[0].Tag)
+	require.Len(t, targetVersionTags, 1, "clone must only include Version Tags up to the requested tag")
+	assert.Equal(t, "v1", targetVersionTags[0].Tag)
 
-	assert.Equal(t, v1, readFull(t, mgr, target), "clone must read the requested committed version")
-	assert.Equal(t, active, readFull(t, mgr, source), "source latest view must retain uncommitted active data")
+	assert.Equal(t, v1, readFull(t, mgr, target), "clone must read the requested committed Snapshot")
+	assert.Equal(t, active, readFull(t, mgr, source), "reads of the unpinned source must include the Active Snapshot Layer")
 
 	head, err := mgr.GetHead(ctx, target)
 	require.NoError(t, err)
-	assert.Empty(t, head, "clone must start writable without a head")
+	assert.Empty(t, head, "clone must start writable without a Head")
 
-	targetID := fileIDByName(t, mgr, target)
-	targetLayers, err := mgr.LoadLayersByFileID(ctx, targetID)
+	targetID := databaseFileIDByName(t, mgr, target)
+	targetSnapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, targetID)
 	require.NoError(t, err)
-	require.Len(t, targetLayers, 1)
-	assert.Equal(t, v1LayerID, targetLayers[0].ID, "clone must share the source snapshot layer")
-	assert.Equal(t, layersBefore[0].ObjectKey, targetLayers[0].ObjectKey, "clone must share the source object key")
-	assert.NotEqual(t, fileID, targetID)
+	require.Len(t, targetSnapshotLayers, 1)
+	assert.Equal(t, v1SnapshotLayerID, targetSnapshotLayers[0].ID, "clone must share the source Snapshot Layer")
+	assert.Equal(t, snapshotLayersBefore[0].ObjectKey, targetSnapshotLayers[0].ObjectKey, "clone must share the source object key")
+	assert.NotEqual(t, databaseFileID, targetID)
 }
 
 func TestCloneAgainstLocalStackMakesNoObjectStoreRequests(t *testing.T) {
@@ -182,9 +182,9 @@ func TestCloneAgainstLocalStackMakesNoObjectStoreRequests(t *testing.T) {
 	source := "clone_localstack_source.duckdb"
 	target := "clone_localstack_target.duckdb"
 
-	_, err := mgr.InsertFile(ctx, source)
+	_, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
-	v1 := []byte("localstack-version-one")
+	v1 := []byte("localstack-version-tag-one")
 	require.NoError(t, mgr.WriteFile(ctx, source, v1, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v1"))
 
@@ -210,7 +210,7 @@ func TestCloneIndependentPostForkWritesAndCheckpoints(t *testing.T) {
 
 	base := []byte("shared-base-data")
 	require.NoError(t, func() error {
-		_, err := mgr.InsertFile(ctx, source)
+		_, err := mgr.InsertDatabaseFile(ctx, source)
 		return err
 	}())
 	require.NoError(t, mgr.WriteFile(ctx, source, base, 0))
@@ -234,13 +234,13 @@ func TestCloneIndependentPostForkWritesAndCheckpoints(t *testing.T) {
 	assert.Equal(t, expectedSource, readFull(t, mgr, source), "source must see its own post-fork write")
 	assert.Equal(t, expectedClone, readFull(t, mgr, target), "clone must see its own post-fork write")
 
-	sourceVersions, err := mgr.GetFileVersions(ctx, source)
+	sourceVersionTags, err := mgr.GetVersionTags(ctx, source)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"source-v2", "v1"}, versionTags(sourceVersions))
+	assert.Equal(t, []string{"source-v2", "v1"}, tagValues(sourceVersionTags))
 
-	cloneVersions, err := mgr.GetFileVersions(ctx, target)
+	cloneVersionTags, err := mgr.GetVersionTags(ctx, target)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"clone-v2", "v1"}, versionTags(cloneVersions))
+	assert.Equal(t, []string{"clone-v2", "v1"}, tagValues(cloneVersionTags))
 
 	// Shared pre-fork data remains unchanged and readable by both files.
 	require.NoError(t, mgr.SetHead(ctx, source, "v1"))
@@ -248,7 +248,7 @@ func TestCloneIndependentPostForkWritesAndCheckpoints(t *testing.T) {
 	require.NoError(t, mgr.SetHead(ctx, target, "v1"))
 	assert.Equal(t, base, readFull(t, mgr, target))
 
-	// Post-fork versions are independently readable via time travel.
+	// Post-fork Snapshots are independently readable via time travel.
 	require.NoError(t, mgr.SetHead(ctx, source, "source-v2"))
 	assert.Equal(t, expectedSource, readFull(t, mgr, source))
 	require.NoError(t, mgr.SetHead(ctx, target, "clone-v2"))
@@ -264,7 +264,7 @@ func TestCloneOfCloneDivergesIndependently(t *testing.T) {
 	first := "clone_of_clone_first.duckdb"
 	second := "clone_of_clone_second.duckdb"
 
-	_, err := mgr.InsertFile(ctx, source)
+	_, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
 	require.NoError(t, mgr.WriteFile(ctx, source, []byte("AAAA"), 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v1"))
@@ -281,9 +281,9 @@ func TestCloneOfCloneDivergesIndependently(t *testing.T) {
 	assert.Equal(t, []byte("BBBB"), readFull(t, mgr, first))
 	assert.Equal(t, []byte("CCCC"), readFull(t, mgr, second))
 
-	versions, err := mgr.GetFileVersions(ctx, second)
+	versionTags, err := mgr.GetVersionTags(ctx, second)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"v3", "v2", "v1"}, versionTags(versions))
+	assert.Equal(t, []string{"v3", "v2", "v1"}, tagValues(versionTags))
 
 	// Time travel across both inherited fork levels works on the clone of a clone.
 	require.NoError(t, mgr.SetHead(ctx, second, "v1"))
@@ -293,16 +293,16 @@ func TestCloneOfCloneDivergesIndependently(t *testing.T) {
 	require.NoError(t, mgr.DeleteHead(ctx, second))
 	assert.Equal(t, []byte("CCCC"), readFull(t, mgr, second))
 
-	// Cloning the middle clone at its pre-fork version excludes its post-fork layer.
+	// Cloning the middle clone at its pre-fork Version Tag excludes its post-fork Snapshot Layer.
 	older := "clone_of_clone_older.duckdb"
 	require.NoError(t, mgr.Clone(ctx, first, older, "v1"))
 	assert.Equal(t, []byte("AAAA"), readFull(t, mgr, older))
-	olderVersions, err := mgr.GetFileVersions(ctx, older)
+	olderVersionTags, err := mgr.GetVersionTags(ctx, older)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"v1"}, versionTags(olderVersions))
+	assert.Equal(t, []string{"v1"}, tagValues(olderVersionTags))
 }
 
-func TestCloneHeadsAreIndependentAcrossPreAndPostForkVersions(t *testing.T) {
+func TestCloneHeadsAreIndependentAcrossPreAndPostForkSnapshots(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
@@ -310,7 +310,7 @@ func TestCloneHeadsAreIndependentAcrossPreAndPostForkVersions(t *testing.T) {
 	source := "clone_heads_source.duckdb"
 	target := "clone_heads_target.duckdb"
 
-	_, err := mgr.InsertFile(ctx, source)
+	_, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
 	v1 := []byte("old-source")
 	require.NoError(t, mgr.WriteFile(ctx, source, v1, 0))
@@ -338,7 +338,7 @@ func TestCloneHeadsAreIndependentAcrossPreAndPostForkVersions(t *testing.T) {
 
 	require.NoError(t, mgr.SetHead(ctx, target, "v3"))
 	assert.Equal(t, postFork, readFull(t, mgr, target))
-	assert.Equal(t, v2, readFull(t, mgr, source), "setting clone head must not affect source")
+	assert.Equal(t, v2, readFull(t, mgr, source), "setting clone Head must not affect source")
 
 	require.NoError(t, mgr.DeleteHead(ctx, target))
 	targetHead, err = mgr.GetHead(ctx, target)
@@ -346,9 +346,9 @@ func TestCloneHeadsAreIndependentAcrossPreAndPostForkVersions(t *testing.T) {
 	assert.Empty(t, targetHead)
 	sourceHead, err = mgr.GetHead(ctx, source)
 	require.NoError(t, err)
-	assert.Equal(t, "v2", sourceHead, "deleting clone head must not affect source")
+	assert.Equal(t, "v2", sourceHead, "deleting clone Head must not affect source")
 
-	// The cloned file can also time-travel to its own post-fork version and back.
+	// The cloned file can also time-travel to its own post-fork Snapshot and back.
 	require.NoError(t, mgr.SetHead(ctx, target, "v3"))
 	assert.Equal(t, postFork, readFull(t, mgr, target))
 	require.NoError(t, mgr.SetHead(ctx, target, "v1"))
@@ -363,12 +363,12 @@ func TestCloneFromTimeTraveledSourceStartsWritable(t *testing.T) {
 	source := "clone_time_traveled_source.duckdb"
 	target := "clone_time_traveled_target.duckdb"
 
-	_, err := mgr.InsertFile(ctx, source)
+	_, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
-	v1 := []byte("first-version")
+	v1 := []byte("first-version-tag")
 	require.NoError(t, mgr.WriteFile(ctx, source, v1, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v1"))
-	v2 := []byte("second-version-longer")
+	v2 := []byte("second-version-tag-longer")
 	require.NoError(t, mgr.WriteFile(ctx, source, v2, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v2"))
 
@@ -377,7 +377,7 @@ func TestCloneFromTimeTraveledSourceStartsWritable(t *testing.T) {
 	require.NoError(t, mgr.Clone(ctx, source, target, "v1"))
 	head, err := mgr.GetHead(ctx, target)
 	require.NoError(t, err)
-	assert.Empty(t, head, "clone of a time-traveled source must not inherit the head")
+	assert.Empty(t, head, "clone of a time-traveled source must not inherit the Head")
 
 	v3 := []byte("clone-after-time-travel")
 	require.NoError(t, mgr.WriteFile(ctx, target, v3, 0))
@@ -386,10 +386,10 @@ func TestCloneFromTimeTraveledSourceStartsWritable(t *testing.T) {
 
 	sourceHead, err := mgr.GetHead(ctx, source)
 	require.NoError(t, err)
-	assert.Equal(t, "v1", sourceHead, "source head must remain unchanged")
+	assert.Equal(t, "v1", sourceHead, "source Head must remain unchanged")
 	assert.Equal(t, v1, readFull(t, mgr, source))
 
-	// Cloning a source with a head also works for a newer committed version.
+	// Cloning a source with a Head also works for a newer committed Snapshot.
 	newer := "clone_time_traveled_newer_target.duckdb"
 	require.NoError(t, mgr.Clone(ctx, source, newer, "v2"))
 	assert.Equal(t, v2, readFull(t, mgr, newer))
@@ -403,12 +403,12 @@ func TestCloneValidationErrors(t *testing.T) {
 	source := "clone_validation_source.duckdb"
 	existingTarget := "clone_validation_existing.duckdb"
 
-	_, err := mgr.InsertFile(ctx, source)
+	_, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
 	require.NoError(t, mgr.WriteFile(ctx, source, []byte("data"), 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v1"))
 
-	_, err = mgr.InsertFile(ctx, existingTarget)
+	_, err = mgr.InsertDatabaseFile(ctx, existingTarget)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -419,7 +419,7 @@ func TestCloneValidationErrors(t *testing.T) {
 		errContains string
 	}{
 		{"missing source", "missing_source.duckdb", "new.duckdb", "v1", "not found"},
-		{"missing version", source, "new.duckdb", "missing-version", "not found"},
+		{"missing Version Tag", source, "new.duckdb", "missing-version-tag", "not found"},
 		{"target exists", source, existingTarget, "v1", "already exists"},
 		{"wal target", source, "new.duckdb.wal", "v1", "invalid target filename"},
 		{"legacy wal target", source, "duckdb.wal", "v1", "invalid target filename"},
@@ -457,14 +457,14 @@ func TestCloneValidationErrors(t *testing.T) {
 		})
 	}
 
-	// The failed existing-target clone must not attach layers to the existing file.
-	existingID := fileIDByName(t, mgr, existingTarget)
-	layers, err := mgr.LoadLayersByFileID(ctx, existingID)
+	// The failed existing-target clone must not add Layer References to the existing file.
+	existingID := databaseFileIDByName(t, mgr, existingTarget)
+	snapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, existingID)
 	require.NoError(t, err)
-	assert.Empty(t, layers, "failed clone must not modify an existing target")
+	assert.Empty(t, snapshotLayers, "failed clone must not modify an existing target")
 
 	// Only the two explicitly created files should exist.
-	files, err := mgr.GetAllFiles(ctx)
+	files, err := mgr.GetAllDatabaseFiles(ctx)
 	require.NoError(t, err)
 	assert.Len(t, files, 2)
 }
@@ -476,7 +476,7 @@ func TestCloneAcceptsLeadingSpaceBoundaryAndMultibyteTargets(t *testing.T) {
 	ctx := context.Background()
 	source := "clone_valid_targets_source.duckdb"
 	base := []byte("base-data")
-	_, err := mgr.InsertFile(ctx, source)
+	_, err := mgr.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
 	require.NoError(t, mgr.WriteFile(ctx, source, base, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, source, "v1"))
@@ -500,7 +500,7 @@ func TestCloneAcceptsLeadingSpaceBoundaryAndMultibyteTargets(t *testing.T) {
 			require.NoError(t, mgr.Checkpoint(ctx, tc.target, "post-fork"))
 			assert.Equal(t, postFork, readFull(t, mgr, tc.target))
 
-			files, err := mgr.GetAllFiles(ctx)
+			files, err := mgr.GetAllDatabaseFiles(ctx)
 			require.NoError(t, err)
 			found := false
 			for _, file := range files {
@@ -524,7 +524,7 @@ func TestConcurrentCloneTargetCreation(t *testing.T) {
 	source := "clone_concurrent_source.duckdb"
 	target := "clone_concurrent_target.duckdb"
 
-	_, err := mgrA.InsertFile(ctx, source)
+	_, err := mgrA.InsertDatabaseFile(ctx, source)
 	require.NoError(t, err)
 	require.NoError(t, mgrA.WriteFile(ctx, source, []byte("shared"), 0))
 	require.NoError(t, mgrA.Checkpoint(ctx, source, "v1"))
@@ -553,15 +553,15 @@ func TestConcurrentCloneTargetCreation(t *testing.T) {
 	}
 	assert.Contains(t, strings.ToLower(existsErr.Error()), "already exists")
 
-	files, err := mgrA.GetAllFiles(ctx)
+	files, err := mgrA.GetAllDatabaseFiles(ctx)
 	require.NoError(t, err)
 	assert.Len(t, files, 2)
 	assert.Equal(t, []byte("shared"), readFull(t, mgrA, target))
 }
 
-func fileIDByName(t *testing.T, mgr *storage.Manager, name string) uint64 {
+func databaseFileIDByName(t *testing.T, mgr *storage.Manager, name string) uint64 {
 	t.Helper()
-	files, err := mgr.GetAllFiles(context.Background())
+	files, err := mgr.GetAllDatabaseFiles(context.Background())
 	require.NoError(t, err)
 	for _, file := range files {
 		if file.Name == name {
@@ -572,10 +572,10 @@ func fileIDByName(t *testing.T, mgr *storage.Manager, name string) uint64 {
 	return 0
 }
 
-func versionTags(versions []sqlc.Version) []string {
-	tags := make([]string, len(versions))
-	for i, version := range versions {
-		tags[i] = version.Tag
+func tagValues(versionTags []sqlc.VersionTag) []string {
+	tags := make([]string, len(versionTags))
+	for i, versionTag := range versionTags {
+		tags[i] = versionTag.Tag
 	}
 	return tags
 }

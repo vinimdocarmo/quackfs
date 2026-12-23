@@ -1,37 +1,37 @@
--- name: CalcFileSize :one
-SELECT 
-    UPPER(e.file_range)::BIGINT as file_size
-FROM 
-    chunks e
-INNER JOIN 
-    file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
-WHERE 
-    -- if versionedLayerID is 0, then we don't filter by layer ID
-    (sqlc.arg('versionedLayerID')::BIGINT = 0 OR e.snapshot_layer_id <= sqlc.arg('versionedLayerID')::BIGINT) AND
-    fsl.file_id = sqlc.arg('fileID') AND
-    NOT isempty(e.file_range)
-ORDER BY 
-    UPPER(e.file_range) DESC
+-- name: CalcDatabaseFileSize :one
+SELECT
+    UPPER(c.database_file_range)::BIGINT as database_file_size
+FROM
+    chunks c
+INNER JOIN
+    layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id
+WHERE
+    -- if upToSnapshotLayerID is 0, then we don't filter by Snapshot Layer ID
+    (sqlc.arg('upToSnapshotLayerID')::BIGINT = 0 OR c.snapshot_layer_id <= sqlc.arg('upToSnapshotLayerID')::BIGINT) AND
+    lr.database_file_id = sqlc.arg('databaseFileID') AND
+    NOT isempty(c.database_file_range)
+ORDER BY
+    UPPER(c.database_file_range) DESC
 LIMIT 1;
 
 -- name: InsertChunk :exec
-INSERT INTO 
-    chunks (snapshot_layer_id, layer_range, file_range) 
-VALUES 
+INSERT INTO
+    chunks (snapshot_layer_id, snapshot_layer_range, database_file_range)
+VALUES
     ($1, $2, $3);
 
--- name: GetOverlappingChunksWithVersion :many
-SELECT 
-    c.snapshot_layer_id, 
-    c.layer_range, 
-    c.file_range
-FROM 
+-- name: GetCommittedChunksInRange :many
+SELECT
+    c.snapshot_layer_id,
+    c.snapshot_layer_range,
+    c.database_file_range
+FROM
     chunks c
-INNER JOIN 
-    file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
+INNER JOIN
+    layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id
 WHERE
-    -- if versionedLayerID is 0, then we don't filter by layer ID
-    (sqlc.arg('versionedLayerID')::BIGINT = 0 OR c.snapshot_layer_id <= sqlc.arg('versionedLayerID')::BIGINT) AND
-    fsl.file_id = sqlc.arg('fileID') AND c.file_range && sqlc.arg('range')::INT8RANGE
-ORDER BY 
+    -- if upToSnapshotLayerID is 0, then we don't filter by Snapshot Layer ID
+    (sqlc.arg('upToSnapshotLayerID')::BIGINT = 0 OR c.snapshot_layer_id <= sqlc.arg('upToSnapshotLayerID')::BIGINT) AND
+    lr.database_file_id = sqlc.arg('databaseFileID') AND c.database_file_range && sqlc.arg('range')::INT8RANGE
+ORDER BY
     c.snapshot_layer_id ASC, c.id ASC;

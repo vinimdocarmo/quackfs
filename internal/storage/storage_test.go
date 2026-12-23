@@ -17,25 +17,25 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
-func TestWriteReadActiveLayer(t *testing.T) {
+func TestWriteReadActiveSnapshotLayer(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	filename := "testfile_write_read" // Unique file name for testing
 	ctx := context.Background()
 
-	// Insert the file, which should create an initial active layer
-	fileID, err := mgr.InsertFile(ctx, filename)
+	// Insert the file, which should create an initial Active Snapshot Layer
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
-	require.Equal(t, mgr.GetActiveLayerSize(ctx, fileID), uint64(0), "Active layer should be empty")
-	require.Nil(t, mgr.GetActiveLayerData(ctx, fileID), "Active layer should be nil")
+	require.Equal(t, mgr.GetActiveSnapshotLayerSize(ctx, databaseFileID), uint64(0), "Active Snapshot Layer should be empty")
+	require.Nil(t, mgr.GetActiveSnapshotLayerData(ctx, databaseFileID), "Active Snapshot Layer should be nil")
 
 	input := []byte("hello world")
 	err = mgr.WriteFile(ctx, filename, input, 0)
 	require.NoError(t, err, "Write error")
-	require.Equal(t, mgr.GetActiveLayerSize(ctx, fileID), uint64(len(input)), "Active layer should be the same size as the input")
-	require.Equal(t, string(mgr.GetActiveLayerData(ctx, fileID)), string(input), "Active layer should contain the input data")
+	require.Equal(t, mgr.GetActiveSnapshotLayerSize(ctx, databaseFileID), uint64(len(input)), "Active Snapshot Layer should be the same size as the input")
+	require.Equal(t, string(mgr.GetActiveSnapshotLayerData(ctx, databaseFileID)), string(input), "Active Snapshot Layer should contain the input data")
 
 	// Get the file size to read the entire content
 	fileSize, err := mgr.SizeOf(ctx, filename)
@@ -51,15 +51,15 @@ func TestWriteReadActiveLayer(t *testing.T) {
 	assert.Equal(t, input, data, "Retrieved data should match input")
 }
 
-func TestCheckpointingNewActiveLayer(t *testing.T) {
+func TestCheckpointingNewActiveSnapshotLayer(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
-	filename := "testfile_checkpoint_active_layer"
+	filename := "testfile_checkpoint_active_snapshot_layer"
 	ctx := context.Background()
 
-	// Insert the file, which should create an initial active layer
-	_, err := mgr.InsertFile(ctx, filename)
+	// Insert the file, which should create an initial Active Snapshot Layer
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	input1 := []byte("data1")
@@ -81,15 +81,15 @@ func TestCheckpointingNewActiveLayer(t *testing.T) {
 	assert.Equal(t, string(input2), string(data), "Retrieved data should match second input")
 }
 
-func TestReadFromActiveLayer(t *testing.T) {
+func TestReadFromActiveSnapshotLayer(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
-	filename := "testfile_read_active_layer"
+	filename := "testfile_read_active_snapshot_layer"
 	ctx := context.Background()
 
-	// Insert the file, which should create an initial active layer
-	_, err := mgr.InsertFile(ctx, filename)
+	// Insert the file, which should create an initial Active Snapshot Layer
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write initial data
@@ -97,26 +97,26 @@ func TestReadFromActiveLayer(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, input1, 0)
 	require.NoError(t, err, "Write error")
 
-	// Seal the layer
+	// Publish the Active Snapshot Layer
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to commit layer")
+	require.NoError(t, err, "Failed to publish Snapshot Layer")
 
 	// Write more data
 	input2 := []byte(" world")
 	err = mgr.WriteFile(ctx, filename, input2, uint64(len(input1)))
 	require.NoError(t, err, "Write error")
 
-	// Read from first layer
+	// Read from first Snapshot Layer
 	data1, err := mgr.ReadFile(ctx, filename, 0, uint64(len(input1)))
 	require.NoError(t, err, "GetDataRange error")
 	assert.Equal(t, input1, data1, "Retrieved data should match first input")
 
-	// Read from second layer
+	// Read from second Snapshot Layer
 	data2, err := mgr.ReadFile(ctx, filename, uint64(len(input1)), uint64(len(input2)))
 	require.NoError(t, err, "GetDataRange error")
 	assert.Equal(t, input2, data2, "Retrieved data should match second input")
 
-	// Read across both layers
+	// Read across both Snapshot Layers
 	combined := append(input1, input2...)
 	data3, err := mgr.ReadFile(ctx, filename, 0, uint64(len(combined)))
 	require.NoError(t, err, "GetDataRange error")
@@ -130,8 +130,8 @@ func TestPartialRead(t *testing.T) {
 	filename := "testfile_partial_read"
 	ctx := context.Background()
 
-	// Insert the file, which should create an initial active layer
-	_, err := mgr.InsertFile(ctx, filename)
+	// Insert the file, which should create an initial Active Snapshot Layer
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	input := []byte("partial read test")
@@ -152,11 +152,11 @@ func TestGetDataRangeByFileName(t *testing.T) {
 	filename := "testfile_get_data_range_by_filename"
 	ctx := context.Background()
 
-	// Insert the file, which should create an initial active layer
-	_, err := mgr.InsertFile(ctx, filename)
+	// Insert the file, which should create an initial Active Snapshot Layer
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
-	// Write data to the layer
+	// Write data to the Active Snapshot Layer
 	data := []byte("test data for GetDataRange by filename")
 	err = mgr.WriteFile(ctx, filename, data, 0)
 	require.NoError(t, err, "Failed to write data")
@@ -179,7 +179,7 @@ func TestStorageManagerPersistence(t *testing.T) {
 	filename := "testfile_persistence"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write some data
@@ -187,18 +187,18 @@ func TestStorageManagerPersistence(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, data1, 0)
 	require.NoError(t, err, "Failed to write initial data")
 
-	// Seal the layer to simulate a checkpoint
+	// Publish the Snapshot Layer to simulate a checkpoint
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to commit layer")
+	require.NoError(t, err, "Failed to publish Snapshot Layer")
 
-	// Write more data to active layer
+	// Write more data to the Active Snapshot Layer
 	data2 := []byte("more data")
 	err = mgr.WriteFile(ctx, filename, data2, uint64(len(data1)))
 	require.NoError(t, err, "Failed to write more data")
 
 	// Checkpoint again to persist the second data
 	err = mgr.Checkpoint(ctx, filename, "v2")
-	require.NoError(t, err, "Failed to commit second layer")
+	require.NoError(t, err, "Failed to publish second Snapshot Layer")
 
 	// Verify the data is correct
 	fileSize, err := mgr.SizeOf(ctx, filename)
@@ -234,7 +234,7 @@ func TestStorageManagerPersistence(t *testing.T) {
 
 	// Checkpoint again to persist the third data
 	err = mgr2.Checkpoint(ctx, filename, "v3")
-	require.NoError(t, err, "Failed to commit third layer")
+	require.NoError(t, err, "Failed to publish third Snapshot Layer")
 
 	// Create yet another storage manager to verify all three checkpoints persist
 	mgr3, mgr3Cleanup := quackfstest.SetupStorageManager(t)
@@ -256,7 +256,7 @@ func TestFuseScenario(t *testing.T) {
 	filename := "testfile_fuse_scenario"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write some initial data
@@ -271,7 +271,7 @@ func TestFuseScenario(t *testing.T) {
 
 	// Simulate a checkpoint
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to commit layer")
+	require.NoError(t, err, "Failed to publish Snapshot Layer")
 
 	// Write more data
 	additionalData := []byte(" - additional data")
@@ -291,7 +291,7 @@ func TestFuseScenario(t *testing.T) {
 
 	// Create checkpoint for additional data
 	err = mgr.Checkpoint(ctx, filename, "v2")
-	require.NoError(t, err, "Failed to commit second layer")
+	require.NoError(t, err, "Failed to publish second Snapshot Layer")
 
 	// Create a new storage manager to simulate restarting
 	mgr2, cleanup2 := quackfstest.SetupStorageManager(t)
@@ -331,7 +331,7 @@ func TestWriteBeyondFileSize(t *testing.T) {
 	filename := "testfile_failed_write_beyond_file_size"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write data at different offsets
@@ -355,7 +355,7 @@ func TestCalculateVirtualFileSize(t *testing.T) {
 	filename := "testfile_virtual_size"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write data at different offsets to create gaps
@@ -382,9 +382,9 @@ func TestCalculateVirtualFileSize(t *testing.T) {
 	expectedSize := uint64(10 + len([]byte("end")))
 	assert.Equal(t, expectedSize, size, "File size should be based on highest offset + data length")
 
-	// Seal the layer and write more data at a higher offset
+	// Publish the Snapshot Layer and write more data at a higher offset
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to commit layer")
+	require.NoError(t, err, "Failed to publish Snapshot Layer")
 
 	// Write at an even higher offset
 	finalData := []byte("final")
@@ -408,8 +408,8 @@ func TestExampleWorkflow(t *testing.T) {
 	filename := "testfile_example_workflow"
 	ctx := context.Background()
 
-	// Insert the file, which should create an initial active layer
-	_, err := mgr.InsertFile(ctx, filename)
+	// Insert the file, which should create an initial Active Snapshot Layer
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write initial data.
@@ -419,7 +419,7 @@ func TestExampleWorkflow(t *testing.T) {
 
 	// Simulate a checkpoint using our test instance.
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to commit layer")
+	require.NoError(t, err, "Failed to publish Snapshot Layer")
 
 	// Write additional data.
 	data2 := []byte("More data after checkpoint.")
@@ -444,7 +444,7 @@ func TestWriteToSameOffsetTwice(t *testing.T) {
 	filename := "testfile_write_same_offset"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write initial data
@@ -500,15 +500,15 @@ func TestWriteToSameOffsetTwice(t *testing.T) {
 	assert.Equal(t, expectedContent, fullContentAfterPartial, "Full content should reflect partial overwrite")
 }
 
-func TestVersionedLayers(t *testing.T) {
+func TestSnapshotLayersPerVersionTag(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	// Create a test file
-	filename := "testfile_versioned"
+	filename := "testlayer_references_per_version_tag"
 	ctx := context.Background()
 
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write some initial data
@@ -516,55 +516,55 @@ func TestVersionedLayers(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, initialData, 0)
 	require.NoError(t, err, "Failed to write initial data")
 
-	// Checkpoint with version tag "v1"
+	// Checkpoint with Version Tag "v1"
 	versionTag1 := "v1"
 	err = mgr.Checkpoint(ctx, filename, versionTag1)
-	require.NoError(t, err, "Failed to checkpoint file with version tag")
+	require.NoError(t, err, "Failed to checkpoint file with Version Tag")
 
 	// Write more data
 	additionalData := []byte(" - additional data")
 	err = mgr.WriteFile(ctx, filename, additionalData, uint64(len(initialData)))
 	require.NoError(t, err, "Failed to write additional data")
 
-	// Checkpoint with version tag "v2"
+	// Checkpoint with Version Tag "v2"
 	versionTag2 := "v2"
 	err = mgr.Checkpoint(ctx, filename, versionTag2)
-	require.NoError(t, err, "Failed to checkpoint file with version tag")
+	require.NoError(t, err, "Failed to checkpoint file with Version Tag")
 
-	// Load all layers for the file
-	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
-	require.NoError(t, err, "Failed to load layers for file")
-	require.Equal(t, 2, len(layers), "Expected two layers (v1, v2)")
+	// Load all Snapshot Layers for the Database File
+	snapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
+	require.NoError(t, err, "Failed to load Snapshot Layers for file")
+	require.Equal(t, 2, len(snapshotLayers), "Expected two Snapshot Layers (v1, v2)")
 
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
 
 	// Get version IDs scoped to the file
-	versionID1 := getVersionIDByFileAndTag(t, ctx, db, fileID, versionTag1)
-	versionID2 := getVersionIDByFileAndTag(t, ctx, db, fileID, versionTag2)
+	versionTagID1 := getVersionTagIDByDatabaseFileAndTag(t, ctx, db, databaseFileID, versionTag1)
+	versionTagID2 := getVersionTagIDByDatabaseFileAndTag(t, ctx, db, databaseFileID, versionTag2)
 
 	// Print actual values for debugging
-	t.Logf("Layer 0 version ID: %d", layers[0].VersionID)
-	t.Logf("Layer 1 version ID: %d", layers[1].VersionID)
-	t.Logf("Version ID for tag v1: %d", versionID1)
-	t.Logf("Version ID for tag v2: %d", versionID2)
+	t.Logf("Snapshot Layer 0 Version ID: %d", snapshotLayers[0].VersionTagID)
+	t.Logf("Snapshot Layer 1 Version ID: %d", snapshotLayers[1].VersionTagID)
+	t.Logf("Version ID for tag v1: %d", versionTagID1)
+	t.Logf("Version ID for tag v2: %d", versionTagID2)
 
-	// Check layer versions based on the actual values
-	// First layer has version v1
-	assert.Equal(t, versionTag1, layers[0].Tag, "First layer should have version v1")
+	// Check Snapshot Layer Version Tags based on the actual values
+	// First Snapshot Layer has Version Tag v1
+	assert.Equal(t, versionTag1, snapshotLayers[0].Tag, "First Snapshot Layer should have Version Tag v1")
 
-	// Second layer has version v2
-	assert.Equal(t, versionTag2, layers[1].Tag, "Second layer should have version v2")
+	// Second Snapshot Layer has Version Tag v2
+	assert.Equal(t, versionTag2, snapshotLayers[1].Tag, "Second Snapshot Layer should have Version Tag v2")
 
-	// Verify that we can retrieve version tags by ID
-	tag1 := getVersionTagByID(t, ctx, db, versionID1)
+	// Verify that we can retrieve Version Tags by ID
+	tag1 := getVersionTagByID(t, ctx, db, versionTagID1)
 	assert.Equal(t, versionTag1, tag1, "Retrieved tag should match original tag")
 
-	tag2 := getVersionTagByID(t, ctx, db, versionID2)
+	tag2 := getVersionTagByID(t, ctx, db, versionTagID2)
 	assert.Equal(t, versionTag2, tag2, "Retrieved tag should match original tag")
 }
 
-func TestGetDataRangeWithVersion(t *testing.T) {
+func TestGetDataRangeWithHead(t *testing.T) {
 	// Skip test if no database connection is available
 	connStr := os.Getenv("POSTGRES_TEST_CONN")
 	if connStr == "" {
@@ -575,10 +575,10 @@ func TestGetDataRangeWithVersion(t *testing.T) {
 	defer cleanup()
 
 	// Create a test file
-	filename := "testfile_versioned_read"
+	filename := "testfile_head_read"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write initial content
@@ -586,66 +586,66 @@ func TestGetDataRangeWithVersion(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, initialContent, 0)
 	require.NoError(t, err, "Failed to write initial content")
 
-	// Create version v1
+	// Create Snapshot at v1
 	v1Tag := "v1"
 	err = mgr.Checkpoint(ctx, filename, v1Tag)
-	require.NoError(t, err, "Failed to checkpoint with version v1")
+	require.NoError(t, err, "Failed to checkpoint with Version Tag v1")
 
 	// Write more content
 	updatedContent := []byte("---------------")
 	err = mgr.WriteFile(ctx, filename, updatedContent, 0)
 	require.NoError(t, err, "Failed to write updated content")
 
-	// Create version v2
+	// Create Snapshot at v2
 	v2Tag := "v2"
 	err = mgr.Checkpoint(ctx, filename, v2Tag)
-	require.NoError(t, err, "Failed to checkpoint with version v2")
+	require.NoError(t, err, "Failed to checkpoint with Version Tag v2")
 
 	// Write final content
 	finalContent := []byte("@@@@@@@@@@@@@@@")
 	err = mgr.WriteFile(ctx, filename, finalContent, 0)
 	require.NoError(t, err, "Failed to write final content")
 
-	// Test read-only mode when head is set
+	// Test read-only mode when Head is set
 	err = mgr.SetHead(ctx, filename, v1Tag)
 	require.NoError(t, err)
 
-	// Test reading with version v1
+	// Test reading the Snapshot at v1
 	v1Content, err := mgr.ReadFile(ctx, filename, 0, 100)
 	require.NoError(t, err)
-	assert.Equal(t, string(v1Content), string(initialContent), "Expected content for version v1 to be %q, got %q", initialContent, v1Content)
+	assert.Equal(t, string(v1Content), string(initialContent), "Expected content for Snapshot v1 to be %q, got %q", initialContent, v1Content)
 
-	// Try to write to file with head set - should fail
+	// Try to write to file with Head set - should fail
 	err = mgr.WriteFile(ctx, filename, []byte("this should fail"), 0)
-	require.Error(t, err, "Expected error when writing to file with head set")
+	require.Error(t, err, "Expected error when writing to file with Head set")
 	var writeReadOnlyErr *types.ReadOnlyError
-	require.ErrorAs(t, err, &writeReadOnlyErr, "Write to head-pinned file should return a typed read-only error")
+	require.ErrorAs(t, err, &writeReadOnlyErr, "Write to Head-pinned file should return a typed read-only error")
 
-	// Try to checkpoint file with head set - should fail
-	err = mgr.Checkpoint(ctx, filename, "new-version")
-	require.Error(t, err, "Expected error when checkpointing file with head set")
+	// Try to Checkpoint file with Head set - should fail
+	err = mgr.Checkpoint(ctx, filename, "new-version-tag")
+	require.Error(t, err, "Expected error when checkpointing file with Head set")
 	var checkpointReadOnlyErr *types.ReadOnlyError
-	require.ErrorAs(t, err, &checkpointReadOnlyErr, "Checkpoint of head-pinned file should return a typed read-only error")
+	require.ErrorAs(t, err, &checkpointReadOnlyErr, "Checkpoint of Head-pinned file should return a typed read-only error")
 
-	// Change to a different version
+	// Change to a different Snapshot
 	err = mgr.SetHead(ctx, filename, v2Tag)
 	require.NoError(t, err)
 
-	// Test reading with version v2
+	// Test reading the Snapshot at v2
 	v2Content, err := mgr.ReadFile(ctx, filename, 0, 100)
-	require.NoError(t, err, "Failed to read content with version v2")
-	assert.Equal(t, string(v2Content), string(updatedContent), "Expected content for version v2 to be %q, got %q", updatedContent, v2Content)
+	require.NoError(t, err, "Failed to read content at Snapshot v2")
+	assert.Equal(t, string(v2Content), string(updatedContent), "Expected content for Snapshot v2 to be %q, got %q", updatedContent, v2Content)
 
-	// Remove the head to allow modifications again
+	// Remove the Head to allow modifications again
 	err = mgr.DeleteHead(ctx, filename)
 	require.NoError(t, err)
 
 	// Now writing should work again
 	newContent := []byte("+++++++++++++++")
 	err = mgr.WriteFile(ctx, filename, newContent, 0)
-	require.NoError(t, err, "Writing should succeed after head is removed")
+	require.NoError(t, err, "Writing should succeed after Head is removed")
 
-	// Test reading latest content (no version specified)
+	// Test reading latest content (no Version Tag specified)
 	latestContent, err := mgr.ReadFile(ctx, filename, 0, 100)
 	require.NoError(t, err, "Failed to read latest content")
 	assert.Equal(t, string(latestContent), string(newContent), "Expected latest content to be %q, got %q", newContent, latestContent)
@@ -665,7 +665,7 @@ func TestWithinAndOverlappingWrites(t *testing.T) {
 	filename := "testfile_within_and_overlapping_writes"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	first := make([]byte, 4096)
@@ -755,7 +755,7 @@ func TestReadFileStartingMidChunk(t *testing.T) {
 	filename := "testfile_read_with_offset"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write initial data - this will be our first chunk
@@ -763,7 +763,7 @@ func TestReadFileStartingMidChunk(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, initialData, 0)
 	require.NoError(t, err, "Failed to write initial data")
 
-	// Create a checkpoint to seal this layer
+	// Create a Checkpoint to publish this Snapshot Layer
 	err = mgr.Checkpoint(ctx, filename, "v1")
 	require.NoError(t, err, "Failed to checkpoint")
 
@@ -805,7 +805,7 @@ func TestConcurrentWrites(t *testing.T) {
 	filename := "testfile_concurrent_writes"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	wg := sync.WaitGroup{}
@@ -845,7 +845,7 @@ func TestConcurrentReadWrite(t *testing.T) {
 	filename := "testfile_concurrent_read_write"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	wg := sync.WaitGroup{}
@@ -889,7 +889,7 @@ func TestConcurrentCheckpoint(t *testing.T) {
 	filename := "testfile_concurrent_checkpoint"
 	ctx := context.Background()
 
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write some data to the file
@@ -921,12 +921,12 @@ func TestConcurrentCheckpoint(t *testing.T) {
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
 
-	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
-	require.NoError(t, err, "Failed to load layers")
-	assert.Equal(t, 1, len(layers), "Should have 1 layer")
+	snapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
+	require.NoError(t, err, "Failed to load Snapshot Layers")
+	assert.Equal(t, 1, len(snapshotLayers), "Should have 1 Snapshot Layer")
 
-	// The tag should be either v1 or v2
-	assert.Contains(t, []string{"v1", "v2"}, layers[0].Tag, "Layer tag should be either v1 or v2")
+	// The Version Tag should be either v1 or v2
+	assert.Contains(t, []string{"v1", "v2"}, snapshotLayers[0].Tag, "Snapshot Layer Version Tag should be either v1 or v2")
 }
 
 func TestPostCheckpointLowThenHighOverwritePreservesCommittedData(t *testing.T) {
@@ -936,7 +936,7 @@ func TestPostCheckpointLowThenHighOverwritePreservesCommittedData(t *testing.T) 
 	filename := "testfile_post_checkpoint_low_then_high_overwrite"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	committed := make([]byte, 64)
@@ -996,7 +996,7 @@ func TestPostCheckpointWritePastEOFAfterNonZeroOffsetActiveWrite(t *testing.T) {
 	filename := "testfile_post_checkpoint_sparse_after_active_write"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	committed := []byte("0123456789abcdef")
@@ -1049,7 +1049,7 @@ func TestCheckpointWithEmptyChunkAfterNonEmptyWrite(t *testing.T) {
 	filename := "testfile_checkpoint_empty_chunk_after_write"
 	ctx := context.Background()
 
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	data := []byte("hello world")
@@ -1064,8 +1064,8 @@ func TestCheckpointWithEmptyChunkAfterNonEmptyWrite(t *testing.T) {
 	err = db.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM chunks c
-		JOIN file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
-		WHERE fsl.file_id = $1 AND isempty(c.file_range)`, fileID).Scan(&emptyChunks)
+		JOIN layer_references fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
+		WHERE fsl.database_file_id = $1 AND isempty(c.database_file_range)`, databaseFileID).Scan(&emptyChunks)
 	require.NoError(t, err, "Failed to query persisted empty chunks")
 	require.Equal(t, 1, emptyChunks, "Expected an empty file range chunk to be persisted")
 
@@ -1106,7 +1106,7 @@ func TestConcurrentSizeOfWriteFileAndCheckpoint(t *testing.T) {
 	filename := "testfile_concurrent_size_write_checkpoint"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	data := []byte("hello")
@@ -1172,34 +1172,34 @@ func TestConcurrentSizeOfWriteFileAndCheckpoint(t *testing.T) {
 	require.Equal(t, data, content, "Final content should match written data")
 }
 
-func getVersionIDByFileAndTag(t *testing.T, ctx context.Context, db *sql.DB, fileID uint64, tag string) int64 {
+func getVersionTagIDByDatabaseFileAndTag(t *testing.T, ctx context.Context, db *sql.DB, databaseFileID uint64, tag string) int64 {
 	query := `
 SELECT v.id
-FROM versions v
-JOIN snapshot_layers sl ON sl.version_id = v.id
-JOIN file_snapshot_layers fsl ON fsl.snapshot_layer_id = sl.id
-WHERE fsl.file_id = $1 AND v.tag = $2;`
-	var versionID int64
-	err := db.QueryRowContext(ctx, query, fileID, tag).Scan(&versionID)
+FROM version_tags v
+JOIN snapshot_layers sl ON sl.version_tag_id = v.id
+JOIN layer_references fsl ON fsl.snapshot_layer_id = sl.id
+WHERE fsl.database_file_id = $1 AND v.tag = $2;`
+	var versionTagID int64
+	err := db.QueryRowContext(ctx, query, databaseFileID, tag).Scan(&versionTagID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0
 		}
-		t.Fatalf("Failed to get version ID for file %d and tag %s: %v", fileID, tag, err)
+		t.Fatalf("Failed to get version ID for file %d and tag %s: %v", databaseFileID, tag, err)
 	}
 
-	return versionID
+	return versionTagID
 }
 
 func getVersionTagByID(t *testing.T, ctx context.Context, db *sql.DB, id int64) string {
-	query := `SELECT tag FROM versions WHERE id = $1;`
+	query := `SELECT tag FROM version_tags WHERE id = $1;`
 	var tag string
 	err := db.QueryRowContext(ctx, query, id).Scan(&tag)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return ""
 		}
-		t.Fatalf("Failed to get version tag for ID %d: %v", id, err)
+		t.Fatalf("Failed to get Version Tag for ID %d: %v", id, err)
 	}
 
 	return tag
@@ -1219,7 +1219,7 @@ func TestHeadReadOnlyMode(t *testing.T) {
 	filename := "testfile_readonly_mode"
 	ctx := context.Background()
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "Failed to insert file")
 
 	// Write some data
@@ -1231,9 +1231,9 @@ func TestHeadReadOnlyMode(t *testing.T) {
 	err = mgr.Checkpoint(ctx, filename, "v1")
 	require.NoError(t, err, "Failed to checkpoint")
 
-	// Set head to version
+	// Set Head to a Snapshot
 	err = mgr.SetHead(ctx, filename, "v1")
-	require.NoError(t, err, "Failed to set head")
+	require.NoError(t, err, "Failed to set Head")
 
 	// Verify we can read the content
 	readContent, err := mgr.ReadFile(ctx, filename, 0, 100)
@@ -1242,28 +1242,28 @@ func TestHeadReadOnlyMode(t *testing.T) {
 
 	// Try to write - should fail due to read-only mode
 	err = mgr.WriteFile(ctx, filename, []byte("New content"), 0)
-	require.Error(t, err, "Writing should fail when head is set")
+	require.Error(t, err, "Writing should fail when Head is set")
 	var writeReadOnlyErr *types.ReadOnlyError
-	require.ErrorAs(t, err, &writeReadOnlyErr, "Write to head-pinned file should return a typed read-only error")
+	require.ErrorAs(t, err, &writeReadOnlyErr, "Write to Head-pinned file should return a typed read-only error")
 
 	// Try to checkpoint - should fail due to read-only mode
 	err = mgr.Checkpoint(ctx, filename, "v2")
-	require.Error(t, err, "Checkpointing should fail when head is set")
+	require.Error(t, err, "Checkpointing should fail when Head is set")
 	var checkpointReadOnlyErr *types.ReadOnlyError
-	require.ErrorAs(t, err, &checkpointReadOnlyErr, "Checkpoint of head-pinned file should return a typed read-only error")
+	require.ErrorAs(t, err, &checkpointReadOnlyErr, "Checkpoint of Head-pinned file should return a typed read-only error")
 
-	// Remove head to restore write access
+	// Remove Head to restore write access
 	err = mgr.DeleteHead(ctx, filename)
-	require.NoError(t, err, "Failed to delete head")
+	require.NoError(t, err, "Failed to delete Head")
 
 	// Now writing should work
-	newContent := []byte("New content after head removal")
+	newContent := []byte("New content after Head removal")
 	err = mgr.WriteFile(ctx, filename, newContent, 0)
-	require.NoError(t, err, "Writing should succeed after head is removed")
+	require.NoError(t, err, "Writing should succeed after Head is removed")
 
 	// Verify the new content is visible
 	readNewContent, err := mgr.ReadFile(ctx, filename, 0, 100)
-	require.NoError(t, err, "Reading should succeed after head is removed")
+	require.NoError(t, err, "Reading should succeed after Head is removed")
 	assert.Equal(t, newContent, readNewContent, "New content should be visible")
 }
 
@@ -1274,7 +1274,7 @@ func TestCheckpointRejectsDuplicateTagWithinFile(t *testing.T) {
 	ctx := context.Background()
 	filename := "testfile_duplicate_tag.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	err = mgr.WriteFile(ctx, filename, []byte("first"), 0)
@@ -1285,22 +1285,22 @@ func TestCheckpointRejectsDuplicateTagWithinFile(t *testing.T) {
 	err = mgr.WriteFile(ctx, filename, []byte("second"), 5)
 	require.NoError(t, err)
 	err = mgr.Checkpoint(ctx, filename, "v1")
-	require.Error(t, err, "duplicate version tag within the same file should be rejected")
+	require.Error(t, err, "duplicate Version Tag within the same Database File should be rejected")
 	assert.Contains(t, err.Error(), "already exists")
 
-	versions, err := mgr.GetFileVersions(ctx, filename)
+	versionTags, err := mgr.GetVersionTags(ctx, filename)
 	require.NoError(t, err)
-	require.Len(t, versions, 1)
-	assert.Equal(t, "v1", versions[0].Tag)
+	require.Len(t, versionTags, 1)
+	assert.Equal(t, "v1", versionTags[0].Tag)
 
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
 
-	var layerCount, versionCount int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshot_layers`).Scan(&layerCount))
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM versions`).Scan(&versionCount))
-	assert.Equal(t, 1, layerCount, "failed checkpoint must not leave a snapshot layer behind")
-	assert.Equal(t, 1, versionCount, "failed checkpoint must not leave a version behind")
+	var snapshotLayerCount, versionCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshot_layers`).Scan(&snapshotLayerCount))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM version_tags`).Scan(&versionCount))
+	assert.Equal(t, 1, snapshotLayerCount, "failed Checkpoint must not leave a Snapshot Layer behind")
+	assert.Equal(t, 1, versionCount, "failed Checkpoint must not leave a Version Tag behind")
 }
 
 func TestDifferentFilesCanReuseVersionTag(t *testing.T) {
@@ -1311,87 +1311,87 @@ func TestDifferentFilesCanReuseVersionTag(t *testing.T) {
 	fileA := "testfile_tag_reuse_a.duckdb"
 	fileB := "testfile_tag_reuse_b.duckdb"
 
-	fileID, err := mgr.InsertFile(ctx, fileA)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, fileA)
 	require.NoError(t, err)
 	err = mgr.WriteFile(ctx, fileA, []byte("content a"), 0)
 	require.NoError(t, err)
 	err = mgr.Checkpoint(ctx, fileA, "v1")
 	require.NoError(t, err)
 
-	fileIDB, err := mgr.InsertFile(ctx, fileB)
+	databaseFileIDB, err := mgr.InsertDatabaseFile(ctx, fileB)
 	require.NoError(t, err)
 	err = mgr.WriteFile(ctx, fileB, []byte("content b"), 0)
 	require.NoError(t, err)
 	err = mgr.Checkpoint(ctx, fileB, "v1")
 	require.NoError(t, err)
 
-	layersA, err := mgr.LoadLayersByFileID(ctx, fileID)
+	snapshotLayersA, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	require.NoError(t, err)
-	require.Len(t, layersA, 1)
+	require.Len(t, snapshotLayersA, 1)
 
-	layersB, err := mgr.LoadLayersByFileID(ctx, fileIDB)
+	snapshotLayersB, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileIDB)
 	require.NoError(t, err)
-	require.Len(t, layersB, 1)
+	require.Len(t, snapshotLayersB, 1)
 
-	assert.Equal(t, "v1", layersA[0].Tag)
-	assert.Equal(t, "v1", layersB[0].Tag)
-	assert.NotEqual(t, layersA[0].ID, layersB[0].ID)
-	assert.NotEqual(t, layersA[0].VersionID, layersB[0].VersionID)
+	assert.Equal(t, "v1", snapshotLayersA[0].Tag)
+	assert.Equal(t, "v1", snapshotLayersB[0].Tag)
+	assert.NotEqual(t, snapshotLayersA[0].ID, snapshotLayersB[0].ID)
+	assert.NotEqual(t, snapshotLayersA[0].VersionTagID, snapshotLayersB[0].VersionTagID)
 
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
 
 	for _, tc := range []struct {
-		fileID  uint64
-		layerID uint64
+		databaseFileID  uint64
+		snapshotLayerID uint64
 	}{
-		{fileID, layersA[0].ID},
-		{fileIDB, layersB[0].ID},
+		{databaseFileID, snapshotLayersA[0].ID},
+		{databaseFileIDB, snapshotLayersB[0].ID},
 	} {
 		var count int
 		err := db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM file_snapshot_layers WHERE file_id = $1 AND snapshot_layer_id = $2`,
-			tc.fileID, tc.layerID,
+			`SELECT COUNT(*) FROM layer_references WHERE database_file_id = $1 AND snapshot_layer_id = $2`,
+			tc.databaseFileID, tc.snapshotLayerID,
 		).Scan(&count)
 		require.NoError(t, err)
-		assert.Equal(t, 1, count, "checkpoint must attach the layer to its file")
+		assert.Equal(t, 1, count, "Checkpoint must add the Layer Reference to its Database File")
 	}
 }
 
-func TestCheckpointObjectKeyIsLayerScoped(t *testing.T) {
+func TestCheckpointObjectKeyIsSnapshotLayerScoped(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
 	filename := "unique_filename_not_in_key.duckdb"
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
-	err = mgr.WriteFile(ctx, filename, []byte("layer data"), 0)
+	err = mgr.WriteFile(ctx, filename, []byte("Snapshot Layer data"), 0)
 	require.NoError(t, err)
 	err = mgr.Checkpoint(ctx, filename, "v1")
 	require.NoError(t, err)
 
-	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
+	snapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	require.NoError(t, err)
-	require.Len(t, layers, 1)
+	require.Len(t, snapshotLayers, 1)
 
-	objectKey := layers[0].ObjectKey
-	assert.True(t, strings.HasPrefix(objectKey, "layers/"), objectKey)
-	_, err = uuid.Parse(strings.TrimPrefix(objectKey, "layers/"))
-	require.NoError(t, err, "object key must contain the upload ID")
+	objectKey := snapshotLayers[0].ObjectKey
+	assert.True(t, strings.HasPrefix(objectKey, "snapshot_layers/"), objectKey)
+	_, err = uuid.Parse(strings.TrimPrefix(objectKey, "snapshot_layers/"))
+	require.NoError(t, err, "object key must contain the Reservation ID")
 	assert.False(t, strings.Contains(objectKey, filename), "object key must not contain the source filename")
 	assert.False(t, strings.Contains(objectKey, "unique_filename_not_in_key"))
 }
 
-func TestGetFileVersionsNewestFirstLayerOrder(t *testing.T) {
+func TestGetVersionTagsNewestFirstSnapshotLayerOrder(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
 	filename := "testfile_version_order.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	for i, tag := range []string{"v1", "v2", "v3"} {
@@ -1401,16 +1401,16 @@ func TestGetFileVersionsNewestFirstLayerOrder(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Force identical timestamps to prove ordering comes from layer order.
+	// Force identical timestamps to prove ordering comes from Snapshot Layer order.
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
-	_, err = db.ExecContext(ctx, `UPDATE versions SET created_at = TIMESTAMP '2020-01-01 00:00:00'`)
+	_, err = db.ExecContext(ctx, `UPDATE version_tags SET created_at = TIMESTAMP '2020-01-01 00:00:00'`)
 	require.NoError(t, err)
 
-	versions, err := mgr.GetFileVersions(ctx, filename)
+	versionTags, err := mgr.GetVersionTags(ctx, filename)
 	require.NoError(t, err)
-	require.Len(t, versions, 3)
-	assert.Equal(t, []string{"v3", "v2", "v1"}, []string{versions[0].Tag, versions[1].Tag, versions[2].Tag})
+	require.Len(t, versionTags, 3)
+	assert.Equal(t, []string{"v3", "v2", "v1"}, []string{versionTags[0].Tag, versionTags[1].Tag, versionTags[2].Tag})
 }
 
 func TestSetupStorageManagerCleanupRemovesAllTables(t *testing.T) {
@@ -1425,7 +1425,7 @@ func TestSetupStorageManagerCleanupRemovesAllTables(t *testing.T) {
 	ctx := context.Background()
 	filename := "testfile_cleanup.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	err = mgr.WriteFile(ctx, filename, []byte("cleanup data"), 0)
 	require.NoError(t, err)
@@ -1439,7 +1439,7 @@ func TestSetupStorageManagerCleanupRemovesAllTables(t *testing.T) {
 
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
-	for _, table := range []string{"heads", "file_snapshot_layers", "chunks", "snapshot_layers", "versions", "files"} {
+	for _, table := range []string{"heads", "layer_references", "chunks", "snapshot_layers", "version_tags", "database_files"} {
 		var count int
 		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count)
 		require.NoError(t, err)
@@ -1456,7 +1456,7 @@ func TestConcurrentCheckpointRejectsDuplicateTagAcrossManagers(t *testing.T) {
 	ctx := context.Background()
 	filename := "testfile_concurrent_duplicate_tag.duckdb"
 
-	fileID, err := mgrA.InsertFile(ctx, filename)
+	databaseFileID, err := mgrA.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	require.NoError(t, mgrA.WriteFile(ctx, filename, []byte("from manager a"), 0))
 	require.NoError(t, mgrB.WriteFile(ctx, filename, []byte("from manager b"), 0))
@@ -1485,17 +1485,17 @@ func TestConcurrentCheckpointRejectsDuplicateTagAcrossManagers(t *testing.T) {
 	}
 	assert.Contains(t, duplicateErr.Error(), "already exists")
 
-	layers, err := mgrA.LoadLayersByFileID(ctx, fileID)
+	snapshotLayers, err := mgrA.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	require.NoError(t, err)
-	require.Len(t, layers, 1)
+	require.Len(t, snapshotLayers, 1)
 
-	versions, err := mgrA.GetFileVersions(ctx, filename)
+	versionTags, err := mgrA.GetVersionTags(ctx, filename)
 	require.NoError(t, err)
-	require.Len(t, versions, 1)
+	require.Len(t, versionTags, 1)
 
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
-	for _, table := range []string{"snapshot_layers", "versions", "file_snapshot_layers"} {
+	for _, table := range []string{"snapshot_layers", "version_tags", "layer_references"} {
 		var count int
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count))
 		assert.Equal(t, 1, count, "table %s should contain only the winning checkpoint", table)
@@ -1512,9 +1512,9 @@ func TestConcurrentCheckpointAllowsSameTagAcrossFiles(t *testing.T) {
 	fileA := "testfile_concurrent_tag_a.duckdb"
 	fileB := "testfile_concurrent_tag_b.duckdb"
 
-	_, err := mgrA.InsertFile(ctx, fileA)
+	_, err := mgrA.InsertDatabaseFile(ctx, fileA)
 	require.NoError(t, err)
-	_, err = mgrA.InsertFile(ctx, fileB)
+	_, err = mgrA.InsertDatabaseFile(ctx, fileB)
 	require.NoError(t, err)
 	require.NoError(t, mgrA.WriteFile(ctx, fileA, []byte("content a"), 0))
 	require.NoError(t, mgrB.WriteFile(ctx, fileB, []byte("content b"), 0))
@@ -1534,38 +1534,38 @@ func TestConcurrentCheckpointAllowsSameTagAcrossFiles(t *testing.T) {
 	require.NoError(t, <-errs)
 	require.NoError(t, <-errs)
 
-	versionsA, err := mgrA.GetFileVersions(ctx, fileA)
+	versionsA, err := mgrA.GetVersionTags(ctx, fileA)
 	require.NoError(t, err)
 	require.Len(t, versionsA, 1)
 	assert.Equal(t, "v1", versionsA[0].Tag)
 
-	versionsB, err := mgrA.GetFileVersions(ctx, fileB)
+	versionsB, err := mgrA.GetVersionTags(ctx, fileB)
 	require.NoError(t, err)
 	require.Len(t, versionsB, 1)
 	assert.Equal(t, "v1", versionsB[0].Tag)
 	assert.NotEqual(t, versionsA[0].ID, versionsB[0].ID)
 }
 
-func TestTimeTravelWithLayerIDAboveInt32Max(t *testing.T) {
+func TestTimeTravelWithSnapshotLayerIDAboveInt32Max(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	filename := "testfile_high_layer_id.duckdb"
+	filename := "testfile_high_snapshot_layer_id.duckdb"
 	data := []byte("old-data")
 
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	require.NoError(t, mgr.WriteFile(ctx, filename, data, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 
-	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
+	snapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	require.NoError(t, err)
-	require.Len(t, layers, 1)
-	oldLayerID := layers[0].ID
+	require.Len(t, snapshotLayers, 1)
+	oldSnapshotLayerID := snapshotLayers[0].ID
 
-	const highLayerID uint64 = 3_000_000_000
-	require.Greater(t, highLayerID, uint64(1<<31-1))
+	const highSnapshotLayerID uint64 = 3_000_000_000
+	require.Greater(t, highSnapshotLayerID, uint64(1<<31-1))
 
 	db := quackfstest.SetupDB(t)
 	defer db.Close()
@@ -1573,17 +1573,17 @@ func TestTimeTravelWithLayerIDAboveInt32Max(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `DELETE FROM file_snapshot_layers WHERE file_id = $1 AND snapshot_layer_id = $2`, fileID, oldLayerID)
+	_, err = tx.ExecContext(ctx, `DELETE FROM layer_references WHERE database_file_id = $1 AND snapshot_layer_id = $2`, databaseFileID, oldSnapshotLayerID)
 	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, `DELETE FROM chunks WHERE snapshot_layer_id = $1`, oldLayerID)
+	_, err = tx.ExecContext(ctx, `DELETE FROM chunks WHERE snapshot_layer_id = $1`, oldSnapshotLayerID)
 	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, `UPDATE snapshot_layers SET id = $1 WHERE id = $2`, highLayerID, oldLayerID)
+	_, err = tx.ExecContext(ctx, `UPDATE snapshot_layers SET id = $1 WHERE id = $2`, highSnapshotLayerID, oldSnapshotLayerID)
 	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, `INSERT INTO file_snapshot_layers (file_id, snapshot_layer_id) VALUES ($1, $2)`, fileID, highLayerID)
+	_, err = tx.ExecContext(ctx, `INSERT INTO layer_references (database_file_id, snapshot_layer_id) VALUES ($1, $2)`, databaseFileID, highSnapshotLayerID)
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO chunks (snapshot_layer_id, layer_range, file_range) VALUES ($1, $2::INT8RANGE, $3::INT8RANGE)`,
-		highLayerID, fmt.Sprintf("[0,%d)", len(data)), fmt.Sprintf("[0,%d)", len(data)),
+		`INSERT INTO chunks (snapshot_layer_id, snapshot_layer_range, database_file_range) VALUES ($1, $2::INT8RANGE, $3::INT8RANGE)`,
+		highSnapshotLayerID, fmt.Sprintf("[0,%d)", len(data)), fmt.Sprintf("[0,%d)", len(data)),
 	)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -1591,17 +1591,17 @@ func TestTimeTravelWithLayerIDAboveInt32Max(t *testing.T) {
 	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
 	got, err := mgr.ReadFile(ctx, filename, 0, uint64(len(data)))
 	require.NoError(t, err)
-	assert.Equal(t, data, got, "time travel should read a layer with ID above INT32_MAX")
+	assert.Equal(t, data, got, "time travel should read a Snapshot Layer with ID above INT32_MAX")
 }
 
-func TestTimeTravelShrinksSizeToHeadVersion(t *testing.T) {
+func TestTimeTravelShrinksSizeToHeadSnapshot(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
 	filename := "testfile_time_travel_shrink.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	v1Data := []byte("short-v1")
@@ -1634,10 +1634,10 @@ func TestReadPastTimeTraveledEOFReturnsEmpty(t *testing.T) {
 	ctx := context.Background()
 	filename := "testfile_time_travel_past_eof.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
-	v1Data := []byte("old-version-data")
+	v1Data := []byte("old-version-tag-data")
 	require.NoError(t, mgr.WriteFile(ctx, filename, v1Data, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 
@@ -1668,14 +1668,14 @@ func TestReadPastTimeTraveledEOFReturnsEmpty(t *testing.T) {
 	assert.Equal(t, v1Data[4:], partial, "reading within time-traveled EOF should return remaining bytes")
 }
 
-func TestSizeOfWithHeadIgnoresActiveLayerAndRestoresAfterDeleteHead(t *testing.T) {
+func TestSizeOfWithHeadIgnoresActiveSnapshotLayerAndRestoresAfterDeleteHead(t *testing.T) {
 	mgr, cleanup := quackfstest.SetupStorageManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	filename := "testfile_time_travel_active_layer.duckdb"
+	filename := "testfile_time_travel_active_snapshot_layer.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	v1Data := []byte("v1-data")
@@ -1686,18 +1686,18 @@ func TestSizeOfWithHeadIgnoresActiveLayerAndRestoresAfterDeleteHead(t *testing.T
 	require.NoError(t, mgr.WriteFile(ctx, filename, v2Data, 0))
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v2"))
 
-	activeData := []byte(strings.Repeat("A", 40))
-	require.NoError(t, mgr.WriteFile(ctx, filename, activeData, 0))
+	activeSnapshotLayerData := []byte(strings.Repeat("A", 40))
+	require.NoError(t, mgr.WriteFile(ctx, filename, activeSnapshotLayerData, 0))
 
 	size, err := mgr.SizeOf(ctx, filename)
 	require.NoError(t, err)
-	require.Equal(t, uint64(len(activeData)), size, "size should include uncommitted active layer")
+	require.Equal(t, uint64(len(activeSnapshotLayerData)), size, "size should include uncommitted Active Snapshot Layer")
 
 	require.NoError(t, mgr.SetHead(ctx, filename, "v1"))
 
 	size, err = mgr.SizeOf(ctx, filename)
 	require.NoError(t, err)
-	require.Equal(t, uint64(len(v1Data)), size, "size with head should ignore newer committed layers and active layer")
+	require.Equal(t, uint64(len(v1Data)), size, "size with Head should ignore newer committed Snapshot Layers and the Active Snapshot Layer")
 
 	content, err := mgr.ReadFile(ctx, filename, 0, size)
 	require.NoError(t, err)
@@ -1707,11 +1707,11 @@ func TestSizeOfWithHeadIgnoresActiveLayerAndRestoresAfterDeleteHead(t *testing.T
 
 	size, err = mgr.SizeOf(ctx, filename)
 	require.NoError(t, err)
-	require.Equal(t, uint64(len(activeData)), size, "deleting head should restore full file size")
+	require.Equal(t, uint64(len(activeSnapshotLayerData)), size, "deleting Head should restore full file size")
 
 	content, err = mgr.ReadFile(ctx, filename, 0, size)
 	require.NoError(t, err)
-	require.Equal(t, activeData, content)
+	require.Equal(t, activeSnapshotLayerData, content)
 }
 
 func TestHeadLookupDatabaseErrorsSurfaceOnReadsAndWrites(t *testing.T) {
@@ -1721,7 +1721,7 @@ func TestHeadLookupDatabaseErrorsSurfaceOnReadsAndWrites(t *testing.T) {
 	ctx := context.Background()
 	filename := "testfile_head_lookup_error.duckdb"
 
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("data"), 0))
 
@@ -1736,14 +1736,14 @@ func TestHeadLookupDatabaseErrorsSurfaceOnReadsAndWrites(t *testing.T) {
 	}()
 
 	_, err = mgr.ReadFile(ctx, filename, 0, 4)
-	require.Error(t, err, "read should surface head lookup failures")
-	assert.Contains(t, err.Error(), "head")
+	require.Error(t, err, "read should surface Head lookup failures")
+	assert.Contains(t, err.Error(), "Head")
 
 	err = mgr.WriteFile(ctx, filename, []byte("new"), 0)
-	require.Error(t, err, "write should surface head lookup failures")
-	assert.Contains(t, err.Error(), "head")
+	require.Error(t, err, "write should surface Head lookup failures")
+	assert.Contains(t, err.Error(), "Head")
 
 	_, err = mgr.SizeOf(ctx, filename)
-	require.Error(t, err, "size lookup should surface head lookup failures")
-	assert.Contains(t, err.Error(), "head")
+	require.Error(t, err, "size lookup should surface Head lookup failures")
+	assert.Contains(t, err.Error(), "Head")
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/storage/metadata"
 )
 
-func TestPlainLogReadsHistoryAndHeadFromSameSnapshot(t *testing.T) {
+func TestPlainLogReadsHistoryAndHeadFromSameTransactionView(t *testing.T) {
 	if _, ok := os.LookupEnv("POSTGRES_TEST_CONN"); !ok {
 		t.Skip("POSTGRES_TEST_CONN is required for the PostgreSQL integration test")
 	}
@@ -39,24 +39,24 @@ func TestPlainLogReadsHistoryAndHeadFromSameSnapshot(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, writer.Close()) })
 	writerStore := storage.NewManager(writer, nil, testLogger)
 	filename := "log-history-" + uuid.NewString() + ".duckdb"
-	fileID, err := writerStore.InsertFile(ctx, filename)
+	databaseFileID, err := writerStore.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
-	var versionIDs []int64
+	var versionTagIDs []int64
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		for _, query := range []string{
-			"DELETE FROM heads WHERE file_id = $1",
-			"DELETE FROM file_snapshot_layers WHERE file_id = $1",
-			"DELETE FROM files WHERE id = $1",
+			"DELETE FROM heads WHERE database_file_id = $1",
+			"DELETE FROM layer_references WHERE database_file_id = $1",
+			"DELETE FROM database_files WHERE id = $1",
 		} {
-			_, err := writer.ExecContext(cleanupCtx, query, fileID)
+			_, err := writer.ExecContext(cleanupCtx, query, databaseFileID)
 			require.NoError(t, err)
 		}
-		_, err := writer.ExecContext(cleanupCtx, "DELETE FROM snapshot_layers WHERE version_id = ANY($1)", pq.Array(versionIDs))
+		_, err := writer.ExecContext(cleanupCtx, "DELETE FROM snapshot_layers WHERE version_tag_id = ANY($1)", pq.Array(versionTagIDs))
 		require.NoError(t, err)
-		_, err = writer.ExecContext(cleanupCtx, "DELETE FROM versions WHERE id = ANY($1)", pq.Array(versionIDs))
+		_, err = writer.ExecContext(cleanupCtx, "DELETE FROM version_tags WHERE id = ANY($1)", pq.Array(versionTagIDs))
 		require.NoError(t, err)
 	})
 
@@ -64,14 +64,14 @@ func TestPlainLogReadsHistoryAndHeadFromSameSnapshot(t *testing.T) {
 	insertVersionAndSetHead := func(tx *sql.Tx, tag string) {
 		t.Helper()
 		m := meta.WithTx(tx)
-		require.NoError(t, m.DeleteHead(ctx, fileID))
-		versionID, err := m.InsertVersion(ctx, tag)
+		require.NoError(t, m.DeleteHead(ctx, databaseFileID))
+		versionTagID, err := m.InsertVersionTag(ctx, tag)
 		require.NoError(t, err)
-		versionIDs = append(versionIDs, int64(versionID))
-		layerID, err := m.InsertLayer(ctx, versionID, filename+"/"+tag)
+		versionTagIDs = append(versionTagIDs, int64(versionTagID))
+		snapshotLayerID, err := m.InsertSnapshotLayer(ctx, versionTagID, filename+"/"+tag)
 		require.NoError(t, err)
-		require.NoError(t, m.AttachLayerToFile(ctx, fileID, layerID))
-		require.NoError(t, m.SetHead(ctx, fileID, versionID))
+		require.NoError(t, m.AddLayerReference(ctx, databaseFileID, snapshotLayerID))
+		require.NoError(t, m.SetHead(ctx, databaseFileID, versionTagID))
 		require.NoError(t, tx.Commit())
 	}
 
@@ -81,7 +81,7 @@ func TestPlainLogReadsHistoryAndHeadFromSameSnapshot(t *testing.T) {
 	insertVersionAndSetHead(initialTx, "v1")
 
 	logHistory := func() (string, error) {
-		open := func(*charmlog.Logger) (versionStore, func(), error) {
+		open := func(*charmlog.Logger) (snapshotStore, func(), error) {
 			return store, func() {}, nil
 		}
 		var stdout, stderr bytes.Buffer
@@ -132,7 +132,7 @@ func TestPlainLogReadsHistoryAndHeadFromSameSnapshot(t *testing.T) {
 	select {
 	case before := <-result:
 		require.NoError(t, before.err)
-		assert.Regexp(t, `(?m)^v1[^\n]*<---$`, before.output, "the only version in the old snapshot must be marked as head")
+		assert.Regexp(t, `(?m)^v1[^\n]*<---$`, before.output, "the only Version Tag in the old transaction view must be marked as Head")
 		assert.NotContains(t, before.output, "v2")
 	case <-ctx.Done():
 		t.Fatalf("waiting for op log after the metadata commit: %v", ctx.Err())

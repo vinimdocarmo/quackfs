@@ -14,8 +14,8 @@ import (
 // TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite is derived from
 // Specular finding MC-7. Manager A stages an implicit zero-fill gap [0,4)
 // plus an explicit write [4,6). Manager B then writes [0,2) and publishes v1.
-// When A later publishes its stale active layer as v2, its gap zeros must not
-// overwrite B's committed bytes in the latest view.
+// When A later publishes its stale Active Snapshot Layer as v2, its gap zeros must not
+// overwrite B's committed bytes in the latest Snapshot.
 func TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite(t *testing.T) {
 	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
 	defer cleanupA()
@@ -31,7 +31,7 @@ func TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite(t *testing.T) {
 	defer dbC.Close()
 	mgrC := storage.NewManager(dbC, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
 
-	_, err := mgrA.InsertFile(ctx, filename)
+	_, err := mgrA.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "failed to insert file")
 
 	require.NoError(t, mgrA.WriteFile(ctx, filename, []byte{0x01, 0x01}, 4), "A's write at offset 4 must be acknowledged")
@@ -42,11 +42,11 @@ func TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite(t *testing.T) {
 	size, err := mgrC.SizeOf(ctx, filename)
 	require.NoError(t, err)
 	data, err := mgrC.ReadFile(ctx, filename, 0, 6)
-	require.NoError(t, err, "fresh read of the latest view must not error")
+	require.NoError(t, err, "fresh read of the latest Snapshot must not error")
 
 	expected := []byte{0x02, 0x02, 0x00, 0x00, 0x01, 0x01}
-	require.Equal(t, expected, data, "A's stale gap must not overwrite B's committed write in the latest view")
-	require.Equal(t, uint64(6), size, "latest view size should cover both writes")
+	require.Equal(t, expected, data, "A's stale gap must not overwrite B's committed write in the latest Snapshot")
+	require.Equal(t, uint64(6), size, "latest Snapshot size should cover both writes")
 
 	require.NoError(t, mgrC.SetHead(ctx, filename, "v1"), "pinning head to v1")
 	pinned, err := mgrC.ReadFile(ctx, filename, 0, 8)
@@ -68,7 +68,7 @@ func TestSparseGapPreservedWithoutCommittedOverlap(t *testing.T) {
 	ctx := context.Background()
 	filename := "main"
 
-	_, err := mgrA.InsertFile(ctx, filename)
+	_, err := mgrA.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 
 	dbB := quackfstest.SetupDB(t)
@@ -96,10 +96,10 @@ func TestSparseGapPreservedWithoutCommittedOverlap(t *testing.T) {
 		"control: the gap chunk must be published, not just zero-filled by the reader")
 }
 
-// TestStaleSparseGapPartialOverlapLeavesReadableLatestView covers a partial
+// TestStaleSparseGapPartialOverlapLeavesReadableLatestSnapshot covers a partial
 // overlap that leaves a one-byte gap chunk. Single-byte chunks are read with
 // an inclusive object range whose start and end are equal.
-func TestStaleSparseGapPartialOverlapLeavesReadableLatestView(t *testing.T) {
+func TestStaleSparseGapPartialOverlapLeavesReadableLatestSnapshot(t *testing.T) {
 	mgrA, cleanupA := quackfstest.SetupStorageManager(t)
 	defer cleanupA()
 
@@ -114,7 +114,7 @@ func TestStaleSparseGapPartialOverlapLeavesReadableLatestView(t *testing.T) {
 	defer dbC.Close()
 	mgrC := storage.NewManager(dbC, quackfstest.NewTestObjectStore(t), logger.New(os.Stderr))
 
-	_, err := mgrA.InsertFile(ctx, filename)
+	_, err := mgrA.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err, "failed to insert file")
 
 	require.NoError(t, mgrA.WriteFile(ctx, filename, []byte{0x01, 0x01}, 3), "A's write at offset 3 must be acknowledged")
@@ -123,6 +123,6 @@ func TestStaleSparseGapPartialOverlapLeavesReadableLatestView(t *testing.T) {
 	require.NoError(t, mgrA.Checkpoint(ctx, filename, "v2"), "A's checkpoint of v2 must succeed")
 
 	data, err := mgrC.ReadFile(ctx, filename, 0, 5)
-	require.NoError(t, err, "latest view with a one-byte rebased gap chunk must be readable")
+	require.NoError(t, err, "latest Snapshot with a one-byte rebased gap chunk must be readable")
 	require.Equal(t, []byte{0x02, 0x02, 0x00, 0x01, 0x01}, data)
 }

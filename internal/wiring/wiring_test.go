@@ -69,7 +69,7 @@ func TestOpenServesReadOnlyMetadataQueries(t *testing.T) {
 
 	// A nonexistent file must resolve to the not-found sentinel, proving the
 	// SELECT reached PostgreSQL. SELECT-only: no rows are written.
-	_, err = sm.GetFileVersions(context.Background(), "wiring-no-such-file.duckdb")
+	_, err = sm.GetVersionTags(context.Background(), "wiring-no-such-file.duckdb")
 	require.ErrorIs(t, err, types.ErrNotFound)
 }
 
@@ -85,6 +85,6 @@ func TestOpenMetadataServesQueriesWithoutObjectStorage(t *testing.T) {
 	require.NoError(t, err)
 	defer cleanup()
 
-	_, err = sm.GetFileVersions(context.Background(), "wiring-no-such-file.duckdb")
+	_, err = sm.GetVersionTags(context.Background(), "wiring-no-such-file.duckdb")
 	require.ErrorIs(t, err, types.ErrNotFound)
 }

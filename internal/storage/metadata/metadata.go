@@ -13,40 +13,40 @@ import (
 	"github.com/vinimdocarmo/quackfs/db/types"
 )
 
-// Chunk holds information about where data was written in the layer data
+// Chunk holds information about where data was written in a Snapshot Layer.
 type Chunk struct {
-	LayerID    uint64    // 0 if flushed is false
-	Flushed    bool      // whether the chunk metadata has been persisted to the database
-	LayerRange [2]uint64 // Range within a layer as an array of two integers
-	FileRange  [2]uint64 // Range within the virtual file as an array of two integers
-	// Gap is true only for an active-layer chunk holding implicit zero fill
-	// before a sparse write. It is never persisted.
+	SnapshotLayerID    uint64    // 0 if Published is false
+	Published          bool      // whether the chunk belongs to a published Snapshot Layer
+	SnapshotLayerRange [2]uint64 // Range within a Snapshot Layer as an array of two integers
+	DatabaseFileRange  [2]uint64 // Range within the logical Database File as an array of two integers
+	// Gap is true only for an Active Snapshot Layer chunk holding implicit zero
+	// fill before a sparse write. It is never persisted.
 	Gap bool
 }
 
-// Layer represents a snapshot layer.
-// When Active is true it means that the layer is currently in memory
-// and not yet persisted to storage. The active layer is the layer where
-// data written is stored.
+// SnapshotLayer represents a Snapshot Layer.
+// When Active is true, it is the current Active Snapshot Layer: held in memory
+// and not yet published. The Active Snapshot Layer is where written data
+// accumulates.
 //
-// On DuckDB CHECKPOINT, the WAL file is removed which will trigger a
-// Manager.CheckpointWAL() call. The active layer, its data and its chunks
-// are persisted to storage. The active layer is then reset to a new empty
-// layer and the cycle continues.
+// On DuckDB CHECKPOINT, the WAL File is removed, which triggers a
+// Manager.CheckpointWAL() call. The Active Snapshot Layer, its data and chunks
+// are published as an immutable Snapshot Layer. A new empty Active Snapshot
+// Layer then starts, and the cycle continues.
 //
-// data is always written in a append-only fashion. The writes are their offsets
-// are stored in the chunks metadata. Which write will be represented by a
-// chunkMetadata.
-type Layer struct {
-	ID        uint64
-	FileID    uint64
-	Active    bool // whether or not it is the current active layer (memory resident)
-	VersionID uint64
-	Tag       string
-	Chunks    []Chunk
-	Size      uint64
-	Data      []byte
-	ObjectKey string
+// Data is always written in an append-only fashion; the writes and their
+// offsets are stored in the chunks metadata, with each write represented by a
+// chunk.
+type SnapshotLayer struct {
+	ID             uint64
+	DatabaseFileID uint64
+	Active         bool // whether this is the current Active Snapshot Layer (memory resident)
+	VersionTagID   uint64
+	Tag            string
+	Chunks         []Chunk
+	Size           uint64
+	Data           []byte
+	ObjectKey      string
 }
 
 // MetadataStore reads and writes the filesystem's metadata. Methods run
@@ -72,8 +72,8 @@ func (ms *MetadataStore) WithTx(tx *sql.Tx) *MetadataStore {
 	}
 }
 
-func (ms *MetadataStore) GetFileIDByName(ctx context.Context, name string) (uint64, error) {
-	fileID, err := ms.queries.GetFileIDByName(ctx, name)
+func (ms *MetadataStore) GetDatabaseFileIDByName(ctx context.Context, name string) (uint64, error) {
+	databaseFileID, err := ms.queries.GetDatabaseFileIDByName(ctx, name)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0, types.ErrNotFound
@@ -81,16 +81,16 @@ func (ms *MetadataStore) GetFileIDByName(ctx context.Context, name string) (uint
 		return 0, err
 	}
 
-	return fileID, nil
+	return databaseFileID, nil
 }
 
-// CalcSizeOf calculates the total byte size of the DuckDB database file.
-// When versionedLayerID is non-zero, only chunks in layers up to and including
-// that layer are considered.
-func (ms *MetadataStore) CalcSizeOf(ctx context.Context, fileID, versionedLayerID uint64) (uint64, error) {
-	fileSize, err := ms.queries.CalcFileSize(ctx, sqlc.CalcFileSizeParams{
-		VersionedLayerID: int64(versionedLayerID),
-		FileID:           fileID,
+// CalcSizeOf calculates the total byte size of the logical Database File.
+// When upToSnapshotLayerID is non-zero, only chunks in Snapshot Layers up to
+// and including that Snapshot Layer are considered.
+func (ms *MetadataStore) CalcSizeOf(ctx context.Context, databaseFileID, upToSnapshotLayerID uint64) (uint64, error) {
+	fileSize, err := ms.queries.CalcDatabaseFileSize(ctx, sqlc.CalcDatabaseFileSizeParams{
+		UpToSnapshotLayerID: int64(upToSnapshotLayerID),
+		DatabaseFileID:      databaseFileID,
 	})
 
 	if err != nil {
@@ -104,14 +104,14 @@ func (ms *MetadataStore) CalcSizeOf(ctx context.Context, fileID, versionedLayerI
 	return uint64(fileSize), nil
 }
 
-func (ms *MetadataStore) InsertChunk(ctx context.Context, layerID uint64, c Chunk) error {
-	layerRange := types.Range(c.LayerRange)
-	fileRange := types.Range(c.FileRange)
+func (ms *MetadataStore) InsertChunk(ctx context.Context, snapshotLayerID uint64, c Chunk) error {
+	snapshotLayerRange := types.Range(c.SnapshotLayerRange)
+	databaseFileRange := types.Range(c.DatabaseFileRange)
 
 	params := sqlc.InsertChunkParams{
-		SnapshotLayerID: layerID,
-		LayerRange:      layerRange,
-		FileRange:       fileRange,
+		SnapshotLayerID:    snapshotLayerID,
+		SnapshotLayerRange: snapshotLayerRange,
+		DatabaseFileRange:  databaseFileRange,
 	}
 
 	err := ms.queries.InsertChunk(ctx, params)
@@ -122,125 +122,129 @@ func (ms *MetadataStore) InsertChunk(ctx context.Context, layerID uint64, c Chun
 	return nil
 }
 
-func (ms *MetadataStore) LoadLayersByFileID(ctx context.Context, fileID uint64) ([]*Layer, error) {
-	rows, err := ms.queries.GetLayersByFileID(ctx, fileID)
+func (ms *MetadataStore) LoadSnapshotLayersByDatabaseFileID(ctx context.Context, databaseFileID uint64) ([]*SnapshotLayer, error) {
+	rows, err := ms.queries.GetSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	if err != nil {
 		return nil, err
 	}
 
-	var layers []*Layer
+	var snapshotLayers []*SnapshotLayer
 
 	for _, row := range rows {
-		layer := &Layer{
-			ID:        row.ID,
-			FileID:    row.FileID,
-			VersionID: row.VersionID,
-			Tag:       row.Tag,
-			ObjectKey: row.ObjectKey,
+		snapshotLayer := &SnapshotLayer{
+			ID:             row.ID,
+			DatabaseFileID: row.DatabaseFileID,
+			VersionTagID:   row.VersionTagID,
+			Tag:            row.Tag,
+			ObjectKey:      row.ObjectKey,
 		}
-		layers = append(layers, layer)
+		snapshotLayers = append(snapshotLayers, snapshotLayer)
 	}
 
-	return layers, nil
+	return snapshotLayers, nil
 }
 
-func (ms *MetadataStore) InsertVersion(ctx context.Context, version string) (uint64, error) {
-	versionID, err := ms.queries.InsertVersion(ctx, version)
+func (ms *MetadataStore) InsertVersionTag(ctx context.Context, tag string) (uint64, error) {
+	versionTagID, err := ms.queries.InsertVersionTag(ctx, tag)
 	if err != nil {
-		return 0, fmt.Errorf("failed to insert new version: %w", err)
+		return 0, fmt.Errorf("failed to insert Version Tag: %w", err)
 	}
-	return versionID, nil
+	return versionTagID, nil
 }
 
-func (ms *MetadataStore) InsertLayer(ctx context.Context, versionID uint64, objectKey string) (uint64, error) {
-	layerID, err := ms.queries.InsertLayer(ctx, sqlc.InsertLayerParams{
-		VersionID: versionID,
-		ObjectKey: objectKey,
+func (ms *MetadataStore) InsertSnapshotLayer(ctx context.Context, versionTagID uint64, objectKey string) (uint64, error) {
+	snapshotLayerID, err := ms.queries.InsertSnapshotLayer(ctx, sqlc.InsertSnapshotLayerParams{
+		VersionTagID: versionTagID,
+		ObjectKey:    objectKey,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("failed to insert layer: %w", err)
+		return 0, fmt.Errorf("failed to insert Snapshot Layer: %w", err)
 	}
-	return layerID, nil
+	return snapshotLayerID, nil
 }
 
-type CheckpointUploadKey struct {
-	FileID     uint64
-	RequestKey string
-	Digest     [sha256.Size]byte
+type ReservationKey struct {
+	DatabaseFileID uint64
+	RequestKey     string
+	Digest         [sha256.Size]byte
 }
 
-func (ms *MetadataStore) FindCheckpointUploadReservation(ctx context.Context, key CheckpointUploadKey) (uuid.UUID, error) {
-	uploadID, err := ms.queries.FindCheckpointUploadReservation(ctx, sqlc.FindCheckpointUploadReservationParams{
-		FileID:          int64(key.FileID),
+func (ms *MetadataStore) FindReservation(ctx context.Context, key ReservationKey) (uuid.UUID, error) {
+	reservationID, err := ms.queries.FindReservation(ctx, sqlc.FindReservationParams{
+		DatabaseFileID:  key.DatabaseFileID,
 		RequestKey:      key.RequestKey,
 		CandidateSha256: key.Digest[:],
 	})
 	if err == sql.ErrNoRows {
 		return uuid.Nil, types.ErrNotFound
 	}
-	return uploadID, err
+	return reservationID, err
 }
 
-func (ms *MetadataStore) ReserveCheckpointUpload(ctx context.Context, key CheckpointUploadKey) error {
-	return ms.queries.ReserveCheckpointUpload(ctx, sqlc.ReserveCheckpointUploadParams{
-		UploadID:        uuid.New(),
-		FileID:          int64(key.FileID),
+func (ms *MetadataStore) Reserve(ctx context.Context, key ReservationKey) error {
+	return ms.queries.Reserve(ctx, sqlc.ReserveParams{
+		ReservationID:   uuid.New(),
+		DatabaseFileID:  key.DatabaseFileID,
 		RequestKey:      key.RequestKey,
 		CandidateSha256: key.Digest[:],
 	})
 }
 
-func (ms *MetadataStore) DeleteCheckpointUploadReservation(ctx context.Context, uploadID uuid.UUID) error {
-	return ms.queries.DeleteCheckpointUploadReservation(ctx, uploadID)
+func (ms *MetadataStore) DeleteReservation(ctx context.Context, reservationID uuid.UUID) error {
+	return ms.queries.DeleteReservation(ctx, reservationID)
 }
 
-func (ms *MetadataStore) LockFileForCheckpoint(ctx context.Context, fileID uint64) error {
-	err := ms.queries.LockFileForCheckpoint(ctx, int64(fileID))
+func (ms *MetadataStore) LockDatabaseFileForCheckpoint(ctx context.Context, databaseFileID uint64) error {
+	err := ms.queries.LockDatabaseFileForCheckpoint(ctx, int64(databaseFileID))
 	if err != nil {
-		return fmt.Errorf("failed to lock file for checkpoint: %w", err)
+		return fmt.Errorf("failed to lock Database File for Checkpoint: %w", err)
 	}
 	return nil
 }
 
-func (ms *MetadataStore) AttachLayerToFile(ctx context.Context, fileID uint64, layerID uint64) error {
-	err := ms.queries.AttachLayerToFile(ctx, sqlc.AttachLayerToFileParams{
-		FileID:          fileID,
-		SnapshotLayerID: layerID,
+// AddLayerReference records that a Database File's history includes a
+// Snapshot Layer.
+func (ms *MetadataStore) AddLayerReference(ctx context.Context, databaseFileID uint64, snapshotLayerID uint64) error {
+	err := ms.queries.AddLayerReference(ctx, sqlc.AddLayerReferenceParams{
+		DatabaseFileID:  databaseFileID,
+		SnapshotLayerID: snapshotLayerID,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to attach layer to file: %w", err)
+		return fmt.Errorf("failed to add Layer Reference: %w", err)
 	}
 	return nil
 }
 
-func (ms *MetadataStore) CopyFileSnapshotLayers(ctx context.Context, targetFileID, sourceFileID, upToLayerID uint64) error {
-	err := ms.queries.CopyFileSnapshotLayers(ctx, sqlc.CopyFileSnapshotLayersParams{
-		TargetFileID: int64(targetFileID),
-		SourceFileID: int64(sourceFileID),
-		UpToLayerID:  int64(upToLayerID),
+// CopyLayerReferences copies a Database File's Layer References through
+// upToSnapshotLayerID to another Database File.
+func (ms *MetadataStore) CopyLayerReferences(ctx context.Context, targetDatabaseFileID, sourceDatabaseFileID, upToSnapshotLayerID uint64) error {
+	err := ms.queries.CopyLayerReferences(ctx, sqlc.CopyLayerReferencesParams{
+		TargetDatabaseFileID: int64(targetDatabaseFileID),
+		SourceDatabaseFileID: int64(sourceDatabaseFileID),
+		UpToSnapshotLayerID:  int64(upToSnapshotLayerID),
 	})
 	if err != nil {
-		return fmt.Errorf("failed to copy snapshot layers: %w", err)
+		return fmt.Errorf("failed to copy Layer References: %w", err)
 	}
 	return nil
 }
 
-func (ms *MetadataStore) GetVersionIDByFileAndTag(ctx context.Context, fileID uint64, tag string) (uint64, error) {
-	versionID, err := ms.queries.GetVersionIDByFileAndTag(ctx, sqlc.GetVersionIDByFileAndTagParams{
-		FileID: fileID,
-		Tag:    tag,
+func (ms *MetadataStore) GetVersionTagIDByDatabaseFileAndTag(ctx context.Context, databaseFileID uint64, tag string) (uint64, error) {
+	versionTagID, err := ms.queries.GetVersionTagIDByDatabaseFileAndTag(ctx, sqlc.GetVersionTagIDByDatabaseFileAndTagParams{
+		DatabaseFileID: databaseFileID,
+		Tag:            tag,
 	})
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0, types.ErrNotFound
 		}
-		return 0, fmt.Errorf("failed to get version by file and tag: %w", err)
+		return 0, fmt.Errorf("failed to get Version Tag by Database File and tag: %w", err)
 	}
-	return versionID, nil
+	return versionTagID, nil
 }
 
-func (ms *MetadataStore) GetObjectKey(ctx context.Context, layerID uint64) (string, error) {
-	objectKey, err := ms.queries.GetObjectKey(ctx, layerID)
+func (ms *MetadataStore) GetObjectKey(ctx context.Context, snapshotLayerID uint64) (string, error) {
+	objectKey, err := ms.queries.GetObjectKey(ctx, snapshotLayerID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return "", nil
@@ -250,21 +254,21 @@ func (ms *MetadataStore) GetObjectKey(ctx context.Context, layerID uint64) (stri
 	return objectKey, nil
 }
 
-// GetLayerIDByFileAndVersionID resolves the snapshot layer attached to a file
-// for the given version without loading the layer's chunks.
-func (ms *MetadataStore) GetLayerIDByFileAndVersionID(ctx context.Context, fileID, versionID uint64) (uint64, error) {
-	layerID, err := ms.queries.GetLayerIDByFileAndVersionID(ctx, sqlc.GetLayerIDByFileAndVersionIDParams{
-		FileID:    fileID,
-		VersionID: versionID,
+// GetSnapshotLayerIDByDatabaseFileAndVersionTagID resolves the Snapshot Layer associated
+// with a Database File through a Publication without loading its chunks.
+func (ms *MetadataStore) GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx context.Context, databaseFileID, versionTagID uint64) (uint64, error) {
+	snapshotLayerID, err := ms.queries.GetSnapshotLayerIDByDatabaseFileAndVersionTagID(ctx, sqlc.GetSnapshotLayerIDByDatabaseFileAndVersionTagIDParams{
+		DatabaseFileID: databaseFileID,
+		VersionTagID:   versionTagID,
 	})
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0, types.ErrNotFound
 		}
-		return 0, fmt.Errorf("failed to get layer by file and version: %w", err)
+		return 0, fmt.Errorf("failed to get Snapshot Layer by Database File and Version Tag: %w", err)
 	}
 
-	return layerID, nil
+	return snapshotLayerID, nil
 }
 
 // ParseRange parses strings of the form "[start, end)" into two uint64 values
@@ -292,52 +296,54 @@ func RangesOverlap(range1 [2]uint64, range2 [2]uint64) bool {
 	return range1[0] < range2[1] && range2[0] < range1[1]
 }
 
-// Helper function to convert chunk row data into a Chunk struct
-func toChunk(layerID uint64, layerRange types.Range, fileRange types.Range, flushed bool) Chunk {
+// toChunk converts chunk row data into a Chunk.
+func toChunk(snapshotLayerID uint64, snapshotLayerRange types.Range, databaseFileRange types.Range, published bool) Chunk {
 	return Chunk{
-		LayerID:    layerID,
-		Flushed:    flushed,
-		LayerRange: [2]uint64(layerRange),
-		FileRange:  [2]uint64(fileRange),
+		SnapshotLayerID:    snapshotLayerID,
+		Published:          published,
+		SnapshotLayerRange: [2]uint64(snapshotLayerRange),
+		DatabaseFileRange:  [2]uint64(databaseFileRange),
 	}
 }
 
-// getOverlappingChunks retrieves chunks that overlap with a specific range for a file
-func (ms *MetadataStore) getOverlappingChunks(ctx context.Context, fileID uint64, offsetRange [2]uint64, versionedLayerID uint64) ([]Chunk, error) {
+// getCommittedChunksInRange retrieves committed chunks overlapping the
+// requested range.
+func (ms *MetadataStore) getCommittedChunksInRange(ctx context.Context, databaseFileID uint64, offsetRange [2]uint64, upToSnapshotLayerID uint64) ([]Chunk, error) {
 	var chunks []Chunk
 
-	params := sqlc.GetOverlappingChunksWithVersionParams{
-		VersionedLayerID: int64(versionedLayerID),
-		FileID:           fileID,
-		Range:            types.Range(offsetRange),
+	params := sqlc.GetCommittedChunksInRangeParams{
+		UpToSnapshotLayerID: int64(upToSnapshotLayerID),
+		DatabaseFileID:      databaseFileID,
+		Range:               types.Range(offsetRange),
 	}
-	rows, err := ms.queries.GetOverlappingChunksWithVersion(ctx, params)
+	rows, err := ms.queries.GetCommittedChunksInRange(ctx, params)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query chunks with version: %w", err)
+		return nil, fmt.Errorf("failed to query Snapshot Layer chunks for read: %w", err)
 	}
 
 	for _, row := range rows {
-		chunk := toChunk(row.SnapshotLayerID, row.LayerRange, row.FileRange, true)
+		chunk := toChunk(row.SnapshotLayerID, row.SnapshotLayerRange, row.DatabaseFileRange, true)
 		chunks = append(chunks, chunk)
 	}
 
 	return chunks, nil
 }
 
-// VisibleChunks returns the chunks that make up a file's visible contents in
-// the requested range: all chunks in Snapshot Layers up to and including
-// upToLayerID. An upToLayerID of 0 means unversioned — every snapshot layer
-// is visible, plus the Active Layer's chunks; a non-zero upToLayerID bounds
-// the read to that layer and excludes the Active Layer.
-func (ms *MetadataStore) VisibleChunks(ctx context.Context, fileID uint64, upToLayerID uint64, offsetRange [2]uint64, activeLayer *Layer) ([]Chunk, error) {
-	chunks, err := ms.getOverlappingChunks(ctx, fileID, offsetRange, upToLayerID)
+// VisibleChunks returns the chunks that make up a Database File's Visible
+// Chunks in the requested range: all chunks in the Snapshot Layers of the
+// Snapshot the read sees. A zero upToSnapshotLayerID means the Database File
+// has no Head, so the latest Snapshot plus the Active Snapshot Layer's chunks
+// are visible; a non-zero upToSnapshotLayerID bounds the read to the Head's
+// Snapshot and excludes the Active Snapshot Layer.
+func (ms *MetadataStore) VisibleChunks(ctx context.Context, databaseFileID uint64, upToSnapshotLayerID uint64, offsetRange [2]uint64, activeSnapshotLayer *SnapshotLayer) ([]Chunk, error) {
+	chunks, err := ms.getCommittedChunksInRange(ctx, databaseFileID, offsetRange, upToSnapshotLayerID)
 	if err != nil {
 		return nil, err
 	}
 
-	if activeLayer != nil && upToLayerID == 0 {
-		for _, chunk := range activeLayer.Chunks {
-			if RangesOverlap(chunk.FileRange, offsetRange) {
+	if activeSnapshotLayer != nil && upToSnapshotLayerID == 0 {
+		for _, chunk := range activeSnapshotLayer.Chunks {
+			if RangesOverlap(chunk.DatabaseFileRange, offsetRange) {
 				chunks = append(chunks, chunk)
 			}
 		}
@@ -346,54 +352,54 @@ func (ms *MetadataStore) VisibleChunks(ctx context.Context, fileID uint64, upToL
 	return chunks, nil
 }
 
-// SetHead sets the head pointer for a file to a specific version
-func (ms *MetadataStore) SetHead(ctx context.Context, fileID uint64, versionID uint64) error {
+// SetHead pins a Database File to the Snapshot defined by versionTagID.
+func (ms *MetadataStore) SetHead(ctx context.Context, databaseFileID uint64, versionTagID uint64) error {
 	err := ms.queries.SetHead(ctx, sqlc.SetHeadParams{
-		FileID:    fileID,
-		VersionID: versionID,
+		DatabaseFileID: databaseFileID,
+		VersionTagID:   versionTagID,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to set head: %w", err)
+		return fmt.Errorf("failed to set Head: %w", err)
 	}
 	return nil
 }
 
-// GetHeadVersion gets the current version the file head is pointing to
-func (ms *MetadataStore) GetHeadVersion(ctx context.Context, fileID uint64) (uint64, string, error) {
-	version, err := ms.queries.GetHeadVersion(ctx, fileID)
+// GetHeadVersionTag gets the current Version Tag the Head pins the Database File to.
+func (ms *MetadataStore) GetHeadVersionTag(ctx context.Context, databaseFileID uint64) (uint64, string, error) {
+	version, err := ms.queries.GetHeadVersionTag(ctx, databaseFileID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return 0, "", types.ErrNotFound
 		}
 		return 0, "", err
 	}
-	return version.VersionID, version.VersionTag, nil
+	return version.VersionTagID, version.Tag, nil
 }
 
-// DeleteHead removes the head pointer for a file
-func (ms *MetadataStore) DeleteHead(ctx context.Context, fileID uint64) error {
-	err := ms.queries.DeleteHead(ctx, fileID)
+// DeleteHead removes the Head for a Database File.
+func (ms *MetadataStore) DeleteHead(ctx context.Context, databaseFileID uint64) error {
+	err := ms.queries.DeleteHead(ctx, databaseFileID)
 	if err != nil {
-		return fmt.Errorf("failed to delete head: %w", err)
+		return fmt.Errorf("failed to delete Head: %w", err)
 	}
 	return nil
 }
 
-// GetAllHeads returns all head pointers
+// GetAllHeads returns all Heads.
 func (ms *MetadataStore) GetAllHeads(ctx context.Context) ([]sqlc.GetAllHeadsRow, error) {
 	rows, err := ms.queries.GetAllHeads(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get all heads: %w", err)
+		return nil, fmt.Errorf("failed to get all Heads: %w", err)
 	}
 	return rows, nil
 }
 
-// GetFileVersions returns all versions for a specific file ID
-func (ms *MetadataStore) GetFileVersions(ctx context.Context, fileID uint64) ([]sqlc.Version, error) {
-	versions, err := ms.queries.GetFileVersions(ctx, fileID)
+// GetVersionTags returns all Version Tags for a specific Database File ID.
+func (ms *MetadataStore) GetVersionTags(ctx context.Context, databaseFileID uint64) ([]sqlc.VersionTag, error) {
+	versionTags, err := ms.queries.GetVersionTagsByDatabaseFileID(ctx, databaseFileID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get file versions: %w", err)
+		return nil, fmt.Errorf("failed to get Database File Version Tags: %w", err)
 	}
 
-	return versions, nil
+	return versionTags, nil
 }

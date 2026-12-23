@@ -11,74 +11,74 @@ import (
 	"github.com/vinimdocarmo/quackfs/db/types"
 )
 
-const calcFileSize = `-- name: CalcFileSize :one
-SELECT 
-    UPPER(e.file_range)::BIGINT as file_size
-FROM 
-    chunks e
-INNER JOIN 
-    file_snapshot_layers fsl ON e.snapshot_layer_id = fsl.snapshot_layer_id
-WHERE 
-    -- if versionedLayerID is 0, then we don't filter by layer ID
-    ($1::BIGINT = 0 OR e.snapshot_layer_id <= $1::BIGINT) AND
-    fsl.file_id = $2 AND
-    NOT isempty(e.file_range)
-ORDER BY 
-    UPPER(e.file_range) DESC
+const calcDatabaseFileSize = `-- name: CalcDatabaseFileSize :one
+SELECT
+    UPPER(c.database_file_range)::BIGINT as database_file_size
+FROM
+    chunks c
+INNER JOIN
+    layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id
+WHERE
+    -- if upToSnapshotLayerID is 0, then we don't filter by Snapshot Layer ID
+    ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND
+    lr.database_file_id = $2 AND
+    NOT isempty(c.database_file_range)
+ORDER BY
+    UPPER(c.database_file_range) DESC
 LIMIT 1
 `
 
-type CalcFileSizeParams struct {
-	VersionedLayerID int64  `json:"versionedLayerID"`
-	FileID           uint64 `json:"fileID"`
+type CalcDatabaseFileSizeParams struct {
+	UpToSnapshotLayerID int64  `json:"upToSnapshotLayerID"`
+	DatabaseFileID      uint64 `json:"databaseFileID"`
 }
 
-func (q *Queries) CalcFileSize(ctx context.Context, arg CalcFileSizeParams) (int64, error) {
-	row := q.queryRow(ctx, q.calcFileSizeStmt, calcFileSize, arg.VersionedLayerID, arg.FileID)
-	var file_size int64
-	err := row.Scan(&file_size)
-	return file_size, err
+func (q *Queries) CalcDatabaseFileSize(ctx context.Context, arg CalcDatabaseFileSizeParams) (int64, error) {
+	row := q.queryRow(ctx, q.calcDatabaseFileSizeStmt, calcDatabaseFileSize, arg.UpToSnapshotLayerID, arg.DatabaseFileID)
+	var database_file_size int64
+	err := row.Scan(&database_file_size)
+	return database_file_size, err
 }
 
-const getOverlappingChunksWithVersion = `-- name: GetOverlappingChunksWithVersion :many
-SELECT 
-    c.snapshot_layer_id, 
-    c.layer_range, 
-    c.file_range
-FROM 
+const getCommittedChunksInRange = `-- name: GetCommittedChunksInRange :many
+SELECT
+    c.snapshot_layer_id,
+    c.snapshot_layer_range,
+    c.database_file_range
+FROM
     chunks c
-INNER JOIN 
-    file_snapshot_layers fsl ON c.snapshot_layer_id = fsl.snapshot_layer_id
+INNER JOIN
+    layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id
 WHERE
-    -- if versionedLayerID is 0, then we don't filter by layer ID
+    -- if upToSnapshotLayerID is 0, then we don't filter by Snapshot Layer ID
     ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND
-    fsl.file_id = $2 AND c.file_range && $3::INT8RANGE
-ORDER BY 
+    lr.database_file_id = $2 AND c.database_file_range && $3::INT8RANGE
+ORDER BY
     c.snapshot_layer_id ASC, c.id ASC
 `
 
-type GetOverlappingChunksWithVersionParams struct {
-	VersionedLayerID int64       `json:"versionedLayerID"`
-	FileID           uint64      `json:"fileID"`
-	Range            types.Range `json:"range"`
+type GetCommittedChunksInRangeParams struct {
+	UpToSnapshotLayerID int64       `json:"upToSnapshotLayerID"`
+	DatabaseFileID      uint64      `json:"databaseFileID"`
+	Range               types.Range `json:"range"`
 }
 
-type GetOverlappingChunksWithVersionRow struct {
-	SnapshotLayerID uint64      `json:"snapshotLayerId"`
-	LayerRange      types.Range `json:"layerRange"`
-	FileRange       types.Range `json:"fileRange"`
+type GetCommittedChunksInRangeRow struct {
+	SnapshotLayerID    uint64      `json:"snapshotLayerId"`
+	SnapshotLayerRange types.Range `json:"snapshotLayerRange"`
+	DatabaseFileRange  types.Range `json:"databaseFileRange"`
 }
 
-func (q *Queries) GetOverlappingChunksWithVersion(ctx context.Context, arg GetOverlappingChunksWithVersionParams) ([]GetOverlappingChunksWithVersionRow, error) {
-	rows, err := q.query(ctx, q.getOverlappingChunksWithVersionStmt, getOverlappingChunksWithVersion, arg.VersionedLayerID, arg.FileID, arg.Range)
+func (q *Queries) GetCommittedChunksInRange(ctx context.Context, arg GetCommittedChunksInRangeParams) ([]GetCommittedChunksInRangeRow, error) {
+	rows, err := q.query(ctx, q.getCommittedChunksInRangeStmt, getCommittedChunksInRange, arg.UpToSnapshotLayerID, arg.DatabaseFileID, arg.Range)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []GetOverlappingChunksWithVersionRow{}
+	items := []GetCommittedChunksInRangeRow{}
 	for rows.Next() {
-		var i GetOverlappingChunksWithVersionRow
-		if err := rows.Scan(&i.SnapshotLayerID, &i.LayerRange, &i.FileRange); err != nil {
+		var i GetCommittedChunksInRangeRow
+		if err := rows.Scan(&i.SnapshotLayerID, &i.SnapshotLayerRange, &i.DatabaseFileRange); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -93,19 +93,19 @@ func (q *Queries) GetOverlappingChunksWithVersion(ctx context.Context, arg GetOv
 }
 
 const insertChunk = `-- name: InsertChunk :exec
-INSERT INTO 
-    chunks (snapshot_layer_id, layer_range, file_range) 
-VALUES 
+INSERT INTO
+    chunks (snapshot_layer_id, snapshot_layer_range, database_file_range)
+VALUES
     ($1, $2, $3)
 `
 
 type InsertChunkParams struct {
-	SnapshotLayerID uint64      `json:"snapshotLayerId"`
-	LayerRange      types.Range `json:"layerRange"`
-	FileRange       types.Range `json:"fileRange"`
+	SnapshotLayerID    uint64      `json:"snapshotLayerId"`
+	SnapshotLayerRange types.Range `json:"snapshotLayerRange"`
+	DatabaseFileRange  types.Range `json:"databaseFileRange"`
 }
 
 func (q *Queries) InsertChunk(ctx context.Context, arg InsertChunkParams) error {
-	_, err := q.exec(ctx, q.insertChunkStmt, insertChunk, arg.SnapshotLayerID, arg.LayerRange, arg.FileRange)
+	_, err := q.exec(ctx, q.insertChunkStmt, insertChunk, arg.SnapshotLayerID, arg.SnapshotLayerRange, arg.DatabaseFileRange)
 	return err
 }

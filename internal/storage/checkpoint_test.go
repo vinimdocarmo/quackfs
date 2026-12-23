@@ -53,7 +53,7 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 
 			const filename = "wal_retry.duckdb"
 			const walName = filename + ".wal"
-			_, err = writer.InsertFile(ctx, filename)
+			_, err = writer.InsertDatabaseFile(ctx, filename)
 			require.NoError(t, err)
 			_, err = wm.Write(ctx, walName, []byte("R1"), 0)
 			require.NoError(t, err)
@@ -79,24 +79,24 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 				require.Error(t, wm.Remove(ctx, walName), "retry must not unlink a newer WAL")
 				require.NoError(t, writer.WriteFile(ctx, filename, []byte("unrelated"), 32))
 				require.Error(t, wm.Remove(ctx, walName), "an unrelated database write does not cover the newer WAL")
-				companion, err := os.ReadFile(wm.GetFilePath(walName))
+				walData, err := os.ReadFile(wm.GetFilePath(walName))
 				require.NoError(t, err)
-				require.Equal(t, tt.wantWAL, string(companion))
+				require.Equal(t, tt.wantWAL, string(walData))
 			} else {
 				if tt.loseReply {
 					require.NoError(t, wm.Remove(ctx, walName))
 				}
 				require.NoFileExists(t, wm.GetFilePath(walName))
 			}
-			versions, err := reader.GetFileVersions(ctx, filename)
+			versionTags, err := reader.GetVersionTags(ctx, filename)
 			require.NoError(t, err)
-			require.Len(t, versions, 1)
+			require.Len(t, versionTags, 1)
 			require.Equal(t, "gen1", string(readFull(t, reader, filename)))
 		})
 	}
 }
 
-func TestFailedCheckpointRetryDropsReconciledActiveLayer(t *testing.T) {
+func TestFailedCheckpointRetryDropsReconciledActiveSnapshotLayer(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		write string
@@ -117,7 +117,7 @@ func TestFailedCheckpointRetryDropsReconciledActiveLayer(t *testing.T) {
 			writer := storage.NewManager(db, store, logger.New(os.Stderr))
 
 			const filename = "reconciled_checkpoint.duckdb"
-			_, err = writer.InsertFile(ctx, filename)
+			_, err = writer.InsertDatabaseFile(ctx, filename)
 			require.NoError(t, err)
 			require.NoError(t, writer.WriteFile(ctx, filename, []byte("AAAA"), 0))
 			require.ErrorContains(t, writer.Checkpoint(ctx, filename, "v1"), "commit reply lost")
@@ -196,7 +196,7 @@ func TestCheckpointReplayReusesUploadAfterManagerRestart(t *testing.T) {
 	walDir := t.TempDir()
 	log := logger.New(os.Stderr)
 	wm := wal.NewWALManager(walDir, mgr, log)
-	_, err := mgr.InsertFile(ctx, filename)
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	require.NoError(t, wm.Create(ctx, walName))
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("first"), 0))
@@ -213,9 +213,9 @@ func TestCheckpointReplayReusesUploadAfterManagerRestart(t *testing.T) {
 	require.NoError(t, wm.Remove(ctx, walName))
 	require.NoFileExists(t, wm.GetFilePath(walName))
 
-	versions, err := restarted.GetFileVersions(ctx, filename)
+	versionTags, err := restarted.GetVersionTags(ctx, filename)
 	require.NoError(t, err)
-	require.Len(t, versions, 1)
+	require.Len(t, versionTags, 1)
 	require.Equal(t, 1, store.objectCount(), "replaying the same bytes did not reuse the original upload")
 	require.Equal(t, "first", string(readFull(t, restarted, filename)))
 }
@@ -238,7 +238,7 @@ func testCheckpointRetryAfterAnotherPublication(t *testing.T, otherData string) 
 	enableRetry := rejectCheckpointCommits(t)
 
 	filename := "checkpoint_order.duckdb"
-	fileID, err := mgr.InsertFile(ctx, filename)
+	databaseFileID, err := mgr.InsertDatabaseFile(ctx, filename)
 	require.NoError(t, err)
 	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("first"), 0))
 	require.ErrorContains(t, mgr.Checkpoint(ctx, filename, "v1"), "check_violation")
@@ -258,21 +258,21 @@ func testCheckpointRetryAfterAnotherPublication(t *testing.T, otherData string) 
 	require.Equal(t, "first", string(readFull(t, mgr, filename)))
 	require.NoError(t, mgr.Checkpoint(ctx, filename, "v1"))
 	require.Equal(t, 2, store.objectCount(), "retry allocated another object after an intervening checkpoint")
-	layers, err := mgr.LoadLayersByFileID(ctx, fileID)
+	snapshotLayers, err := mgr.LoadSnapshotLayersByDatabaseFileID(ctx, databaseFileID)
 	require.NoError(t, err)
-	require.Len(t, layers, 2)
-	require.Equal(t, firstKey, layers[1].ObjectKey, "an intervening checkpoint consumed v1's reservation")
+	require.Len(t, snapshotLayers, 2)
+	require.Equal(t, firstKey, snapshotLayers[1].ObjectKey, "an intervening checkpoint consumed v1's reservation")
 
-	versions, err := mgr.GetFileVersions(ctx, filename)
+	versionTags, err := mgr.GetVersionTags(ctx, filename)
 	require.NoError(t, err)
-	require.Equal(t, []string{"v1", "v2"}, versionTags(versions))
+	require.Equal(t, []string{"v1", "v2"}, tagValues(versionTags))
 	require.Equal(t, "first", string(readFull(t, mgr, filename)))
 	require.NoError(t, mgr.SetHead(ctx, filename, "v2"))
 	require.Equal(t, otherData, string(readFull(t, mgr, filename)))
 }
 
 // rejectCheckpointCommits installs a Postgres deferred constraint trigger
-// that makes every checkpoint publication transaction fail at commit. The
+// that makes every Checkpoint Publication transaction fail at commit. The
 // kept multi-manager scenarios go through Manager's external interface, so
 // the database itself is the only injection point for commit failures.
 func rejectCheckpointCommits(t *testing.T) func() {

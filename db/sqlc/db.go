@@ -24,71 +24,71 @@ func New(db DBTX) *Queries {
 func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	q := Queries{db: db}
 	var err error
-	if q.attachLayerToFileStmt, err = db.PrepareContext(ctx, attachLayerToFile); err != nil {
-		return nil, fmt.Errorf("error preparing query AttachLayerToFile: %w", err)
+	if q.addLayerReferenceStmt, err = db.PrepareContext(ctx, addLayerReference); err != nil {
+		return nil, fmt.Errorf("error preparing query AddLayerReference: %w", err)
 	}
-	if q.calcFileSizeStmt, err = db.PrepareContext(ctx, calcFileSize); err != nil {
-		return nil, fmt.Errorf("error preparing query CalcFileSize: %w", err)
+	if q.calcDatabaseFileSizeStmt, err = db.PrepareContext(ctx, calcDatabaseFileSize); err != nil {
+		return nil, fmt.Errorf("error preparing query CalcDatabaseFileSize: %w", err)
 	}
-	if q.copyFileSnapshotLayersStmt, err = db.PrepareContext(ctx, copyFileSnapshotLayers); err != nil {
-		return nil, fmt.Errorf("error preparing query CopyFileSnapshotLayers: %w", err)
-	}
-	if q.deleteCheckpointUploadReservationStmt, err = db.PrepareContext(ctx, deleteCheckpointUploadReservation); err != nil {
-		return nil, fmt.Errorf("error preparing query DeleteCheckpointUploadReservation: %w", err)
+	if q.copyLayerReferencesStmt, err = db.PrepareContext(ctx, copyLayerReferences); err != nil {
+		return nil, fmt.Errorf("error preparing query CopyLayerReferences: %w", err)
 	}
 	if q.deleteHeadStmt, err = db.PrepareContext(ctx, deleteHead); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteHead: %w", err)
 	}
-	if q.findCheckpointUploadReservationStmt, err = db.PrepareContext(ctx, findCheckpointUploadReservation); err != nil {
-		return nil, fmt.Errorf("error preparing query FindCheckpointUploadReservation: %w", err)
+	if q.deleteReservationStmt, err = db.PrepareContext(ctx, deleteReservation); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteReservation: %w", err)
 	}
-	if q.getAllFilesStmt, err = db.PrepareContext(ctx, getAllFiles); err != nil {
-		return nil, fmt.Errorf("error preparing query GetAllFiles: %w", err)
+	if q.findReservationStmt, err = db.PrepareContext(ctx, findReservation); err != nil {
+		return nil, fmt.Errorf("error preparing query FindReservation: %w", err)
+	}
+	if q.getAllDatabaseFilesStmt, err = db.PrepareContext(ctx, getAllDatabaseFiles); err != nil {
+		return nil, fmt.Errorf("error preparing query GetAllDatabaseFiles: %w", err)
 	}
 	if q.getAllHeadsStmt, err = db.PrepareContext(ctx, getAllHeads); err != nil {
 		return nil, fmt.Errorf("error preparing query GetAllHeads: %w", err)
 	}
-	if q.getFileIDByNameStmt, err = db.PrepareContext(ctx, getFileIDByName); err != nil {
-		return nil, fmt.Errorf("error preparing query GetFileIDByName: %w", err)
+	if q.getCommittedChunksInRangeStmt, err = db.PrepareContext(ctx, getCommittedChunksInRange); err != nil {
+		return nil, fmt.Errorf("error preparing query GetCommittedChunksInRange: %w", err)
 	}
-	if q.getFileVersionsStmt, err = db.PrepareContext(ctx, getFileVersions); err != nil {
-		return nil, fmt.Errorf("error preparing query GetFileVersions: %w", err)
+	if q.getDatabaseFileIDByNameStmt, err = db.PrepareContext(ctx, getDatabaseFileIDByName); err != nil {
+		return nil, fmt.Errorf("error preparing query GetDatabaseFileIDByName: %w", err)
 	}
-	if q.getHeadVersionStmt, err = db.PrepareContext(ctx, getHeadVersion); err != nil {
-		return nil, fmt.Errorf("error preparing query GetHeadVersion: %w", err)
-	}
-	if q.getLayerIDByFileAndVersionIDStmt, err = db.PrepareContext(ctx, getLayerIDByFileAndVersionID); err != nil {
-		return nil, fmt.Errorf("error preparing query GetLayerIDByFileAndVersionID: %w", err)
-	}
-	if q.getLayersByFileIDStmt, err = db.PrepareContext(ctx, getLayersByFileID); err != nil {
-		return nil, fmt.Errorf("error preparing query GetLayersByFileID: %w", err)
+	if q.getHeadVersionTagStmt, err = db.PrepareContext(ctx, getHeadVersionTag); err != nil {
+		return nil, fmt.Errorf("error preparing query GetHeadVersionTag: %w", err)
 	}
 	if q.getObjectKeyStmt, err = db.PrepareContext(ctx, getObjectKey); err != nil {
 		return nil, fmt.Errorf("error preparing query GetObjectKey: %w", err)
 	}
-	if q.getOverlappingChunksWithVersionStmt, err = db.PrepareContext(ctx, getOverlappingChunksWithVersion); err != nil {
-		return nil, fmt.Errorf("error preparing query GetOverlappingChunksWithVersion: %w", err)
+	if q.getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt, err = db.PrepareContext(ctx, getSnapshotLayerIDByDatabaseFileAndVersionTagID); err != nil {
+		return nil, fmt.Errorf("error preparing query GetSnapshotLayerIDByDatabaseFileAndVersionTagID: %w", err)
 	}
-	if q.getVersionIDByFileAndTagStmt, err = db.PrepareContext(ctx, getVersionIDByFileAndTag); err != nil {
-		return nil, fmt.Errorf("error preparing query GetVersionIDByFileAndTag: %w", err)
+	if q.getSnapshotLayersByDatabaseFileIDStmt, err = db.PrepareContext(ctx, getSnapshotLayersByDatabaseFileID); err != nil {
+		return nil, fmt.Errorf("error preparing query GetSnapshotLayersByDatabaseFileID: %w", err)
+	}
+	if q.getVersionTagIDByDatabaseFileAndTagStmt, err = db.PrepareContext(ctx, getVersionTagIDByDatabaseFileAndTag); err != nil {
+		return nil, fmt.Errorf("error preparing query GetVersionTagIDByDatabaseFileAndTag: %w", err)
+	}
+	if q.getVersionTagsByDatabaseFileIDStmt, err = db.PrepareContext(ctx, getVersionTagsByDatabaseFileID); err != nil {
+		return nil, fmt.Errorf("error preparing query GetVersionTagsByDatabaseFileID: %w", err)
 	}
 	if q.insertChunkStmt, err = db.PrepareContext(ctx, insertChunk); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertChunk: %w", err)
 	}
-	if q.insertFileStmt, err = db.PrepareContext(ctx, insertFile); err != nil {
-		return nil, fmt.Errorf("error preparing query InsertFile: %w", err)
+	if q.insertDatabaseFileStmt, err = db.PrepareContext(ctx, insertDatabaseFile); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertDatabaseFile: %w", err)
 	}
-	if q.insertLayerStmt, err = db.PrepareContext(ctx, insertLayer); err != nil {
-		return nil, fmt.Errorf("error preparing query InsertLayer: %w", err)
+	if q.insertSnapshotLayerStmt, err = db.PrepareContext(ctx, insertSnapshotLayer); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertSnapshotLayer: %w", err)
 	}
-	if q.insertVersionStmt, err = db.PrepareContext(ctx, insertVersion); err != nil {
-		return nil, fmt.Errorf("error preparing query InsertVersion: %w", err)
+	if q.insertVersionTagStmt, err = db.PrepareContext(ctx, insertVersionTag); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertVersionTag: %w", err)
 	}
-	if q.lockFileForCheckpointStmt, err = db.PrepareContext(ctx, lockFileForCheckpoint); err != nil {
-		return nil, fmt.Errorf("error preparing query LockFileForCheckpoint: %w", err)
+	if q.lockDatabaseFileForCheckpointStmt, err = db.PrepareContext(ctx, lockDatabaseFileForCheckpoint); err != nil {
+		return nil, fmt.Errorf("error preparing query LockDatabaseFileForCheckpoint: %w", err)
 	}
-	if q.reserveCheckpointUploadStmt, err = db.PrepareContext(ctx, reserveCheckpointUpload); err != nil {
-		return nil, fmt.Errorf("error preparing query ReserveCheckpointUpload: %w", err)
+	if q.reserveStmt, err = db.PrepareContext(ctx, reserve); err != nil {
+		return nil, fmt.Errorf("error preparing query Reserve: %w", err)
 	}
 	if q.setHeadStmt, err = db.PrepareContext(ctx, setHead); err != nil {
 		return nil, fmt.Errorf("error preparing query SetHead: %w", err)
@@ -98,24 +98,19 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 
 func (q *Queries) Close() error {
 	var err error
-	if q.attachLayerToFileStmt != nil {
-		if cerr := q.attachLayerToFileStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing attachLayerToFileStmt: %w", cerr)
+	if q.addLayerReferenceStmt != nil {
+		if cerr := q.addLayerReferenceStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing addLayerReferenceStmt: %w", cerr)
 		}
 	}
-	if q.calcFileSizeStmt != nil {
-		if cerr := q.calcFileSizeStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing calcFileSizeStmt: %w", cerr)
+	if q.calcDatabaseFileSizeStmt != nil {
+		if cerr := q.calcDatabaseFileSizeStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing calcDatabaseFileSizeStmt: %w", cerr)
 		}
 	}
-	if q.copyFileSnapshotLayersStmt != nil {
-		if cerr := q.copyFileSnapshotLayersStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing copyFileSnapshotLayersStmt: %w", cerr)
-		}
-	}
-	if q.deleteCheckpointUploadReservationStmt != nil {
-		if cerr := q.deleteCheckpointUploadReservationStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing deleteCheckpointUploadReservationStmt: %w", cerr)
+	if q.copyLayerReferencesStmt != nil {
+		if cerr := q.copyLayerReferencesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing copyLayerReferencesStmt: %w", cerr)
 		}
 	}
 	if q.deleteHeadStmt != nil {
@@ -123,14 +118,19 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing deleteHeadStmt: %w", cerr)
 		}
 	}
-	if q.findCheckpointUploadReservationStmt != nil {
-		if cerr := q.findCheckpointUploadReservationStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing findCheckpointUploadReservationStmt: %w", cerr)
+	if q.deleteReservationStmt != nil {
+		if cerr := q.deleteReservationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteReservationStmt: %w", cerr)
 		}
 	}
-	if q.getAllFilesStmt != nil {
-		if cerr := q.getAllFilesStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getAllFilesStmt: %w", cerr)
+	if q.findReservationStmt != nil {
+		if cerr := q.findReservationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing findReservationStmt: %w", cerr)
+		}
+	}
+	if q.getAllDatabaseFilesStmt != nil {
+		if cerr := q.getAllDatabaseFilesStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getAllDatabaseFilesStmt: %w", cerr)
 		}
 	}
 	if q.getAllHeadsStmt != nil {
@@ -138,29 +138,19 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getAllHeadsStmt: %w", cerr)
 		}
 	}
-	if q.getFileIDByNameStmt != nil {
-		if cerr := q.getFileIDByNameStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getFileIDByNameStmt: %w", cerr)
+	if q.getCommittedChunksInRangeStmt != nil {
+		if cerr := q.getCommittedChunksInRangeStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getCommittedChunksInRangeStmt: %w", cerr)
 		}
 	}
-	if q.getFileVersionsStmt != nil {
-		if cerr := q.getFileVersionsStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getFileVersionsStmt: %w", cerr)
+	if q.getDatabaseFileIDByNameStmt != nil {
+		if cerr := q.getDatabaseFileIDByNameStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getDatabaseFileIDByNameStmt: %w", cerr)
 		}
 	}
-	if q.getHeadVersionStmt != nil {
-		if cerr := q.getHeadVersionStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getHeadVersionStmt: %w", cerr)
-		}
-	}
-	if q.getLayerIDByFileAndVersionIDStmt != nil {
-		if cerr := q.getLayerIDByFileAndVersionIDStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getLayerIDByFileAndVersionIDStmt: %w", cerr)
-		}
-	}
-	if q.getLayersByFileIDStmt != nil {
-		if cerr := q.getLayersByFileIDStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getLayersByFileIDStmt: %w", cerr)
+	if q.getHeadVersionTagStmt != nil {
+		if cerr := q.getHeadVersionTagStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getHeadVersionTagStmt: %w", cerr)
 		}
 	}
 	if q.getObjectKeyStmt != nil {
@@ -168,14 +158,24 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getObjectKeyStmt: %w", cerr)
 		}
 	}
-	if q.getOverlappingChunksWithVersionStmt != nil {
-		if cerr := q.getOverlappingChunksWithVersionStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getOverlappingChunksWithVersionStmt: %w", cerr)
+	if q.getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt != nil {
+		if cerr := q.getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt: %w", cerr)
 		}
 	}
-	if q.getVersionIDByFileAndTagStmt != nil {
-		if cerr := q.getVersionIDByFileAndTagStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing getVersionIDByFileAndTagStmt: %w", cerr)
+	if q.getSnapshotLayersByDatabaseFileIDStmt != nil {
+		if cerr := q.getSnapshotLayersByDatabaseFileIDStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getSnapshotLayersByDatabaseFileIDStmt: %w", cerr)
+		}
+	}
+	if q.getVersionTagIDByDatabaseFileAndTagStmt != nil {
+		if cerr := q.getVersionTagIDByDatabaseFileAndTagStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getVersionTagIDByDatabaseFileAndTagStmt: %w", cerr)
+		}
+	}
+	if q.getVersionTagsByDatabaseFileIDStmt != nil {
+		if cerr := q.getVersionTagsByDatabaseFileIDStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getVersionTagsByDatabaseFileIDStmt: %w", cerr)
 		}
 	}
 	if q.insertChunkStmt != nil {
@@ -183,29 +183,29 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing insertChunkStmt: %w", cerr)
 		}
 	}
-	if q.insertFileStmt != nil {
-		if cerr := q.insertFileStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing insertFileStmt: %w", cerr)
+	if q.insertDatabaseFileStmt != nil {
+		if cerr := q.insertDatabaseFileStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertDatabaseFileStmt: %w", cerr)
 		}
 	}
-	if q.insertLayerStmt != nil {
-		if cerr := q.insertLayerStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing insertLayerStmt: %w", cerr)
+	if q.insertSnapshotLayerStmt != nil {
+		if cerr := q.insertSnapshotLayerStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertSnapshotLayerStmt: %w", cerr)
 		}
 	}
-	if q.insertVersionStmt != nil {
-		if cerr := q.insertVersionStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing insertVersionStmt: %w", cerr)
+	if q.insertVersionTagStmt != nil {
+		if cerr := q.insertVersionTagStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertVersionTagStmt: %w", cerr)
 		}
 	}
-	if q.lockFileForCheckpointStmt != nil {
-		if cerr := q.lockFileForCheckpointStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing lockFileForCheckpointStmt: %w", cerr)
+	if q.lockDatabaseFileForCheckpointStmt != nil {
+		if cerr := q.lockDatabaseFileForCheckpointStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing lockDatabaseFileForCheckpointStmt: %w", cerr)
 		}
 	}
-	if q.reserveCheckpointUploadStmt != nil {
-		if cerr := q.reserveCheckpointUploadStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing reserveCheckpointUploadStmt: %w", cerr)
+	if q.reserveStmt != nil {
+		if cerr := q.reserveStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing reserveStmt: %w", cerr)
 		}
 	}
 	if q.setHeadStmt != nil {
@@ -250,59 +250,59 @@ func (q *Queries) queryRow(ctx context.Context, stmt *sql.Stmt, query string, ar
 }
 
 type Queries struct {
-	db                                    DBTX
-	tx                                    *sql.Tx
-	attachLayerToFileStmt                 *sql.Stmt
-	calcFileSizeStmt                      *sql.Stmt
-	copyFileSnapshotLayersStmt            *sql.Stmt
-	deleteCheckpointUploadReservationStmt *sql.Stmt
-	deleteHeadStmt                        *sql.Stmt
-	findCheckpointUploadReservationStmt   *sql.Stmt
-	getAllFilesStmt                       *sql.Stmt
-	getAllHeadsStmt                       *sql.Stmt
-	getFileIDByNameStmt                   *sql.Stmt
-	getFileVersionsStmt                   *sql.Stmt
-	getHeadVersionStmt                    *sql.Stmt
-	getLayerIDByFileAndVersionIDStmt      *sql.Stmt
-	getLayersByFileIDStmt                 *sql.Stmt
-	getObjectKeyStmt                      *sql.Stmt
-	getOverlappingChunksWithVersionStmt   *sql.Stmt
-	getVersionIDByFileAndTagStmt          *sql.Stmt
-	insertChunkStmt                       *sql.Stmt
-	insertFileStmt                        *sql.Stmt
-	insertLayerStmt                       *sql.Stmt
-	insertVersionStmt                     *sql.Stmt
-	lockFileForCheckpointStmt             *sql.Stmt
-	reserveCheckpointUploadStmt           *sql.Stmt
-	setHeadStmt                           *sql.Stmt
+	db                                                  DBTX
+	tx                                                  *sql.Tx
+	addLayerReferenceStmt                               *sql.Stmt
+	calcDatabaseFileSizeStmt                            *sql.Stmt
+	copyLayerReferencesStmt                             *sql.Stmt
+	deleteHeadStmt                                      *sql.Stmt
+	deleteReservationStmt                               *sql.Stmt
+	findReservationStmt                                 *sql.Stmt
+	getAllDatabaseFilesStmt                             *sql.Stmt
+	getAllHeadsStmt                                     *sql.Stmt
+	getCommittedChunksInRangeStmt                       *sql.Stmt
+	getDatabaseFileIDByNameStmt                         *sql.Stmt
+	getHeadVersionTagStmt                               *sql.Stmt
+	getObjectKeyStmt                                    *sql.Stmt
+	getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt *sql.Stmt
+	getSnapshotLayersByDatabaseFileIDStmt               *sql.Stmt
+	getVersionTagIDByDatabaseFileAndTagStmt             *sql.Stmt
+	getVersionTagsByDatabaseFileIDStmt                  *sql.Stmt
+	insertChunkStmt                                     *sql.Stmt
+	insertDatabaseFileStmt                              *sql.Stmt
+	insertSnapshotLayerStmt                             *sql.Stmt
+	insertVersionTagStmt                                *sql.Stmt
+	lockDatabaseFileForCheckpointStmt                   *sql.Stmt
+	reserveStmt                                         *sql.Stmt
+	setHeadStmt                                         *sql.Stmt
 }
 
 func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 	return &Queries{
-		db:                                    tx,
-		tx:                                    tx,
-		attachLayerToFileStmt:                 q.attachLayerToFileStmt,
-		calcFileSizeStmt:                      q.calcFileSizeStmt,
-		copyFileSnapshotLayersStmt:            q.copyFileSnapshotLayersStmt,
-		deleteCheckpointUploadReservationStmt: q.deleteCheckpointUploadReservationStmt,
-		deleteHeadStmt:                        q.deleteHeadStmt,
-		findCheckpointUploadReservationStmt:   q.findCheckpointUploadReservationStmt,
-		getAllFilesStmt:                       q.getAllFilesStmt,
-		getAllHeadsStmt:                       q.getAllHeadsStmt,
-		getFileIDByNameStmt:                   q.getFileIDByNameStmt,
-		getFileVersionsStmt:                   q.getFileVersionsStmt,
-		getHeadVersionStmt:                    q.getHeadVersionStmt,
-		getLayerIDByFileAndVersionIDStmt:      q.getLayerIDByFileAndVersionIDStmt,
-		getLayersByFileIDStmt:                 q.getLayersByFileIDStmt,
-		getObjectKeyStmt:                      q.getObjectKeyStmt,
-		getOverlappingChunksWithVersionStmt:   q.getOverlappingChunksWithVersionStmt,
-		getVersionIDByFileAndTagStmt:          q.getVersionIDByFileAndTagStmt,
-		insertChunkStmt:                       q.insertChunkStmt,
-		insertFileStmt:                        q.insertFileStmt,
-		insertLayerStmt:                       q.insertLayerStmt,
-		insertVersionStmt:                     q.insertVersionStmt,
-		lockFileForCheckpointStmt:             q.lockFileForCheckpointStmt,
-		reserveCheckpointUploadStmt:           q.reserveCheckpointUploadStmt,
-		setHeadStmt:                           q.setHeadStmt,
+		db:                            tx,
+		tx:                            tx,
+		addLayerReferenceStmt:         q.addLayerReferenceStmt,
+		calcDatabaseFileSizeStmt:      q.calcDatabaseFileSizeStmt,
+		copyLayerReferencesStmt:       q.copyLayerReferencesStmt,
+		deleteHeadStmt:                q.deleteHeadStmt,
+		deleteReservationStmt:         q.deleteReservationStmt,
+		findReservationStmt:           q.findReservationStmt,
+		getAllDatabaseFilesStmt:       q.getAllDatabaseFilesStmt,
+		getAllHeadsStmt:               q.getAllHeadsStmt,
+		getCommittedChunksInRangeStmt: q.getCommittedChunksInRangeStmt,
+		getDatabaseFileIDByNameStmt:   q.getDatabaseFileIDByNameStmt,
+		getHeadVersionTagStmt:         q.getHeadVersionTagStmt,
+		getObjectKeyStmt:              q.getObjectKeyStmt,
+		getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt: q.getSnapshotLayerIDByDatabaseFileAndVersionTagIDStmt,
+		getSnapshotLayersByDatabaseFileIDStmt:               q.getSnapshotLayersByDatabaseFileIDStmt,
+		getVersionTagIDByDatabaseFileAndTagStmt:             q.getVersionTagIDByDatabaseFileAndTagStmt,
+		getVersionTagsByDatabaseFileIDStmt:                  q.getVersionTagsByDatabaseFileIDStmt,
+		insertChunkStmt:                                     q.insertChunkStmt,
+		insertDatabaseFileStmt:                              q.insertDatabaseFileStmt,
+		insertSnapshotLayerStmt:                             q.insertSnapshotLayerStmt,
+		insertVersionTagStmt:                                q.insertVersionTagStmt,
+		lockDatabaseFileForCheckpointStmt:                   q.lockDatabaseFileForCheckpointStmt,
+		reserveStmt:                                         q.reserveStmt,
+		setHeadStmt:                                         q.setHeadStmt,
 	}
 }
