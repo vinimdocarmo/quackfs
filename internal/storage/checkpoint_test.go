@@ -2,15 +2,139 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 	"github.com/vinimdocarmo/quackfs/internal/storage"
 	"github.com/vinimdocarmo/quackfs/internal/storage/wal"
 	"github.com/vinimdocarmo/quackfs/pkg/logger"
 )
+
+func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		loseReply   bool
+		appendToWAL bool
+	}{
+		{name: "no fault"},
+		{name: "same generation", loseReply: true},
+		{name: "newer generation", loseReply: true, appendToWAL: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newRecordingObjectStore()
+			reader, cleanup := quackfstest.SetupStorageManagerWithObjectStore(t, store)
+			t.Cleanup(cleanup)
+			log := logger.New(os.Stderr)
+
+			connector, err := pq.NewConnector(quackfstest.GetTestConnectionString(t))
+			require.NoError(t, err)
+			var writerDB *sql.DB
+			if tt.loseReply {
+				writerDB = sql.OpenDB(&lostReplyConnector{Connector: connector})
+			} else {
+				writerDB = sql.OpenDB(connector)
+			}
+			t.Cleanup(func() { require.NoError(t, writerDB.Close()) })
+			writer := storage.NewManager(writerDB, store, log)
+			wm := wal.NewWALManager(t.TempDir(), writer, log)
+
+			const filename = "wal_retry.duckdb"
+			const walName = filename + ".wal"
+			_, err = writer.InsertFile(ctx, filename)
+			require.NoError(t, err)
+			_, err = wm.Write(walName, []byte("R1"), 0)
+			require.NoError(t, err)
+			require.NoError(t, wm.Sync(walName))
+			require.NoError(t, writer.WriteFile(ctx, filename, []byte("gen1"), 0))
+
+			err = wm.Remove(ctx, walName)
+			if tt.loseReply {
+				require.ErrorContains(t, err, "commit reply lost")
+				require.FileExists(t, wm.GetFilePath(walName))
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, "gen1", string(readFull(t, reader, filename)))
+
+			expectedVersions := 1
+			if tt.appendToWAL {
+				_, err := wm.Write(walName, []byte("R2"), 2)
+				require.NoError(t, err)
+				require.NoError(t, wm.Sync(walName))
+
+				for range 2 {
+					require.Error(t, wm.Remove(ctx, walName), "retry must not unlink a newer WAL before its database pages are staged")
+					companion, err := wm.Read(walName, 0, 4)
+					require.NoError(t, err)
+					require.Equal(t, "R1R2", string(companion))
+				}
+
+				require.NoError(t, writer.WriteFile(ctx, filename, []byte("gen2"), 0))
+				expectedVersions++
+			}
+			if tt.loseReply {
+				require.NoError(t, wm.Remove(ctx, walName))
+			}
+			require.NoFileExists(t, wm.GetFilePath(walName))
+			versions, err := reader.GetFileVersions(ctx, filename)
+			require.NoError(t, err)
+			require.Len(t, versions, expectedVersions)
+			if tt.appendToWAL {
+				require.Equal(t, "gen2", string(readFull(t, reader, filename)))
+			}
+		})
+	}
+}
+
+type lostReplyConnector struct {
+	driver.Connector
+	commits atomic.Int32
+}
+
+func (c *lostReplyConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &lostReplyConn{Conn: conn, commits: &c.commits}, nil
+}
+
+type lostReplyConn struct {
+	driver.Conn
+	commits *atomic.Int32
+}
+
+func (c *lostReplyConn) Begin() (driver.Tx, error) {
+	tx, err := c.Conn.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return &lostReplyTx{Tx: tx, commits: c.commits}, nil
+}
+
+type lostReplyTx struct {
+	driver.Tx
+	commits *atomic.Int32
+}
+
+func (t *lostReplyTx) Commit() error {
+	if err := t.Tx.Commit(); err != nil {
+		return err
+	}
+	const firstPublicationCommit = 2
+	if t.commits.Add(1) == firstPublicationCommit {
+		return errors.New("commit reply lost")
+	}
+	return nil
+}
 
 func TestCheckpointReplayReusesUploadAfterManagerRestart(t *testing.T) {
 	ctx := context.Background()
