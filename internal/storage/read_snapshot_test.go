@@ -10,12 +10,12 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
-// TestReadFileUsesOneSnapshotAcrossPinAndPublication widens the window
-// between ReadFile resolving the unpinned Head and reading visible chunks.
-// While the reader is held on its chunk query, v2 is published and v1 is
-// pinned. The read must return one visible view, never bytes from the layer
-// published after the read resolved its Head.
-func TestReadFileUsesOneSnapshotAcrossPinAndPublication(t *testing.T) {
+// TestReadFileHeadAndVisibleChunksShareSnapshot widens the window between
+// ReadFile resolving the unpinned Head and reading Visible Chunks. While the
+// reader is held on its chunk query, v2 is published and v1 is pinned. The
+// read must use one repeatable-read snapshot, never bytes from the layer
+// published after it resolved its Head.
+func TestReadFileHeadAndVisibleChunksShareSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -23,13 +23,10 @@ func TestReadFileUsesOneSnapshotAcrossPinAndPublication(t *testing.T) {
 	writerProxy := quackfstest.NewPGProxy(t, base)
 	readerProxy := quackfstest.NewPGProxy(t, base)
 
-	t.Setenv("POSTGRES_TEST_CONN", writerProxy.ConnString())
-	writer, cleanupWriter := quackfstest.SetupStorageManager(t)
+	writer, cleanupWriter := quackfstest.SetupStorageManagerWithProxy(t, writerProxy)
 	t.Cleanup(cleanupWriter)
-	t.Setenv("POSTGRES_TEST_CONN", readerProxy.ConnString())
-	reader, cleanupReader := quackfstest.SetupStorageManager(t)
+	reader, cleanupReader := quackfstest.SetupStorageManagerWithProxy(t, readerProxy)
 	t.Cleanup(cleanupReader)
-	t.Setenv("POSTGRES_TEST_CONN", base)
 	pinner, cleanupPinner := quackfstest.SetupStorageManager(t)
 	t.Cleanup(cleanupPinner)
 
@@ -62,20 +59,10 @@ func TestReadFileUsesOneSnapshotAcrossPinAndPublication(t *testing.T) {
 	require.NoError(t, writerProxy.WaitForHold("InsertChunk", 10*time.Second),
 		"writer never reached the publication's chunk insert")
 	require.NoError(t, readerProxy.WaitForHold("GetOverlappingChunksWithVersion", 10*time.Second),
-		"reader never reached its visible-chunks query")
+		"reader never reached its Visible Chunks query")
 
 	require.NoError(t, pinner.SetHead(ctx, filename, "v1"))
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatal("concurrent read and publication did not finish")
-	}
+	require.NoError(t, quackfstest.WaitForDone(ctx, &wg))
 
 	require.NoError(t, pubErr)
 	require.NoError(t, readErr)
@@ -84,7 +71,7 @@ func TestReadFileUsesOneSnapshotAcrossPinAndPublication(t *testing.T) {
 
 	fresh, err := pinner.ReadFile(ctx, filename, 0, 16)
 	require.NoError(t, err)
-	require.Equal(t, "AAAA", string(fresh), "fresh read under the pin must return the pinned view")
+	require.Equal(t, "AAAA", string(fresh), "fresh read under the Head must return the pinned Visible Chunks")
 
 	size, err := pinner.SizeOf(ctx, filename)
 	require.NoError(t, err)

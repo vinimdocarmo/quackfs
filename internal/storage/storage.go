@@ -185,6 +185,15 @@ func (mgr *Manager) SizeOf(ctx context.Context, filename string) (uint64, error)
 	return mgr.calcSizeOf(ctx, fileID, layerID)
 }
 
+// beginReadSnapshot starts a read-only repeatable-read transaction so every
+// statement in a multi-statement read sees one snapshot.
+func (mgr *Manager) beginReadSnapshot(ctx context.Context) (*sql.Tx, error) {
+	return mgr.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+}
+
 // ReadFile returns a slice of data from the given offset up to size bytes.
 // It automatically uses the head version if available, otherwise uses the latest version.
 func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64, size uint64) ([]byte, error) {
@@ -196,12 +205,7 @@ func (mgr *Manager) ReadFile(ctx context.Context, filename string, offset uint64
 		"offset", offset,
 		"size", size)
 
-	// Head resolution and visible-chunk lookup must share one snapshot so a
-	// concurrent pin cannot pair a pre-pin cutoff with post-pin chunks.
-	tx, err := mgr.db.BeginTx(ctx, &sql.TxOptions{
-		Isolation: sql.LevelRepeatableRead,
-		ReadOnly:  true,
-	})
+	tx, err := mgr.beginReadSnapshot(ctx)
 	if err != nil {
 		mgr.log.Error("Failed to begin transaction", "error", err)
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
@@ -628,6 +632,20 @@ func (mgr *Manager) getChunkData(ctx context.Context, meta *metadata.MetadataSto
 	return data, nil
 }
 
+// lockFileForHeadUpdate resolves the file ID and takes the per-file advisory
+// lock that publications hold from their Head check through commit.
+func (mgr *Manager) lockFileForHeadUpdate(ctx context.Context, meta *metadata.MetadataStore, filename string) (uint64, error) {
+	fileID, err := meta.GetFileIDByName(ctx, filename)
+	if err != nil {
+		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
+		return 0, fmt.Errorf("failed to get file ID: %w", err)
+	}
+	if err := meta.LockFileForCheckpoint(ctx, fileID); err != nil {
+		return 0, err
+	}
+	return fileID, nil
+}
+
 // SetHead sets the head pointer for a file to a specific version
 func (mgr *Manager) SetHead(ctx context.Context, filename string, version string) error {
 	mgr.mu.Lock()
@@ -658,15 +676,8 @@ func (mgr *Manager) SetHead(ctx context.Context, filename string, version string
 	}
 	meta := mgr.metaStore.WithTx(tx)
 
-	// Get the file ID
-	fileID, err := meta.GetFileIDByName(ctx, filename)
+	fileID, err := mgr.lockFileForHeadUpdate(ctx, meta, filename)
 	if err != nil {
-		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
-		return fmt.Errorf("failed to get file ID: %w", err)
-	}
-
-	// Publications hold this lock from their Head check through commit.
-	if err = meta.LockFileForCheckpoint(ctx, fileID); err != nil {
 		return err
 	}
 
@@ -734,15 +745,8 @@ func (mgr *Manager) DeleteHead(ctx context.Context, filename string) error {
 
 	meta := mgr.metaStore.WithTx(tx)
 
-	// Get the file ID
-	fileID, err := meta.GetFileIDByName(ctx, filename)
+	fileID, err := mgr.lockFileForHeadUpdate(ctx, meta, filename)
 	if err != nil {
-		mgr.log.Error("Failed to get file ID", "filename", filename, "error", err)
-		return fmt.Errorf("failed to get file ID: %w", err)
-	}
-
-	// Publications hold this lock from their Head check through commit.
-	if err = meta.LockFileForCheckpoint(ctx, fileID); err != nil {
 		return err
 	}
 
@@ -805,10 +809,7 @@ func (mgr *Manager) GetVersionHistory(ctx context.Context, filename string) ([]s
 	mgr.mu.RLock()
 	defer mgr.mu.RUnlock()
 
-	tx, err := mgr.db.BeginTx(ctx, &sql.TxOptions{
-		Isolation: sql.LevelRepeatableRead,
-		ReadOnly:  true,
-	})
+	tx, err := mgr.beginReadSnapshot(ctx)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to begin transaction: %w", err)
 	}

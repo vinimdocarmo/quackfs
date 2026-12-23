@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,8 +17,8 @@ import (
 // statements without changing the system's logic; the delay stands in for
 // network latency between the application and its database.
 type PGProxy struct {
-	baseConnStr string
-	ln          net.Listener
+	baseURL url.URL
+	ln      net.Listener
 
 	mu       sync.Mutex
 	holds    map[string]time.Duration
@@ -52,11 +53,11 @@ func NewPGProxy(t *testing.T, baseConnStr string) *PGProxy {
 	}
 
 	p := &PGProxy{
-		baseConnStr: baseConnStr,
-		ln:          ln,
-		holds:       map[string]time.Duration{},
-		holdSeen:    map[string]chan struct{}{},
-		conns:       map[net.Conn]struct{}{},
+		baseURL:  *u,
+		ln:       ln,
+		holds:    map[string]time.Duration{},
+		holdSeen: map[string]chan struct{}{},
+		conns:    map[net.Conn]struct{}{},
 	}
 
 	p.wg.Add(1)
@@ -87,10 +88,7 @@ func NewPGProxy(t *testing.T, baseConnStr string) *PGProxy {
 
 // ConnString returns baseConnStr rewritten to connect through the proxy.
 func (p *PGProxy) ConnString() string {
-	u, err := url.Parse(p.baseConnStr)
-	if err != nil {
-		return p.baseConnStr
-	}
+	u := p.baseURL
 	u.Host = p.Addr()
 	return u.String()
 }
@@ -111,6 +109,10 @@ func (p *PGProxy) SetHolds(rules map[string]time.Duration) {
 func (p *PGProxy) holdChannel(marker string) chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.holdChannelLocked(marker)
+}
+
+func (p *PGProxy) holdChannelLocked(marker string) chan struct{} {
 	ch, ok := p.holdSeen[marker]
 	if !ok {
 		ch = make(chan struct{}, 1)
@@ -225,17 +227,12 @@ func (p *PGProxy) onMessage(typ byte, msg []byte) {
 		chans   []chan struct{}
 	)
 	for marker, ruleDelay := range p.holds {
-		if !contains(desc, marker) {
+		if !strings.Contains(desc, marker) {
 			continue
 		}
 		markers = append(markers, marker)
 		delay = max(delay, ruleDelay)
-		ch, ok := p.holdSeen[marker]
-		if !ok {
-			ch = make(chan struct{}, 1)
-			p.holdSeen[marker] = ch
-		}
-		chans = append(chans, ch)
+		chans = append(chans, p.holdChannelLocked(marker))
 	}
 	p.mu.Unlock()
 	if len(markers) == 0 {
@@ -249,15 +246,6 @@ func (p *PGProxy) onMessage(typ byte, msg []byte) {
 		}
 	}
 	time.Sleep(delay)
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }
 
 func printable(b []byte) string {

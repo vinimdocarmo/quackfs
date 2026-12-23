@@ -12,12 +12,12 @@ import (
 	"github.com/vinimdocarmo/quackfs/internal/quackfstest"
 )
 
-// TestFUSEPinnedReadUsesOneSnapshot drives the pin/publication race through a
+// TestFUSEHeadReadUsesOneSnapshot drives the pin/publication race through a
 // real FUSE mount: a user process reads a mounted Database File while a
-// publication commits and the file is pinned. The read must return the pinned
-// view, never bytes from the publication that landed between the read's Head
-// resolution and its visible-chunks query.
-func TestFUSEPinnedReadUsesOneSnapshot(t *testing.T) {
+// publication commits and the file is pinned. The read must resolve the Head
+// and Visible Chunks in one snapshot, returning the pinned view instead of
+// bytes from the publication that landed in between.
+func TestFUSEHeadReadUsesOneSnapshot(t *testing.T) {
 	if os.Getenv("TEST_FUSE_SKIP") == "true" {
 		t.Skip("Skipping FUSE tests")
 	}
@@ -29,10 +29,8 @@ func TestFUSEPinnedReadUsesOneSnapshot(t *testing.T) {
 	writerProxy := quackfstest.NewPGProxy(t, base)
 	mountProxy := quackfstest.NewPGProxy(t, base)
 
-	t.Setenv("POSTGRES_TEST_CONN", writerProxy.ConnString())
-	writer, writerCleanup := quackfstest.SetupStorageManager(t)
+	writer, writerCleanup := quackfstest.SetupStorageManagerWithProxy(t, writerProxy)
 	t.Cleanup(writerCleanup)
-	t.Setenv("POSTGRES_TEST_CONN", base)
 	pinner, pinnerCleanup := quackfstest.SetupStorageManager(t)
 	t.Cleanup(pinnerCleanup)
 	t.Setenv("POSTGRES_TEST_CONN", mountProxy.ConnString())
@@ -81,20 +79,10 @@ func TestFUSEPinnedReadUsesOneSnapshot(t *testing.T) {
 	require.NoError(t, writerProxy.WaitForHold("InsertChunk", 10*time.Second),
 		"writer never reached the publication's chunk insert")
 	require.NoError(t, mountProxy.WaitForHold("GetOverlappingChunksWithVersion", 10*time.Second),
-		"mounted read never reached its visible-chunks query")
+		"mounted read never reached its Visible Chunks query")
 
 	require.NoError(t, pinner.SetHead(ctx, name, "v1"))
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatal("concurrent mounted read and publication did not finish")
-	}
+	require.NoError(t, quackfstest.WaitForDone(ctx, &wg))
 
 	require.NoError(t, pubErr)
 	require.NoError(t, readErr)
@@ -105,11 +93,11 @@ func TestFUSEPinnedReadUsesOneSnapshot(t *testing.T) {
 	fresh := make([]byte, 8)
 	n, err = file.ReadAt(fresh, 0)
 	require.NoError(t, err)
-	require.Equal(t, "AAAAAAAA", string(fresh[:n]), "fresh read under the pin must return the pinned view")
+	require.Equal(t, "AAAAAAAA", string(fresh[:n]), "fresh read under the Head must return the pinned Visible Chunks")
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	require.EqualValues(t, 8, info.Size(), "mounted file size under the pin must be v1's size")
+	require.EqualValues(t, 8, info.Size(), "mounted file size under the Head must be v1's size")
 
 	size, err := pinner.SizeOf(ctx, name)
 	require.NoError(t, err)
