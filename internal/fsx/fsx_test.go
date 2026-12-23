@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -842,6 +843,45 @@ func TestDBFileAttrUsesCannedSize(t *testing.T) {
 	require.Equal(t, accessed, attr.Atime)
 	require.Equal(t, time.Duration(0), attr.Valid,
 		"database file attrs are not cacheable: another process can switch heads and change the size")
+}
+
+func TestDBFileMtimeDuringConcurrentWrites(t *testing.T) {
+	sm, _, cleanup := setupTestEnvironment(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const name = "concurrent_mtime.duckdb"
+	_, err := sm.InsertFile(ctx, name)
+	require.NoError(t, err)
+
+	initialMtime := time.Now().Add(-time.Hour)
+	file := &dbFile{name: name, modified: initialMtime, sm: sm, log: quietLogger()}
+	req := &fuse.WriteRequest{Data: []byte("data")}
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				var resp fuse.WriteResponse
+				var attr fuse.Attr
+				if err := file.Write(ctx, req, &resp); err != nil {
+					t.Errorf("write: %v", err)
+					return
+				}
+				if err := file.Attr(ctx, &attr); err != nil {
+					t.Errorf("get attributes: %v", err)
+					return
+				}
+				if !attr.Mtime.After(initialMtime) {
+					t.Errorf("mtime %v did not advance after write", attr.Mtime)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestWalFileAttrFallsBackToNodeTimestampsWhenModTimeMissing(t *testing.T) {
