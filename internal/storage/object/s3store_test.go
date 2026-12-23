@@ -155,29 +155,72 @@ func TestPutObjectHandlesS3ErrorResponses(t *testing.T) {
 	}
 }
 
-func TestGetObjectAllowsSingleByteInclusiveRange(t *testing.T) {
-	store := newTestS3Store(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/checkpoints/layers/test" {
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if got, want := r.Header.Get("Range"), "bytes=2-2"; got != want {
-			t.Errorf("Range header = %q, want %q", got, want)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Range", "bytes 2-2/3")
-		w.Header().Set("Content-Length", "1")
-		w.WriteHeader(http.StatusPartialContent)
-		if _, err := w.Write([]byte{0xab}); err != nil {
-			t.Errorf("write response: %v", err)
-		}
-	})
+func TestGetObjectRangeMapping(t *testing.T) {
+	object := []byte{0x10, 0x20, 0xab, 0xcd}
 
-	data, err := store.GetObject(context.Background(), "layers/test", [2]uint64{2, 2})
-	require.NoError(t, err)
-	require.Equal(t, []byte{0xab}, data)
+	tests := []struct {
+		name      string
+		dataRange [2]uint64
+		wantRange string
+		want      []byte
+		wantErr   string
+	}{
+		{
+			name:      "one-byte inclusive range",
+			dataRange: [2]uint64{2, 2},
+			wantRange: "bytes=2-2",
+			want:      []byte{0xab},
+		},
+		{
+			name:      "multi-byte inclusive range",
+			dataRange: [2]uint64{1, 2},
+			wantRange: "bytes=1-2",
+			want:      []byte{0x20, 0xab},
+		},
+		{
+			name:      "reversed range",
+			dataRange: [2]uint64{3, 2},
+			wantErr:   "invalid data range",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var sawRequest bool
+			store := newTestS3Store(t, func(w http.ResponseWriter, r *http.Request) {
+				sawRequest = true
+				if r.Method != http.MethodGet || r.URL.Path != "/checkpoints/layers/test" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if got := r.Header.Get("Range"); got != tt.wantRange {
+					t.Errorf("Range header = %q, want %q", got, tt.wantRange)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+
+				start, end := tt.dataRange[0], tt.dataRange[1]
+				body := object[start : end+1]
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(object)))
+				w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+				w.WriteHeader(http.StatusPartialContent)
+				if _, err := w.Write(body); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			})
+
+			data, err := store.GetObject(context.Background(), "layers/test", tt.dataRange)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.False(t, sawRequest, "reversed ranges must be rejected before any S3 request")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, data)
+			require.True(t, sawRequest, "valid ranges must be issued as an S3 GET")
+		})
+	}
 }
 
 func TestPutObjectHonorsCanceledContext(t *testing.T) {
