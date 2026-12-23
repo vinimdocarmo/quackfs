@@ -1,4 +1,4 @@
-.PHONY: build test clean run db.init db.drop db.test.init db.test.drop
+.PHONY: build test clean run db.init db.drop db.test.init db.test.drop check
 .PHONY: localstack.start localstack.init localstack.test.init localstack.drop
 
 .DEFAULT_GOAL := run
@@ -14,6 +14,14 @@ LOCALSTACK_CONTAINER ?= localstack
 
 build:
 	GOEXPERIMENT=synctest go build -o quackfs.exe ./cmd/quackfs
+
+# check is the fast static guardrail (format + vet). Run it where
+# bazil.org/fuse compiles: the Dev Container or CI's Linux runner, not the
+# macOS host.
+check:
+	@files="$$(gofmt -l $$(find cmd internal db pkg -name '*.go' -type f))"; \
+	if [ -n "$$files" ]; then echo "gofmt needed on:"; echo "$$files"; exit 1; fi
+	go vet ./...
 
 test: db.test.drop db.test.init localstack.test.init
 	# Using -test.shuffle to get a deterministic order of tests for now
