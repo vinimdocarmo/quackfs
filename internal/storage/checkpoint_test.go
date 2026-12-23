@@ -19,13 +19,17 @@ import (
 
 func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		loseReply   bool
-		appendToWAL bool
+		name      string
+		loseReply bool
+		walWrite  string
+		walOffset uint64
+		wantWAL   string
 	}{
 		{name: "no fault"},
 		{name: "same generation", loseReply: true},
-		{name: "newer generation", loseReply: true, appendToWAL: true},
+		{name: "identical rewrite", loseReply: true, walWrite: "R1"},
+		{name: "changed in place", loseReply: true, walWrite: "R2", wantWAL: "R2"},
+		{name: "newer generation", loseReply: true, walWrite: "R2", walOffset: 2, wantWAL: "R1R2"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -64,32 +68,29 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 			}
 			require.Equal(t, "gen1", string(readFull(t, reader, filename)))
 
-			expectedVersions := 1
-			if tt.appendToWAL {
-				_, err := wm.Write(walName, []byte("R2"), 2)
+			if tt.walWrite != "" {
+				_, err := wm.Write(walName, []byte(tt.walWrite), tt.walOffset)
 				require.NoError(t, err)
 				require.NoError(t, wm.Sync(walName))
+			}
 
-				for range 2 {
-					require.Error(t, wm.Remove(ctx, walName), "retry must not unlink a newer WAL before its database pages are staged")
-					companion, err := wm.Read(walName, 0, 4)
-					require.NoError(t, err)
-					require.Equal(t, "R1R2", string(companion))
+			if tt.wantWAL != "" {
+				require.Error(t, wm.Remove(ctx, walName), "retry must not unlink a newer WAL")
+				require.NoError(t, writer.WriteFile(ctx, filename, []byte("unrelated"), 32))
+				require.Error(t, wm.Remove(ctx, walName), "an unrelated database write does not cover the newer WAL")
+				companion, err := os.ReadFile(wm.GetFilePath(walName))
+				require.NoError(t, err)
+				require.Equal(t, tt.wantWAL, string(companion))
+			} else {
+				if tt.loseReply {
+					require.NoError(t, wm.Remove(ctx, walName))
 				}
-
-				require.NoError(t, writer.WriteFile(ctx, filename, []byte("gen2"), 0))
-				expectedVersions++
+				require.NoFileExists(t, wm.GetFilePath(walName))
 			}
-			if tt.loseReply {
-				require.NoError(t, wm.Remove(ctx, walName))
-			}
-			require.NoFileExists(t, wm.GetFilePath(walName))
 			versions, err := reader.GetFileVersions(ctx, filename)
 			require.NoError(t, err)
-			require.Len(t, versions, expectedVersions)
-			if tt.appendToWAL {
-				require.Equal(t, "gen2", string(readFull(t, reader, filename)))
-			}
+			require.Len(t, versions, 1)
+			require.Equal(t, "gen1", string(readFull(t, reader, filename)))
 		})
 	}
 }
