@@ -1,0 +1,21 @@
+=== RUN   TestMC5Level0BlackBoxControl
+18:35:16 INFO 📝 WAL: WAL File removed successfully filename=mc5_l0_control.duckdb.wal
+    test_bugMC-5_restart_republish_test.go:260: Level 0: black-box flow published exactly one version (b859d82a-e2e5-47ec-a08a-43434dadc0e1) and unlinked the companion; the crash window between wal.go:273 (commit) and wal.go:281 (unlink) is not enterable through the public API, so this level cannot trigger the finding
+--- PASS: TestMC5Level0BlackBoxControl (0.04s)
+=== RUN   TestMC5Level1UnlinkFailureRepublishesSameWALGeneration
+18:35:16 ERRO 📝 WAL: Failed to delete WAL File filename=mc5_l1_unlinkfail.duckdb.wal error="remove /var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/TestMC5Level1UnlinkFailureRepublishesSameWALGeneration3633092209/002/mc5_l1_unlinkfail.duckdb.wal: operation not permitted"
+18:35:16 INFO 📝 WAL: WAL File removed successfully filename=mc5_l1_unlinkfail.duckdb.wal
+18:35:16 INFO 💽 storage: Head set successfully filename=mc5_l1_unlinkfail.duckdb versionTag=dee6363a-9094-424b-863e-a8920bec615b
+18:35:16 INFO 💽 storage: Head set successfully filename=mc5_l1_unlinkfail.duckdb versionTag=6e358c00-d49a-4881-bcce-8089a2d8f582
+18:35:16 INFO 💽 storage: Head deleted successfully filename=mc5_l1_unlinkfail.duckdb
+    test_bugMC-5_restart_republish_test.go:316: MC-5 REPRODUCED: one WAL generation published as two complete versions [dee6363a-9094-424b-863e-a8920bec615b 6e358c00-d49a-4881-bcce-8089a2d8f582] (duplicate objects: 2)
+--- PASS: TestMC5Level1UnlinkFailureRepublishesSameWALGeneration (0.10s)
+=== RUN   TestMC5Level2CrashPointInjectionRepublishesSameWALGeneration
+18:35:16 INFO 📝 WAL: WAL File removed successfully filename=mc5_l2_crashpoint.duckdb.wal
+18:35:16 INFO 💽 storage: Head set successfully filename=mc5_l2_crashpoint.duckdb versionTag=c1f0d382-dc40-48b3-abc8-51b0fc5a1d7b
+18:35:16 INFO 💽 storage: Head set successfully filename=mc5_l2_crashpoint.duckdb versionTag=fd9aa984-2100-4819-8a2c-086ba1748218
+18:35:16 INFO 💽 storage: Head deleted successfully filename=mc5_l2_crashpoint.duckdb
+    test_bugMC-5_restart_republish_test.go:356: MC-5 REPRODUCED: one WAL generation published as two complete versions [c1f0d382-dc40-48b3-abc8-51b0fc5a1d7b fd9aa984-2100-4819-8a2c-086ba1748218] (duplicate objects: 2)
+--- PASS: TestMC5Level2CrashPointInjectionRepublishesSameWALGeneration (0.09s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	0.450s

@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "id": "MC-5",
+  "status": "REPRODUCED",
+  "source": "model-checking",
+  "origin_run": "20261224-093625-6ab1",
+  "source_revision": "a4ea0310e8d7e44c84081bf94efdcd16df6beb73",
+  "reusable": true,
+  "title": "Restart after a crash in the commit-before-unlink window republishes the same WAL generation as a second complete version",
+  "cause": "WALManager.Remove (internal/storage/wal/wal.go:246) runs the durable publication (CheckpointWAL at wal.go:273, whose SQL transaction commits in snapshotcommit.Writer.tryCommit at internal/storage/snapshotcommit/snapshotcommit.go:343) before unlinking the WAL companion (os.Remove at wal.go:281), and the successful publication consumes its upload reservation in the same transaction (DeleteReservation at snapshotcommit.go:337). A process death (or unlink failure) in that window leaves the companion on disk with its generation already published, the reservation gone, and no durable marker tying the companion's generation to the published version: the uncertain-commit map is in-memory only (snapshotcommit.go:162, consulted only via lockAndReconcile at :381) and failedRemovals is in-memory only (wal.go:32, populated only when a call returns an error). CheckpointWAL mints a fresh uuid tag per call (internal/storage/storage.go:491), so after a restart the replayed companion publishes a second complete version for the same WAL generation.",
+  "trigger": "DuckDB CHECKPOINT removes <db>.duckdb.wal through the mount (fsx.Dir.Remove -> wm.Remove). The process dies between the checkpoint's SQL commit (wal.go:273) and the WAL unlink (wal.go:281) \u2014 or the unlink fails, e.g. EPERM. After restart, the still-present .wal companion is replayed (DuckDB re-applies it at open, re-populating the Active Snapshot Layer) and the next CHECKPOINT removal publishes the same generation's effects again under a fresh uuid tag.",
+  "consequence": "GetVersionTags / GetSnapshotHistory (internal/storage/storage.go:790, :814) return two complete versions covering the same WAL generation's effects: the op log / time-travel consumer (cmd/op/main.go:441, SetHead at :380) lists both and either can be pinned, and a duplicate object holding the same bytes is uploaded to the object store. The duplicate is permanent: no downstream mechanism dedups or garbage-collects it (verified by grep over internal/ and cmd/ at 3884302 \u2014 only test helpers delete rows).",
+  "sites": [
+    "internal/storage/wal/wal.go:273",
+    "internal/storage/wal/wal.go:281",
+    "internal/storage/storage.go:491",
+    "internal/storage/snapshotcommit/snapshotcommit.go:337",
+    "internal/storage/snapshotcommit/snapshotcommit.go:343",
+    "internal/storage/snapshotcommit/snapshotcommit.go:381"
+  ],
+  "actions": [
+    "WALRemove",
+    "Crash",
+    "NewManager",
+    "WALReplay",
+    "PublishCommit",
+    "PublishCommitReply"
+  ],
+  "invariants": [
+    "OnePublicationPerWALGeneration"
+  ],
+  "premises": [
+    "A process can die (or an unlink can fail) between wal.go:273 (CheckpointWAL commit) and wal.go:281 (os.Remove): the window is real and unsynchronized. Re-verified at revision 3884302 after the snapshotcommit extraction (#63): the Remove ordering, the reservation consumption on success, the in-memory-only markers, and the per-call uuid tag are all unchanged.",
+    "No durable record ties a WAL companion's generation to its published version after the commit succeeds: the reservation row is deleted in the publication transaction and the uncertain-commit marker and failedRemovals map are in-memory only.",
+    "After a restart, a client (DuckDB) replays a .wal companion still present at open and its next CHECKPOINT removes the companion again, re-entering wm.Remove for the same generation.",
+    "Round-3 reproduction (20261224-093625-6ab1, source 3884302): Levels 1 (real EPERM unlink failure, no source change), 2 (CE crash-step injection) and 3 (real process death via env-gated failpoint) all republish; witness shape identical to rounds 1-2 (MC_hunt_1_nounlink_bfs.out: 4 violating states, 207,040,965 states generated / 56,794,311 distinct in the 15-minute run)."
+  ],
+  "dependencies": [
+    {
+      "root": "source",
+      "path": "internal/storage/wal/wal.go",
+      "start": "func (wm *WALManager) Remove(ctx context.Context, filename string) error {",
+      "end": "\twm.log.Info(\"WAL File removed successfully\", \"filename\", filename)",
+      "sha256": "f1bad0acb73a9579cd5a666a30c817ad7197ff67a9016d051b884bf2e1c75837"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/storage.go",
+      "start": "func (mgr *Manager) CheckpointWAL(ctx context.Context, filename string) error {",
+      "end": "func (mgr *Manager) captureCandidate(databaseFileID uint64, filename, tag string, fromWAL bool) snapshotcommit.Candidate {",
+      "sha256": "7f3bb560ed622f911429cbec47ce23c3d7819a0d479e554b60b0a643d4d74adc"
+    },
+    {
+      "root": "source",
+      "path": "internal/storage/snapshotcommit/snapshotcommit.go",
+      "sha256": "0647e3f662cc5a0d4280061d8fa17ebd35080b7c739183080cfcaa92fa2d4a74"
+    },
+    {
+      "root": "source",
+      "path": "internal/fsx/fsx.go",
+      "start": "func (dir Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {",
+      "end": "\terr := dir.wm.Remove(ctx, req.Name)",
+      "sha256": "7e3ecda8d268d1122f052f79d35027a855cfeddff7ca6e8239fe276ec53b29a0"
+    },
+    {
+      "root": "work",
+      "path": "spec/base.tla",
+      "sha256": "d7155abd3b18cfa6ae3e2f31a66137a6659a47f4b5670a4fa43433143ecb05b1"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC.tla",
+      "sha256": "c18e81817e126644a2ab7f28bf858c0fa2ca35f255070b687db2d0330bbd3b99"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC_hunt_1_durable_publication.cfg",
+      "sha256": "2b010f6853586dc780b66a03a359025ff15b716fbbb63dc635bb8783e74a03ec"
+    },
+    {
+      "root": "work",
+      "path": "spec/MC_hunt_1_durable_publication_nounlink.cfg",
+      "sha256": "e79b61c1a9f1dc93624c87fa0ecf37311c34cc2573241da7e696fd8a5936d1b8"
+    }
+  ],
+  "evidence": [
+    {
+      "original": "spec/finding-confirmation/MC-5.md",
+      "path": "spec/persistent-findings/evidence/MC-5/spec/finding-confirmation/MC-5.md",
+      "sha256": "bf689d317acad69fb295358777fecab57b6d5430071765cc4b0da2e5537909e3"
+    },
+    {
+      "original": "confirmation/MC-5/investigation.md",
+      "path": "spec/persistent-findings/evidence/MC-5/confirmation/MC-5/investigation.md",
+      "sha256": "edbaec70d407aa2c491954b6c3860c25f75d9aca8d7c2c800828b5d018898e18"
+    },
+    {
+      "original": "repro/test_bugMC-5_restart_republish_test.go",
+      "path": "spec/persistent-findings/evidence/MC-5/repro/test_bugMC-5_restart_republish_test.go",
+      "sha256": "db5da659a08d10c9cc91add3c2c4e327629eaf70d91203e272938e6030053f76"
+    },
+    {
+      "original": "repro/test_bugMC-5_level3_failpoint.patch",
+      "path": "spec/persistent-findings/evidence/MC-5/repro/test_bugMC-5_level3_failpoint.patch",
+      "sha256": "748ae375e68d0d2db1e0710cf861d4606cfb1e78fa9758725d7b4f5da8851372"
+    },
+    {
+      "original": "repro/MC-5-round3-L012.log",
+      "path": "spec/persistent-findings/evidence/MC-5/repro/MC-5-round3-L012.log",
+      "sha256": "5c9c98cda9bed86e3eac93658e9e50564d3f36a95a376602550a9e326703752a"
+    },
+    {
+      "original": "repro/MC-5-round3-L3.log",
+      "path": "spec/persistent-findings/evidence/MC-5/repro/MC-5-round3-L3.log",
+      "sha256": "67611fb53ea37216f2534220bde4d3b9d8e519ce97ee01bb07f5289d7fe58147"
+    }
+  ]
+}

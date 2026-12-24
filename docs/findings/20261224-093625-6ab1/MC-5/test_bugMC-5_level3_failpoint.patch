@@ -1,0 +1,20 @@
+diff --git a/internal/storage/wal/wal.go b/internal/storage/wal/wal.go
+index cc93e27..4c5093f 100644
+--- a/internal/storage/wal/wal.go
++++ b/internal/storage/wal/wal.go
+@@ -278,6 +278,15 @@ func (wm *WALManager) Remove(ctx context.Context, filename string) error {
+ 		return fmt.Errorf("failed to Checkpoint Database File: %w", err)
+ 	}
+ 
++	// MC-5 Level-3 reproduction failpoint (test-only, env-gated; see
++	// .specular-output/repro/test_bugMC-5_*): die exactly in the
++	// commit-before-unlink window this finding is about. Never active
++	// unless QUACKFS_MC5_DIE_IN_WINDOW=1.
++	if os.Getenv("QUACKFS_MC5_DIE_IN_WINDOW") == "1" {
++		wm.log.Error("MC-5 failpoint: process dying after CheckpointWAL commit, before WAL unlink")
++		os.Exit(137)
++	}
++
+ 	if err := os.Remove(filePath); err != nil {
+ 		if !retry && !os.IsNotExist(err) {
+ 			wm.recordFailedRemoval(filePath)

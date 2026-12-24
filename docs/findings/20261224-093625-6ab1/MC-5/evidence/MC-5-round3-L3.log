@@ -1,0 +1,12 @@
+=== RUN   TestMC5Level3ProcessDeathInWindowRepublishesSameWALGeneration
+    test_bugMC-5_restart_republish_test.go:392: Level 3 phase 1 (die-in-window child): exit=137
+        18:35:22 ERRO 📝 WAL: MC-5 failpoint: process dying after CheckpointWAL commit, before WAL unlink
+    test_bugMC-5_restart_republish_test.go:411: Level 3 phase 2 (post-crash child): exit=0
+        18:35:22 INFO 📝 WAL: WAL File removed successfully filename=mc5_l3_processdeath.duckdb.wal
+        18:35:22 INFO 💽 storage: Head set successfully filename=mc5_l3_processdeath.duckdb versionTag=b2f4dead-e716-4bab-8e97-6132af9afe8c
+        18:35:22 INFO 💽 storage: Head set successfully filename=mc5_l3_processdeath.duckdb versionTag=f7df9cd5-a537-4b2b-81cd-956c137f2d11
+        18:35:22 INFO 💽 storage: Head deleted successfully filename=mc5_l3_processdeath.duckdb
+            test_bugMC-5_restart_republish_test.go:505: MC-5 REPRODUCED: one WAL generation published as two complete versions [b2f4dead-e716-4bab-8e97-6132af9afe8c f7df9cd5-a537-4b2b-81cd-956c137f2d11] (duplicate objects: 2)
+--- PASS: TestMC5Level3ProcessDeathInWindowRepublishesSameWALGeneration (0.16s)
+PASS
+ok  	github.com/vinimdocarmo/quackfs/internal/storage	0.381s
