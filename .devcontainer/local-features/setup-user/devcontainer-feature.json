@@ -4,7 +4,6 @@
     "containerEnv": {
         "NODE_ROOT": "/home/codespace/nvm",
         "NUGET_XMLDOC_MODE": "skip",
-        "ORYX_ENV_TYPE": "vsonline-present",
         "NPM_GLOBAL": "/home/codespace/.npm-global",
         "NVS_HOME": "/home/codespace/.nvs",
         "RVM_PATH": "/usr/local/rvm",

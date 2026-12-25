@@ -12,15 +12,26 @@ export PGPASSWORD
 LOCALSTACK_IMAGE := localstack/localstack:4.14.0
 LOCALSTACK_CONTAINER ?= localstack
 
+SQLC_VERSION ?= v1.28.0
+
 build:
 	GOEXPERIMENT=synctest go build -o quackfs.exe ./cmd/quackfs
 
-# check is the fast static guardrail (format + vet). Run it where
+# check is the fast static guardrail (format + sqlc drift + vet). Run it where
 # bazil.org/fuse compiles: the Dev Container or CI's Linux runner, not the
 # macOS host.
 check:
+	@command -v sqlc >/dev/null 2>&1 || { echo "sqlc not found; run 'make install'" >&2; exit 1; }
 	@files="$$(gofmt -l $$(find cmd internal db pkg -name '*.go' -type f))"; \
 	if [ -n "$$files" ]; then echo "gofmt needed on:"; echo "$$files"; exit 1; fi
+	@tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	cp -a db/sqlc "$$tmp/sqlc" || exit 1; \
+	sqlc generate || exit 1; \
+	if ! diff -ru "$$tmp/sqlc" db/sqlc; then \
+		echo "sqlc generated files are out of date; run 'sqlc generate' and commit db/sqlc" >&2; \
+		exit 1; \
+	fi
 	go vet ./...
 
 test: db.test.drop db.test.init localstack.test.init
@@ -123,4 +134,4 @@ localstack.drop:
 	fi
 
 install:
-	go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+	go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)

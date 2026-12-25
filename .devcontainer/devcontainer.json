@@ -32,7 +32,7 @@
             "version": "1.24",
             "golangciLintVersion": "1.64.8"
         },
-        "ghcr.io/devcontainers/features/oryx:1": "latest",
+        "./local-features/sqlc": "latest",
         "./local-features/setup-user": "latest"
     },
     "overrideFeatureInstallOrder": [
@@ -44,7 +44,7 @@
         "ghcr.io/devcontainers/features/git-lfs",
         "ghcr.io/devcontainers/features/docker-in-docker",
         "ghcr.io/devcontainers/features/go",
-        "ghcr.io/devcontainers/features/oryx",
+        "./local-features/sqlc",
         "./local-features/setup-user"
     ],
     "remoteUser": "codespace",
