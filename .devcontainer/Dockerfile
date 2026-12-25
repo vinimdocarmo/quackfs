@@ -38,10 +38,19 @@ RUN apt-get update \
         libunwind8 \
         software-properties-common \
         curl \
+        ca-certificates \
+        gnupg \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get update \
     && apt-get upgrade -y \
     && add-apt-repository universe \
+    && rm -rf /var/lib/apt/lists/*
+
+# Blood's package manager uses git options newer than focal's 2.25 (e.g. `git config --show-scope`).
+RUN add-apt-repository -y ppa:git-core/ppa \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && git --version \
     && rm -rf /var/lib/apt/lists/*
 
 # Verify expected build and debug tools are present
@@ -50,9 +59,32 @@ RUN apt-get update \
     # Install tools and shells not in common script
     && apt-get install -yq vim vim-doc xtail software-properties-common libsecret-1-dev \
     # Install libs which is need for this project
-    && apt-get install -y fuse3 python3-pip \
+    && apt-get install -y fuse3 libfuse3-dev pkg-config python3-pip \
     # Clean up
     && apt-get autoremove -y && apt-get clean -y
+
+# Blood requires Clang 16+ for native/FFI compilation; focal's distro clang is older.
+RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg \
+    && echo "deb http://apt.llvm.org/focal/ llvm-toolchain-focal-16 main" > /etc/apt/sources.list.d/llvm-16.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang-16 lld-16 \
+    && update-alternatives --install /usr/bin/clang clang /usr/bin/clang-16 100 \
+    && update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-16 100 \
+    && clang --version \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the pinned Blood toolchain (SHA-256 verified by the upstream installer).
+ARG BLOOD_VERSION=0.0.23
+RUN set -eu; \
+    tmp="$(mktemp -d)"; \
+    chmod 700 "$tmp"; \
+    curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh; \
+    TMPDIR="$tmp" sh /tmp/blood-install.sh --version "${BLOOD_VERSION}" --root /opt/blood; \
+    rm -rf "$tmp" /tmp/blood-install.sh; \
+    /opt/blood/bin/blood --version
+
+ENV PATH="/opt/blood/bin:${PATH}" \
+    BLOOD_CC="/usr/bin/clang-16"
 
 # Install DuckDB based on architecture
 RUN ARCH=$(arch) && \

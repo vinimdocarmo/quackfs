@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # Start PostgreSQL service
 service postgresql start
@@ -12,22 +13,30 @@ for i in {1..30}; do
     sleep 1
 done
 
-# Create the database and user
-sudo -u postgres psql -c "CREATE DATABASE quackfs;"
-sudo -u postgres psql -c "CREATE DATABASE quackfs_test;"
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE quackfs TO postgres;"
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE quackfs_test TO postgres;"
-sudo -u postgres psql -d quackfs -c "ALTER USER postgres WITH ENCRYPTED PASSWORD 'password';"
+# Create the databases and user idempotently
+for db in quackfs quackfs_test; do
+    if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$db'" | grep -q 1; then
+        sudo -u postgres psql -c "CREATE DATABASE $db;"
+    fi
+    sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE $db TO postgres;"
+done
 
-# Configure PostgreSQL to allow password-based authentication
-sudo sed -i '/^host/s/ident/md5/' /etc/postgresql/12/main/pg_hba.conf
+# Use SCRAM-SHA-256 for stored password hashes and new password changes.
+# Blood's pg client rejects MD5 authentication.
+sudo -u postgres psql -c "ALTER SYSTEM SET password_encryption = 'scram-sha-256';"
+sudo -u postgres psql -c "SET password_encryption = 'scram-sha-256'; ALTER USER postgres WITH PASSWORD 'password';"
+
+# Configure PostgreSQL to allow SCRAM-SHA-256 password-based authentication.
+sudo sed -i '/^host/s/ident/scram-sha-256/; /^host/s/md5/scram-sha-256/' /etc/postgresql/12/main/pg_hba.conf
 sudo sed -i '/^local/s/peer/trust/' /etc/postgresql/12/main/pg_hba.conf
-echo "host all all 0.0.0.0/0 md5" | sudo tee -a /etc/postgresql/12/main/pg_hba.conf
+if ! sudo grep -q '^host all all 0.0.0.0/0 scram-sha-256' /etc/postgresql/12/main/pg_hba.conf; then
+    echo "host all all 0.0.0.0/0 scram-sha-256" | sudo tee -a /etc/postgresql/12/main/pg_hba.conf
+fi
 
 # Reload PostgreSQL to apply the new configuration
 sudo service postgresql reload
 
-echo "PostgreSQL database 'quackfs' and 'quackfs_test' has been created and authentication has been configured."
+echo "PostgreSQL databases 'quackfs' and 'quackfs_test' are ready and authentication uses SCRAM-SHA-256."
 
 # Show PostgreSQL status
 echo "PostgreSQL is running and ready to use."
