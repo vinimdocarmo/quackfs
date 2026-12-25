@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -484,11 +485,37 @@ func (mgr *Manager) calcSizeOf(ctx context.Context, databaseFileID, upToSnapshot
 // Reconciliation confirms an earlier Snapshot Commit, it can tag the committed
 // contents without new writes.
 func (mgr *Manager) Checkpoint(ctx context.Context, filename string, versionTag string) error {
-	return mgr.checkpoint(ctx, filename, versionTag, false)
+	return mgr.checkpoint(ctx, filename, versionTag, false, nil)
 }
 
 func (mgr *Manager) CheckpointWAL(ctx context.Context, filename string) error {
-	return mgr.checkpoint(ctx, filename, uuid.NewString(), true)
+	return mgr.checkpoint(ctx, filename, uuid.NewString(), true, nil)
+}
+
+// CheckpointWALWithFingerprint creates a WAL Checkpoint for the WAL File
+// generation identified by fingerprint, so a later Checkpoint for the same
+// generation reconciles to this Snapshot Commit instead of publishing another.
+func (mgr *Manager) CheckpointWALWithFingerprint(ctx context.Context, filename string, fingerprint *[sha256.Size]byte) error {
+	return mgr.checkpoint(ctx, filename, uuid.NewString(), true, fingerprint)
+}
+
+// ClearWALGeneration removes the durable WAL Generation record once its WAL
+// File has been unlinked.
+func (mgr *Manager) ClearWALGeneration(ctx context.Context, filename string) error {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+
+	databaseFileID, err := mgr.metaStore.GetDatabaseFileIDByName(ctx, filename)
+	if err == types.ErrNotFound {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get file ID: %w", err)
+	}
+	if err := mgr.metaStore.DeleteWALGeneration(ctx, databaseFileID); err != nil {
+		return fmt.Errorf("failed to delete WAL Generation: %w", err)
+	}
+	return nil
 }
 
 // CheckWALWritable checks the Head of a Database File. An orphan WAL File
@@ -562,7 +589,7 @@ func lockWALHead(ctx context.Context, tx *sql.Tx, dbFilename string) error {
 	return nil
 }
 
-func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool) error {
+func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWAL bool, walFingerprint *[sha256.Size]byte) error {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 
@@ -576,7 +603,7 @@ func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWA
 		return fmt.Errorf("failed to get file ID: %w", err)
 	}
 
-	result, err := mgr.snapshotCommitWriter.Commit(ctx, mgr.captureCandidate(databaseFileID, filename, tag, fromWAL))
+	result, err := mgr.snapshotCommitWriter.Commit(ctx, mgr.captureCandidate(databaseFileID, filename, tag, fromWAL, walFingerprint))
 	if result.SnapshotCommit != nil || result.CandidateCommitReconciled {
 		delete(mgr.activeSnapshotLayers, databaseFileID)
 	}
@@ -585,10 +612,16 @@ func (mgr *Manager) checkpoint(ctx context.Context, filename, tag string, fromWA
 
 // captureCandidate copies the Database File's Active Snapshot Layer into an
 // immutable Candidate. The caller must hold mgr.mu.
-func (mgr *Manager) captureCandidate(databaseFileID uint64, filename, tag string, fromWAL bool) snapshotcommit.Candidate {
+func (mgr *Manager) captureCandidate(databaseFileID uint64, filename, tag string, fromWAL bool, walFingerprint *[sha256.Size]byte) snapshotcommit.Candidate {
 	activeSnapshotLayer := mgr.activeSnapshotLayers[databaseFileID]
 	if activeSnapshotLayer == nil {
-		return snapshotcommit.Candidate{DatabaseFileID: databaseFileID, Filename: filename, Tag: tag, FromWAL: fromWAL}
+		return snapshotcommit.Candidate{
+			DatabaseFileID: databaseFileID,
+			Filename:       filename,
+			Tag:            tag,
+			FromWAL:        fromWAL,
+			WALFingerprint: walFingerprint,
+		}
 	}
 
 	return snapshotcommit.Candidate{
@@ -596,6 +629,7 @@ func (mgr *Manager) captureCandidate(databaseFileID uint64, filename, tag string
 		Filename:       filename,
 		Tag:            tag,
 		FromWAL:        fromWAL,
+		WALFingerprint: walFingerprint,
 		Data:           slices.Clone(activeSnapshotLayer.Data),
 		Chunks:         slices.Clone(activeSnapshotLayer.Chunks),
 	}

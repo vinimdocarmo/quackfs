@@ -29,6 +29,7 @@ func setup(t *testing.T) (*sql.DB, *metadata.MetadataStore) {
 			"heads",
 			"layer_references",
 			"chunks",
+			"wal_generations",
 			"snapshot_layers",
 			"version_tags",
 			"reservations",

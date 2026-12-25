@@ -15,7 +15,8 @@ import (
 )
 
 type databaseStore interface {
-	CheckpointWAL(ctx context.Context, dbFilename string) error
+	CheckpointWALWithFingerprint(ctx context.Context, dbFilename string, fingerprint *[sha256.Size]byte) error
+	ClearWALGeneration(ctx context.Context, dbFilename string) error
 	CheckWALWritable(ctx context.Context, dbFilename string) error
 	WithWritableWAL(ctx context.Context, dbFilename string, mutate func() error) error
 }
@@ -257,20 +258,22 @@ func (wm *WALManager) Remove(ctx context.Context, filename string) error {
 
 	filePath := wm.GetFilePath(filename)
 	baseline, retry := wm.failedRemovals[filePath]
+	fingerprint, fingerprintErr := fingerprintWAL(filePath)
 	if retry {
 		if baseline == nil {
 			return fmt.Errorf("cannot retry removal of WAL File %s: contents at first failure are unknown", filename)
 		}
-		current, err := fingerprintWAL(filePath)
-		if err != nil {
-			return fmt.Errorf("cannot read WAL File %s for removal retry: %w", filename, err)
+		if fingerprintErr != nil {
+			return fmt.Errorf("cannot read WAL File %s for removal retry: %w", filename, fingerprintErr)
 		}
-		if *current != *baseline {
+		if *fingerprint != *baseline {
 			return fmt.Errorf("cannot retry removal of WAL File %s: contents changed after failed removal", filename)
 		}
+	} else if fingerprintErr != nil && !os.IsNotExist(fingerprintErr) {
+		return fmt.Errorf("cannot read WAL File %s for removal: %w", filename, fingerprintErr)
 	}
 
-	if err := wm.mgr.CheckpointWAL(ctx, databaseFilename); err != nil {
+	if err := wm.mgr.CheckpointWALWithFingerprint(ctx, databaseFilename, fingerprint); err != nil {
 		if !retry {
 			wm.recordFailedRemoval(filePath)
 		}
@@ -286,6 +289,11 @@ func (wm *WALManager) Remove(ctx context.Context, filename string) error {
 		return err
 	}
 	delete(wm.failedRemovals, filePath)
+
+	if err := wm.mgr.ClearWALGeneration(ctx, databaseFilename); err != nil {
+		wm.log.Error("Failed to clear WAL Generation", "databaseFilename", databaseFilename, "error", err)
+		return fmt.Errorf("failed to clear WAL Generation: %w", err)
+	}
 
 	wm.log.Info("WAL File removed successfully", "filename", filename)
 	return nil
