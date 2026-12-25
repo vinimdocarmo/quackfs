@@ -39,8 +39,14 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.deleteReservationStmt, err = db.PrepareContext(ctx, deleteReservation); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteReservation: %w", err)
 	}
+	if q.deleteWALGenerationStmt, err = db.PrepareContext(ctx, deleteWALGeneration); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteWALGeneration: %w", err)
+	}
 	if q.findReservationStmt, err = db.PrepareContext(ctx, findReservation); err != nil {
 		return nil, fmt.Errorf("error preparing query FindReservation: %w", err)
+	}
+	if q.findWALGenerationStmt, err = db.PrepareContext(ctx, findWALGeneration); err != nil {
+		return nil, fmt.Errorf("error preparing query FindWALGeneration: %w", err)
 	}
 	if q.getAllDatabaseFilesStmt, err = db.PrepareContext(ctx, getAllDatabaseFiles); err != nil {
 		return nil, fmt.Errorf("error preparing query GetAllDatabaseFiles: %w", err)
@@ -87,6 +93,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.lockDatabaseFileForCheckpointStmt, err = db.PrepareContext(ctx, lockDatabaseFileForCheckpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query LockDatabaseFileForCheckpoint: %w", err)
 	}
+	if q.recordWALGenerationStmt, err = db.PrepareContext(ctx, recordWALGeneration); err != nil {
+		return nil, fmt.Errorf("error preparing query RecordWALGeneration: %w", err)
+	}
 	if q.reserveStmt, err = db.PrepareContext(ctx, reserve); err != nil {
 		return nil, fmt.Errorf("error preparing query Reserve: %w", err)
 	}
@@ -123,9 +132,19 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing deleteReservationStmt: %w", cerr)
 		}
 	}
+	if q.deleteWALGenerationStmt != nil {
+		if cerr := q.deleteWALGenerationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteWALGenerationStmt: %w", cerr)
+		}
+	}
 	if q.findReservationStmt != nil {
 		if cerr := q.findReservationStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing findReservationStmt: %w", cerr)
+		}
+	}
+	if q.findWALGenerationStmt != nil {
+		if cerr := q.findWALGenerationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing findWALGenerationStmt: %w", cerr)
 		}
 	}
 	if q.getAllDatabaseFilesStmt != nil {
@@ -203,6 +222,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing lockDatabaseFileForCheckpointStmt: %w", cerr)
 		}
 	}
+	if q.recordWALGenerationStmt != nil {
+		if cerr := q.recordWALGenerationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing recordWALGenerationStmt: %w", cerr)
+		}
+	}
 	if q.reserveStmt != nil {
 		if cerr := q.reserveStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing reserveStmt: %w", cerr)
@@ -257,7 +281,9 @@ type Queries struct {
 	copyLayerReferencesStmt                             *sql.Stmt
 	deleteHeadStmt                                      *sql.Stmt
 	deleteReservationStmt                               *sql.Stmt
+	deleteWALGenerationStmt                             *sql.Stmt
 	findReservationStmt                                 *sql.Stmt
+	findWALGenerationStmt                               *sql.Stmt
 	getAllDatabaseFilesStmt                             *sql.Stmt
 	getAllHeadsStmt                                     *sql.Stmt
 	getCommittedChunksInRangeStmt                       *sql.Stmt
@@ -273,6 +299,7 @@ type Queries struct {
 	insertSnapshotLayerStmt                             *sql.Stmt
 	insertVersionTagStmt                                *sql.Stmt
 	lockDatabaseFileForCheckpointStmt                   *sql.Stmt
+	recordWALGenerationStmt                             *sql.Stmt
 	reserveStmt                                         *sql.Stmt
 	setHeadStmt                                         *sql.Stmt
 }
@@ -286,7 +313,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		copyLayerReferencesStmt:       q.copyLayerReferencesStmt,
 		deleteHeadStmt:                q.deleteHeadStmt,
 		deleteReservationStmt:         q.deleteReservationStmt,
+		deleteWALGenerationStmt:       q.deleteWALGenerationStmt,
 		findReservationStmt:           q.findReservationStmt,
+		findWALGenerationStmt:         q.findWALGenerationStmt,
 		getAllDatabaseFilesStmt:       q.getAllDatabaseFilesStmt,
 		getAllHeadsStmt:               q.getAllHeadsStmt,
 		getCommittedChunksInRangeStmt: q.getCommittedChunksInRangeStmt,
@@ -302,6 +331,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		insertSnapshotLayerStmt:                             q.insertSnapshotLayerStmt,
 		insertVersionTagStmt:                                q.insertVersionTagStmt,
 		lockDatabaseFileForCheckpointStmt:                   q.lockDatabaseFileForCheckpointStmt,
+		recordWALGenerationStmt:                             q.recordWALGenerationStmt,
 		reserveStmt:                                         q.reserveStmt,
 		setHeadStmt:                                         q.setHeadStmt,
 	}

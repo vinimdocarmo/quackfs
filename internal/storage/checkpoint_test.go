@@ -96,6 +96,111 @@ func TestWALRemovalRetryAfterLostCommitReply(t *testing.T) {
 	}
 }
 
+func TestWALRemovalRetryAfterManagerRestart(t *testing.T) {
+	ctx := context.Background()
+	store := newRecordingObjectStore()
+	restarted, cleanup := quackfstest.SetupStorageManagerWithObjectStore(t, store)
+	t.Cleanup(cleanup)
+	log := logger.New(os.Stderr)
+
+	connector, err := pq.NewConnector(quackfstest.GetTestConnectionString(t))
+	require.NoError(t, err)
+	writerDB := sql.OpenDB(&lostReplyConnector{Connector: connector})
+	t.Cleanup(func() { require.NoError(t, writerDB.Close()) })
+	writer := storage.NewManager(writerDB, store, log)
+	walDir := t.TempDir()
+	wm := wal.NewWALManager(walDir, writer, log)
+
+	const filename = "wal_remove_restart.duckdb"
+	const walName = filename + ".wal"
+	const offset = 4
+	_, err = writer.InsertDatabaseFile(ctx, filename)
+	require.NoError(t, err)
+	_, err = wm.Write(ctx, walName, []byte("WAL"), 0)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteFile(ctx, filename, []byte("first"), offset))
+	require.ErrorContains(t, wm.Remove(ctx, walName), "commit reply lost")
+	require.FileExists(t, wm.GetFilePath(walName))
+	firstTags, err := restarted.GetVersionTags(ctx, filename)
+	require.NoError(t, err)
+	require.Len(t, firstTags, 1)
+	require.Equal(t, 1, store.objectCount())
+
+	wm = wal.NewWALManager(walDir, restarted, log)
+	replay, err := wm.Read(walName, 0, 3)
+	require.NoError(t, err)
+	require.Equal(t, "WAL", string(replay))
+	require.NoError(t, restarted.WriteFile(ctx, filename, []byte("first"), offset))
+	require.NoError(t, wm.Remove(ctx, walName))
+	require.NoFileExists(t, wm.GetFilePath(walName))
+
+	tags, err := restarted.GetVersionTags(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, firstTags, tags, "retry published a second Version Tag")
+	history, _, err := restarted.GetSnapshotHistory(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, firstTags, history)
+	require.Equal(t, 1, store.objectCount())
+	require.Equal(t, "\x00\x00\x00\x00first", string(readFull(t, restarted, filename)))
+
+	_, err = wm.Write(ctx, walName, []byte("WAL"), 0)
+	require.NoError(t, err)
+	require.NoError(t, restarted.WriteFile(ctx, filename, []byte("first"), offset))
+	require.NoError(t, wm.Remove(ctx, walName))
+	require.NoFileExists(t, wm.GetFilePath(walName))
+	tags, err = restarted.GetVersionTags(ctx, filename)
+	require.NoError(t, err)
+	require.Len(t, tags, 2, "a new WAL File with the same contents must publish")
+	require.Equal(t, 2, store.objectCount())
+}
+
+func TestWALRemovalAfterCheckpointWithoutUnlink(t *testing.T) {
+	ctx := context.Background()
+	store := newRecordingObjectStore()
+	mgr, cleanup := quackfstest.SetupStorageManagerWithObjectStore(t, store)
+	t.Cleanup(cleanup)
+	log := logger.New(os.Stderr)
+
+	const filename = "wal_checkpoint_window.duckdb"
+	const walName = filename + ".wal"
+	walDir := t.TempDir()
+	wm := wal.NewWALManager(walDir, mgr, log)
+
+	_, err := mgr.InsertDatabaseFile(ctx, filename)
+	require.NoError(t, err)
+	_, err = wm.Write(ctx, walName, []byte("WAL"), 0)
+	require.NoError(t, err)
+	require.NoError(t, mgr.WriteFile(ctx, filename, []byte("first"), 0))
+
+	// A process dying after the Snapshot Commit and before the WAL File
+	// unlink leaves this durable state: the commit landed and the WAL File
+	// is still present.
+	require.NoError(t, mgr.CheckpointWAL(ctx, filename))
+	firstTags, err := mgr.GetVersionTags(ctx, filename)
+	require.NoError(t, err)
+	require.Len(t, firstTags, 1)
+	require.Equal(t, 1, store.objectCount())
+
+	db := quackfstest.SetupDB(t)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	restarted := storage.NewManager(db, store, log)
+	wm = wal.NewWALManager(walDir, restarted, log)
+
+	// Restart replays the still-present WAL File, then removes it.
+	require.NoError(t, restarted.WriteFile(ctx, filename, []byte("first"), 0))
+	require.NoError(t, wm.Remove(ctx, walName))
+	require.NoFileExists(t, wm.GetFilePath(walName))
+
+	tags, err := restarted.GetVersionTags(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, firstTags, tags, "retry published a second Version Tag")
+	history, _, err := restarted.GetSnapshotHistory(ctx, filename)
+	require.NoError(t, err)
+	require.Equal(t, firstTags, history)
+	require.Equal(t, 1, store.objectCount())
+	require.Equal(t, "first", string(readFull(t, restarted, filename)))
+}
+
 func TestFailedCheckpointRetryDropsReconciledActiveSnapshotLayer(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

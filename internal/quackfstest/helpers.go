@@ -59,6 +59,7 @@ func setupStorageManager(t *testing.T, connStr string, store ObjectStore) (*stor
 			"heads",
 			"layer_references",
 			"chunks",
+			"wal_generations",
 			"snapshot_layers",
 			"version_tags",
 			"reservations",

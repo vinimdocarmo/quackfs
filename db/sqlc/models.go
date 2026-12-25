@@ -55,3 +55,11 @@ type VersionTag struct {
 	Tag       string       `json:"tag"`
 	CreatedAt sql.NullTime `json:"createdAt"`
 }
+
+type WalGeneration struct {
+	DatabaseFileID  uint64 `json:"databaseFileId"`
+	WalSha256       []byte `json:"walSha256"`
+	CandidateSha256 []byte `json:"candidateSha256"`
+	SnapshotLayerID uint64 `json:"snapshotLayerId"`
+	VersionTagID    uint64 `json:"versionTagId"`
+}
