@@ -1,0 +1,175 @@
+/// Minimal pure-Blood S3 GET client for the prototype: path-style URLs, SigV4,
+/// strict 206 range responses, and the shared pooled http.Client.Reactor path.
+namespace qfsproto
+
+@derive(Copy, Show)
+pub enum S3Error {
+    Config
+    Http
+    Status { status: u16 }
+    BodyTooLarge
+    Range
+}
+
+pub struct S3Config {
+    pub endpoint: str
+    pub region_name: str
+    pub bucket: str
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str
+}
+
+pub fn S3Config.from_env() -> S3Config needs { std.sys.Env } {
+    let endpoint = match std.sys.Env.var("AWS_ENDPOINT_URL") { .Some(v) => v, .None => "http://localhost:4566" }
+    let region_name = match std.sys.Env.var("AWS_REGION") { .Some(v) => v, .None => "us-east-1" }
+    let bucket = match std.sys.Env.var("S3_BUCKET_NAME") { .Some(v) => v, .None => "quackfs-bucket" }
+    let access_key = match std.sys.Env.var("AWS_ACCESS_KEY_ID") { .Some(v) => if v.len > 0u64 { v } else { "test" }, .None => "test" }
+    let secret_key = match std.sys.Env.var("AWS_SECRET_ACCESS_KEY") { .Some(v) => if v.len > 0u64 { v } else { "test" }, .None => "test" }
+    let session_token = match std.sys.Env.var("AWS_SESSION_TOKEN") { .Some(v) => if v.len > 0u64 { v } else { "test" }, .None => "test" }
+    S3Config { endpoint, region_name, bucket, access_key, secret_key, session_token }
+}
+
+/// Fail-closed transport policy derived from the endpoint: LocalStack's cleartext
+/// loopback endpoint opts in; public endpoints keep the defaults.
+pub fn reactor_config(endpoint: str) -> Result<http.ClientReactorConfig, S3Error> {
+    let base = match try http.parse_url(endpoint) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(S3Error.Config),
+    }
+    let allow_http: bool = base.scheme is http.Scheme.Http
+    let host_lower: str = std.text.ascii_lower_str(base.host)
+    let loopback: bool = host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "::1"
+    // Cleartext HTTP is a local/dev endpoint (LocalStack), so private addresses are
+    // allowed there too; public HTTPS keeps both fail-closed defaults.
+    let cfg = http.ClientReactorConfig.default()
+        .with_allow_http(allow_http)
+        .with_allow_private_ips(loopback || allow_http)
+    .Ok(cfg)
+}
+
+fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+    (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9') ||
+    b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+/// AWS SigV4 URI encoding: unreserved unchanged, all else uppercase %XX, '/' kept in paths.
+fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 65u8 + n - 10u8 }
+}
+
+fn uri_encode_path(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len() + 16u64)
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if is_unreserved(b) || b == '/' {
+            let piece: str = raw[i..i + 1u64].clone()
+            out.push(piece)
+        } else {
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push("%")
+            out.push(std.text.from_scalar(hex_upper(hi).to_u32()))
+            out.push(std.text.from_scalar(hex_upper(lo).to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub struct SignedGet {
+    pub url: str
+    pub host: str
+    pub authorization: str
+    pub amz_date: str
+    pub payload_hash: str
+    pub token: str
+}
+
+/// Build the SigV4 headers for a GET object range request. This is pure protocol logic
+/// (it only reads config, key, range and wall clock inputs).
+pub fn sign_get(
+    cfg: S3Config,
+    key: str,
+    range_start: u64,
+    range_end: u64,
+    amz_date: str,
+) -> SignedGet fails { S3Error } {
+    let base_url = match try http.parse_url(cfg.endpoint) {
+        .Ok(v) => v,
+        .Err(_) => fail S3Error.Config,
+    }
+    let origin: str = http.origin(base_url)
+    let prefix_target: str = if base_url.target.len() == 0 || base_url.target == "/" {
+        ""
+    } else {
+        base_url.target.trim_end().clone()
+    }
+    let canonical_uri: str = "$prefix_target/${cfg.bucket}/${uri_encode_path(key)}"
+    let full_url: str = "$origin$canonical_uri"
+
+    let host_header: str = if origin.starts_with("http://") {
+        origin[7u64..origin.len()].clone()
+    } else if origin.starts_with("https://") {
+        origin[8u64..origin.len()].clone()
+    } else {
+        origin.clone()
+    }
+
+    let payload_hash: str = std.enc.hex_32(std.crypto.sha256(""))
+    let range_value: str = "bytes=$range_start-$range_end"
+    let date_stamp: str = amz_date[0u64..8u64].clone()
+    let scope: str = "$date_stamp/${cfg.region_name}/s3/aws4_request"
+
+    // Canonical headers are sorted by lowercase name.
+    let signed_headers: str = "host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    let canonical_headers: str = "host:$host_header\nrange:$range_value\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\nx-amz-security-token:${cfg.session_token}\n"
+
+    let canonical_request: str = "GET\n$canonical_uri\n\n$canonical_headers\n$signed_headers\n$payload_hash"
+    let canonical_hash: str = std.enc.hex_32(std.crypto.sha256(canonical_request))
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canonical_hash"
+
+    let secret: str = "AWS4${cfg.secret_key}"
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(secret, date_stamp)
+    let k_region: [u8; 32] = std.crypto.hmac_sha256(k_date, cfg.region_name)
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_region, "s3")
+    let k_signing: [u8; 32] = std.crypto.hmac_sha256(k_service, "aws4_request")
+    let signature: str = std.enc.hex_32(std.crypto.hmac_sha256(k_signing, string_to_sign))
+    let authorization: str = "AWS4-HMAC-SHA256 Credential=${cfg.access_key}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+    SignedGet { url: full_url, host: host_header, authorization, amz_date: amz_date.clone(), payload_hash, token: cfg.session_token.clone() }
+}
+
+/// Real S3 GET path: one inclusive Range request through the pooled http.Client.
+pub fn get_object_range(cfg: S3Config, key: str, range_start: u64, range_end: u64)
+    -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { S3Error } {
+    if range_start > range_end {
+        fail S3Error.Range
+    }
+    let now = std.time.utc(std.sys.Clock.wall())
+    let amz_date: str = std.text.concat(std.time.format_civil(now, "%Y%m%dT%H%M%S"), "Z")
+    let signed = sign_get(cfg, key, range_start, range_end, amz_date)?
+    let range_value: str = "bytes=$range_start-$range_end"
+    let expected: u64 = range_end - range_start + 1u64
+    let max_bytes: u64 = expected + 65536u64
+
+    let req = http.ClientRequest.get(signed.url)
+    let req = match try req.with_header("range", range_value) { .Ok(r) => r, .Err(_) => fail S3Error.Config }
+    let req = match try req.with_header("x-amz-content-sha256", signed.payload_hash) { .Ok(r) => r, .Err(_) => fail S3Error.Config }
+    let req = match try req.with_header("x-amz-date", signed.amz_date) { .Ok(r) => r, .Err(_) => fail S3Error.Config }
+    let req = match try req.with_header("x-amz-security-token", signed.token) { .Ok(r) => r, .Err(_) => fail S3Error.Config }
+    let req = match try req.with_header("authorization", signed.authorization) { .Ok(r) => r, .Err(_) => fail S3Error.Config }
+    let req = req.with_max_response_bytes(max_bytes)
+    let resp = match try http.Client.execute(req) { .Ok(r) => r, .Err(e) => { std.sys.Stdio.eprintln("qfs_proto: http execute error: $e"); fail S3Error.Http } }
+    if resp.status != 206u16 {
+        fail S3Error.Status { status: resp.status }
+    }
+    let bytes: Vec<u8> = resp.bytes().to_vec()
+    if bytes.len() != expected {
+        fail S3Error.Status { status: 206u16 }
+    }
+    bytes
+}

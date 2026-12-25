@@ -1,0 +1,38 @@
+/// Foreground read-only QuackFS prototype mount.
+namespace qfsproto
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let mountpoint: str = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-mount" || arg == "--mount" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("qfs_proto: -mount requires a path")
+                return 2u8
+            }
+            mountpoint = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "-h" || arg == "--help" {
+            std.sys.Stdio.eprintln("usage: qfs_proto -mount <mountpoint>")
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("qfs_proto: unknown argument: $arg")
+            return 2u8
+        }
+    }
+    if mountpoint.len == 0u64 {
+        std.sys.Stdio.eprintln("usage: qfs_proto -mount <mountpoint>")
+        return 2u8
+    }
+    let rc: i32 = provide { Addrs, Shim, std.mem.Arena } {
+        let table = callback_table()
+        let c_mount = match try std.ffi.CStr.from_str(mountpoint) {
+            .Ok(v) => v,
+            .Err(_) => return 2u8,
+        }
+        serve(c_mount, table)
+    }
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}

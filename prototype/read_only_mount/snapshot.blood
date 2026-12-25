@@ -1,0 +1,471 @@
+/// Read-only metadata and Snapshot assembly over the Go implementation's schema
+/// and S3 object format.
+namespace qfsproto
+
+@derive(Copy)
+pub enum ProtoError {
+    NotFound
+    Internal
+}
+
+pub const MODE_FILE: u64 = 33188u64 // S_IFREG | 0644
+pub const ENTRY_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+@derive(sql.Row, Copy)
+pub struct DbIDRow { pub id: i64 }
+
+@derive(sql.Row)
+pub struct DbNameRow { pub id: i64, pub name: str }
+
+@derive(sql.Row)
+pub struct HeadRow { pub version_tag_id: i64, pub tag: str }
+
+@derive(sql.Row, Copy)
+pub struct LayerIDRow { pub id: i64 }
+
+@derive(sql.Row, Copy)
+pub struct SizeRow { pub database_file_size: i64 }
+
+@derive(sql.Row)
+pub struct ChunkRow {
+    pub snapshot_layer_id: i64,
+    pub snapshot_layer_range: str,
+    pub database_file_range: str,
+}
+
+@derive(sql.Row)
+pub struct ObjectKeyRow { pub object_key: str }
+
+@derive(sql.Row)
+pub struct VersionTagRow { pub id: i64, pub tag: str, pub created_at: str }
+
+pub struct ChunkFetch {
+    pub snap_lo: u64,
+    pub snap_hi: u64,
+    pub db_lo: u64,
+    pub db_hi: u64,
+    pub object_key: str
+}
+
+pub struct ReadPlan {
+    pub max_end: u64,
+    pub chunks: Vec<ChunkFetch>
+}
+
+const SQL_DB_ID: str = "SELECT id FROM database_files WHERE name = $1"
+const SQL_ALL_FILES: str = "SELECT id, name FROM database_files ORDER BY name"
+const SQL_HEAD: str = "SELECT v.id as version_tag_id, v.tag as tag FROM heads h JOIN version_tags v ON h.version_tag_id = v.id WHERE h.database_file_id = $1"
+const SQL_LAYER_BY_TAG: str = "SELECT snapshot_layers.id FROM snapshot_layers INNER JOIN layer_references lr ON snapshot_layers.id = lr.snapshot_layer_id WHERE lr.database_file_id = $1 AND snapshot_layers.version_tag_id = $2"
+const SQL_SIZE: str = "SELECT UPPER(c.database_file_range)::BIGINT as database_file_size FROM chunks c INNER JOIN layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id WHERE ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND lr.database_file_id = $2 AND NOT isempty(c.database_file_range) ORDER BY UPPER(c.database_file_range) DESC LIMIT 1"
+const SQL_CHUNKS: str = "SELECT c.snapshot_layer_id, c.snapshot_layer_range::TEXT AS snapshot_layer_range, c.database_file_range::TEXT AS database_file_range FROM chunks c INNER JOIN layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id WHERE ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND lr.database_file_id = $2 AND c.database_file_range && int8range($3::BIGINT, $4::BIGINT, '[)') ORDER BY c.snapshot_layer_id ASC, c.id ASC"
+const SQL_OBJECT_KEY: str = "SELECT object_key FROM snapshot_layers WHERE id = $1"
+const SQL_VERSION_TAGS: str = "SELECT v.id, v.tag, v.created_at::TEXT AS created_at FROM version_tags v INNER JOIN snapshot_layers sl ON v.id = sl.version_tag_id INNER JOIN layer_references lr ON lr.snapshot_layer_id = sl.id WHERE lr.database_file_id = $1 ORDER BY sl.id DESC, v.id DESC"
+
+fn parse_u64_simple(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let value: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+pub fn parse_range(s: str) -> Option<(u64, u64)> {
+    if s.len() < 5 { return .None }
+    let first: u8 = s.byte(0)
+    if first != '[' && first != '(' { return .None }
+    let inner: str = s[1u64..s.len() - 1u64]
+    let comma: u64 = inner.len()
+    for i in 0u64..inner.len() {
+        if inner.byte(i) == ',' { comma = i; break }
+    }
+    if comma >= inner.len() { return .None }
+    let lo_s: str = inner[0u64..comma].trim()
+    let hi_s: str = inner[comma + 1u64..inner.len()].trim()
+    let lo = match parse_u64_simple(lo_s) { .Some(v) => v, .None => return .None }
+    let hi = match parse_u64_simple(hi_s) { .Some(v) => v, .None => return .None }
+    .Some((lo, hi))
+}
+
+pub fn is_valid_db_name(name: str) -> bool {
+    if name == "duckdb" || name == "tmp" { return true }
+    if name.len() == 0 || name.starts_with(".") || !name.ends_with(".duckdb") { return false }
+    true
+}
+
+pub fn is_history_name(name: str) -> bool {
+    name.ends_with(".history") && name.len() > 8u64
+}
+
+pub fn history_base(name: str) -> str {
+    name[0u64..name.len() - 8u64].clone()
+}
+
+fn begin_read_tx() -> u64 needs { sql.pg.Pg } fails { ProtoError } {
+    let tx_id: u64 = match try sql.pg.Pg.begin_with(pg.TxOptions { isolation: .RepeatableRead, read_only: true, deferrable: false }) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    tx_id
+}
+
+fn commit_tx(tx_id: u64) needs { sql.Db } {
+    let _ = (try sql.Db.commit(tx_id)).ok()
+}
+
+fn rollback_tx(tx_id: u64) needs { sql.Db } {
+    let _ = (try sql.Db.rollback(tx_id)).ok()
+}
+
+fn db_id_in_tx(name: str) -> u64 needs { sql.Db } fails { ProtoError } {
+    let row = match try sql.query_opt<DbIDRow>(SQL_DB_ID, [sql.text(name)]) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    match row {
+        .Some(r) => r.id.to_u64(),
+        .None => fail ProtoError.NotFound,
+    }
+}
+
+fn head_layer_in_tx(db_id: u64) -> u64 needs { sql.Db } fails { ProtoError } {
+    let head = match try sql.query_opt<HeadRow>(SQL_HEAD, [sql.int(db_id.to_i64())]) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    match head {
+        .None => 0u64,
+        .Some(h) => {
+            let layer = match try sql.query_opt<LayerIDRow>(SQL_LAYER_BY_TAG, [sql.int(db_id.to_i64()), sql.int(h.version_tag_id)]) {
+                .Ok(v) => v,
+                .Err(_) => fail ProtoError.Internal,
+            }
+            match layer {
+                .Some(l) => l.id.to_u64(),
+                .None => fail ProtoError.Internal,
+            }
+        }
+    }
+}
+
+fn size_in_tx(db_id: u64, head_layer_id: u64) -> u64 needs { sql.Db } fails { ProtoError } {
+    let row = match try sql.query_opt<SizeRow>(SQL_SIZE, [sql.int(head_layer_id.to_i64()), sql.int(db_id.to_i64())]) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    match row {
+        .None => 0u64,
+        .Some(r) => r.database_file_size.to_u64(),
+    }
+}
+
+fn history_text_in_tx(db_id: u64, db_name: str) -> str needs { sql.Db } fails { ProtoError } {
+    let rows = match try sql.query_as<VersionTagRow>(SQL_VERSION_TAGS, [sql.int(db_id.to_i64())]) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    let head_row = match try sql.query_opt<HeadRow>(SQL_HEAD, [sql.int(db_id.to_i64())]) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    let head_tag: str = match head_row {
+        .Some(h) => h.tag,
+        .None => "",
+    }
+    let out: str = std.text.with_capacity(256u64)
+    out.push("# $db_name snapshot history (newest first)\n")
+    for row in rows {
+        out.push(row.tag)
+        out.push("\t")
+        out.push(row.created_at)
+        out.push("\t")
+        if head_tag.len > 0 && row.tag == head_tag {
+            out.push("HEAD")
+        } else {
+            out.push("-")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Look up a child of the root: a Database File or its prototype-only `.history` view.
+pub fn lookup_entry(raw_name: [u8], mut out: EntryOut) -> i32 needs { sql.Db, sql.pg.Pg } {
+    let name: str = match try std.bytes.to_str(raw_name) {
+        .Ok(v) => v,
+        .Err(_) => return ENOENT,
+    }
+    let is_hist: bool = is_history_name(name)
+    let db_name: str = if is_hist { history_base(name) } else { name.clone() }
+    if !is_valid_db_name(db_name) { return ENOENT }
+    let tx_id: u64 = match try begin_read_tx() {
+        .Ok(v) => v,
+        .Err(e) => return map_err(e),
+    }
+    let outcome: Result<i32, ProtoError> = try {
+        provide { sql.InTx(tx_id) } {
+            let db_id = db_id_in_tx(db_name)?
+            if is_hist {
+                let text = history_text_in_tx(db_id, db_name)?
+                out.size = text.len()
+                out.mode = MODE_FILE
+                out.attr_timeout_ns = 0u64
+                out.entry_timeout_ns = 0u64
+                out.nlink = 1u64
+            } else {
+                let head_layer_id = head_layer_in_tx(db_id)?
+                out.size = size_in_tx(db_id, head_layer_id)?
+                out.mode = MODE_FILE
+                out.attr_timeout_ns = 0u64
+                out.entry_timeout_ns = ENTRY_TIMEOUT_NS
+                out.nlink = 1u64
+            }
+            0i32
+        }
+    }
+    match outcome {
+        .Ok(status) => {
+            commit_tx(tx_id)
+            status
+        }
+        .Err(e) => {
+            rollback_tx(tx_id)
+            map_err(e)
+        }
+    }
+}
+
+pub fn get_attr(raw_name: [u8], mut out: AttrOut) -> i32 needs { sql.Db, sql.pg.Pg } {
+    let name: str = match try std.bytes.to_str(raw_name) {
+        .Ok(v) => v,
+        .Err(_) => return ENOENT,
+    }
+    let is_hist: bool = is_history_name(name)
+    let db_name: str = if is_hist { history_base(name) } else { name.clone() }
+    if !is_valid_db_name(db_name) { return ENOENT }
+    let tx_id: u64 = match try begin_read_tx() {
+        .Ok(v) => v,
+        .Err(e) => return map_err(e),
+    }
+    let outcome: Result<i32, ProtoError> = try {
+        provide { sql.InTx(tx_id) } {
+            let db_id = db_id_in_tx(db_name)?
+            if is_hist {
+                let text = history_text_in_tx(db_id, db_name)?
+                out.size = text.len()
+            } else {
+                let head_layer_id = head_layer_in_tx(db_id)?
+                out.size = size_in_tx(db_id, head_layer_id)?
+            }
+            out.mode = MODE_FILE
+            out.attr_timeout_ns = 0u64
+            out.nlink = 1u64
+            0i32
+        }
+    }
+    match outcome {
+        .Ok(status) => {
+            commit_tx(tx_id)
+            status
+        }
+        .Err(e) => {
+            rollback_tx(tx_id)
+            map_err(e)
+        }
+    }
+}
+
+fn list_names() -> Vec<str> needs { sql.Db } fails { ProtoError } {
+    let rows = match try sql.query_as<DbNameRow>(SQL_ALL_FILES, []) {
+        .Ok(v) => v,
+        .Err(_) => fail ProtoError.Internal,
+    }
+    let names: Vec<str> = []
+    for row in rows {
+        if !is_valid_db_name(row.name) { continue }
+        let hist_name: str = "${row.name}.history"
+        names.push(row.name.clone())
+        names.push(hist_name)
+    }
+    names
+}
+
+/// One root directory entry for the prototype readdir loop.
+pub fn readdir_entry(index: u64, mut out: DirEntryOut, mut name_buf: [u8]) -> i32 needs { sql.Db } {
+    let names = match try list_names() {
+        .Ok(v) => v,
+        .Err(_) => return EIO,
+    }
+    if index >= names.len() {
+        out.present = 0u64
+        out.name_len = 0u64
+        out.mode = 0u64
+        return 0
+    }
+    let name = names[index]
+    if name.len() >= name_buf.len() { return EIO }
+    let bytes: [u8] = name
+    for i in 0u64..bytes.len() {
+        name_buf[i] = bytes[i]
+    }
+    out.present = 1u64
+    out.mode = MODE_FILE
+    out.name_len = name.len()
+    out.reserved = 0u64
+    0
+}
+
+pub fn read_history(raw_name: [u8], offset: u64, mut buf: [u8], mut out: ReadOut)
+    -> i32 needs { sql.Db, sql.pg.Pg } {
+    let name: str = match try std.bytes.to_str(raw_name) {
+        .Ok(v) => v,
+        .Err(_) => return ENOENT,
+    }
+    let db_name: str = history_base(name)
+    if !is_valid_db_name(db_name) { return ENOENT }
+    let tx_id: u64 = match try begin_read_tx() {
+        .Ok(v) => v,
+        .Err(e) => return map_err(e),
+    }
+    let outcome: Result<i32, ProtoError> = try {
+        provide { sql.InTx(tx_id) } {
+            let db_id = db_id_in_tx(db_name)?
+            let text = history_text_in_tx(db_id, db_name)?
+            let bytes: [u8] = text
+            if offset >= bytes.len() {
+                out.len = 0u64
+            } else {
+                let avail: u64 = bytes.len() - offset
+                let count: u64 = std.num.min<u64>(buf.len(), avail)
+                for i in 0u64..count {
+                    buf[i] = bytes[offset + i]
+                }
+                out.len = count
+            }
+            0i32
+        }
+    }
+    match outcome {
+        .Ok(status) => {
+            commit_tx(tx_id)
+            status
+        }
+        .Err(e) => {
+            rollback_tx(tx_id)
+            map_err(e)
+        }
+    }
+}
+
+fn load_read_plan(db_name: str, offset: u64, size: u64)
+    -> ReadPlan needs { sql.Db, sql.pg.Pg } fails { ProtoError } {
+    let tx_id = begin_read_tx()?
+    let outcome: Result<ReadPlan, ProtoError> = try {
+        provide { sql.InTx(tx_id) } {
+            let db_id = db_id_in_tx(db_name)?
+            let head_layer_id = head_layer_in_tx(db_id)?
+            let hi: u64 = offset + size
+            let rows = match try sql.query_as<ChunkRow>(SQL_CHUNKS, [
+                    sql.int(head_layer_id.to_i64()),
+                    sql.int(db_id.to_i64()),
+                    sql.int(offset.to_i64()),
+                    sql.int(hi.to_i64()),
+                ]) {
+                .Ok(v) => v,
+                .Err(_) => fail ProtoError.Internal,
+            }
+            let chunks: Vec<ChunkFetch> = []
+            let max_end: u64 = 0u64
+            for row in rows {
+                let snap = match parse_range(row.snapshot_layer_range) { .Some(v) => v, .None => fail ProtoError.Internal }
+                let dbr = match parse_range(row.database_file_range) { .Some(v) => v, .None => fail ProtoError.Internal }
+                let layer_id: u64 = row.snapshot_layer_id.to_u64()
+                let key_row = match try sql.query_opt<ObjectKeyRow>(SQL_OBJECT_KEY, [sql.int(layer_id.to_i64())]) {
+                    .Ok(v) => v,
+                    .Err(_) => fail ProtoError.Internal,
+                }
+                let object_key: str = match key_row {
+                    .Some(k) => k.object_key,
+                    .None => "",
+                }
+                if dbr.1 > max_end { max_end = dbr.1 }
+                chunks.push(ChunkFetch {
+                    snap_lo: snap.0,
+                    snap_hi: snap.1,
+                    db_lo: dbr.0,
+                    db_hi: dbr.1,
+                    object_key,
+                })
+            }
+            ReadPlan { max_end, chunks }
+        }
+    }
+    match outcome {
+        .Ok(plan) => {
+            commit_tx(tx_id)
+            plan
+        }
+        .Err(e) => {
+            rollback_tx(tx_id)
+            fail e
+        }
+    }
+}
+
+pub fn read_db(raw_name: [u8], offset: u64, mut buf: [u8], mut out: ReadOut)
+    -> i32 needs { sql.Db, sql.pg.Pg, http.Client, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let name: str = match try std.bytes.to_str(raw_name) {
+        .Ok(v) => v,
+        .Err(_) => return ENOENT,
+    }
+    if !is_valid_db_name(name) { return ENOENT }
+    let requested: u64 = buf.len()
+    if offset > 0x7fff_ffff_ffff_ffffu64 || requested > 0x7fff_ffff_ffff_ffffu64 - offset {
+        return EINVAL
+    }
+    let plan = match try load_read_plan(name, offset, requested) {
+        .Ok(v) => v,
+        .Err(.NotFound) => return ENOENT,
+        .Err(.Internal) => { std.sys.Stdio.eprintln("qfs_proto: load_read_plan internal error"); return EIO },
+    }
+    let end: u64 = offset + requested
+    let result_len: u64 = if plan.max_end > offset {
+        std.num.min<u64>(requested, plan.max_end - offset)
+    } else { 0u64 }
+    let assembled: Vec<u8> = Vec.with_capacity(result_len)
+    for _ in 0u64..result_len {
+        assembled.push(0u8)
+    }
+    let cfg = S3Config.from_env()
+    for chunk in plan.chunks {
+        let lo: u64 = std.num.max<u64>(chunk.db_lo, offset)
+        let hi: u64 = std.num.min<u64>(chunk.db_hi, end)
+        if lo >= hi { continue }
+        let snap_lo: u64 = chunk.snap_lo + (lo - chunk.db_lo)
+        let snap_hi: u64 = snap_lo + (hi - lo)
+        if chunk.object_key.len > 0u64 {
+            let data = match try get_object_range(cfg, chunk.object_key, snap_lo, snap_hi - 1u64) {
+                .Ok(v) => v,
+                .Err(e) => { std.sys.Stdio.eprintln("qfs_proto: s3 get failed key=${chunk.object_key} range=$snap_lo-${snap_hi - 1u64} err=$e"); return EIO },
+            }
+            if data.len() != snap_hi - snap_lo { std.sys.Stdio.eprintln("qfs_proto: s3 wrong length got ${data.len()} want ${snap_hi - snap_lo}"); return EIO }
+            for i in 0u64..data.len() {
+                assembled[lo - offset + i] = data[i]
+            }
+        }
+    }
+    for i in 0u64..assembled.len() {
+        buf[i] = assembled[i]
+    }
+    out.len = assembled.len()
+    0
+}
+
+pub fn map_err(e: ProtoError) -> i32 {
+    match e {
+        .NotFound => ENOENT,
+        .Internal => EIO,
+    }
+}

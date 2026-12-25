@@ -1,0 +1,200 @@
+/// C shim ABI, libfuse callback table, and the non-capturing Blood callbacks.
+namespace qfsproto
+
+pub const USERDATA_MAGIC: u64 = 0x5155_4653_5052_4f54u64
+
+pub const EIO: i32 = 5i32
+pub const ENOENT: i32 = 2i32
+pub const EINVAL: i32 = 22i32
+pub const EROFS: i32 = 30i32
+pub const ENOSYS: i32 = 38i32
+
+@repr(C) @derive(Copy)
+pub struct EntryOut {
+    pub size: u64,
+    pub mode: u64,
+    pub attr_timeout_ns: u64,
+    pub entry_timeout_ns: u64,
+    pub nlink: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct AttrOut {
+    pub size: u64,
+    pub mode: u64,
+    pub attr_timeout_ns: u64,
+    pub nlink: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct OpenOut {
+    pub direct_io: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct ReadOut {
+    pub len: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct DirEntryOut {
+    pub present: u64,
+    pub mode: u64,
+    pub name_len: u64,
+    pub reserved: u64,
+}
+
+@repr(C)
+pub struct Callbacks {
+    pub lookup: std.ffi.CFn<fn(u64, [u8], mut EntryOut) -> i32>,
+    pub getattr: std.ffi.CFn<fn(u64, [u8], mut AttrOut) -> i32>,
+    pub open: std.ffi.CFn<fn(u64, [u8], mut OpenOut) -> i32>,
+    pub read: std.ffi.CFn<fn(u64, [u8], u64, mut [u8], mut ReadOut) -> i32>,
+    pub readdir: std.ffi.CFn<fn(u64, u64, mut DirEntryOut, mut [u8]) -> i32>,
+    pub poll: std.ffi.CFn<fn(u64) -> i32>,
+}
+
+priv extern service Shim {
+    fn qfs_serve(mountpoint: std.ffi.CStr, callbacks: Callbacks, userdata: u64) -> i32 = "qfs_serve"
+}
+
+priv extern service Addrs {
+    @c_symbol("qfs_cb_lookup")
+    fn lookup() -> std.ffi.CFn<fn(u64, [u8], mut EntryOut) -> i32>
+    @c_symbol("qfs_cb_getattr")
+    fn getattr() -> std.ffi.CFn<fn(u64, [u8], mut AttrOut) -> i32>
+    @c_symbol("qfs_cb_open")
+    fn open() -> std.ffi.CFn<fn(u64, [u8], mut OpenOut) -> i32>
+    @c_symbol("qfs_cb_read")
+    fn read() -> std.ffi.CFn<fn(u64, [u8], u64, mut [u8], mut ReadOut) -> i32>
+    @c_symbol("qfs_cb_readdir")
+    fn readdir() -> std.ffi.CFn<fn(u64, u64, mut DirEntryOut, mut [u8]) -> i32>
+    @c_symbol("qfs_cb_poll")
+    fn poll() -> std.ffi.CFn<fn(u64) -> i32>
+}
+
+pub fn callback_table() -> Callbacks needs { Addrs } {
+    Callbacks {
+        lookup: Addrs.lookup(),
+        getattr: Addrs.getattr(),
+        open: Addrs.open(),
+        read: Addrs.read(),
+        readdir: Addrs.readdir(),
+        poll: Addrs.poll(),
+    }
+}
+
+pub fn serve(mountpoint: std.ffi.CStr, table: Callbacks) -> i32 needs { Shim } {
+    Shim.qfs_serve(mountpoint, table, USERDATA_MAGIC)
+}
+
+fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) => v, .None => default.clone() }
+}
+
+fn open_pool() -> sql.pg.Pool needs { std.sys.Env } fails { sql.Error } {
+    let host: str = env_or("POSTGRES_HOST", "localhost")
+    let port_s: str = env_or("POSTGRES_PORT", "5432")
+    let port: u16 = try { std.num.parse_u16(port_s)? } catch {
+        std.Malformed { .. } => 5432u16,
+        std.Overflow { .. } => 5432u16,
+    }
+    let user: str = env_or("POSTGRES_USER", "postgres")
+    let password: str = env_or("POSTGRES_PASSWORD", "password")
+    let database: str = env_or("POSTGRES_DB", "quackfs")
+    let pg_cfg = pg.Config {
+        host,
+        port,
+        user,
+        password,
+        database,
+        sslmode: .Disable,
+    }
+    let pool_cfg = sql.pg.PoolConfig { pg: pg_cfg }
+    sql.pg.Pool.open(pool_cfg)?
+}
+
+@c_fn("qfs_cb_lookup")
+pub fn cb_lookup(userdata: u64, name: [u8], mut out: EntryOut) -> i32 {
+    if userdata != USERDATA_MAGIC { return EIO }
+    provide { std.sys.Host } {
+        let pool = match try open_pool() { .Ok(p) => p, .Err(_) => return EIO }
+        let res = provide { sql.pg.Pooled(pool) } {
+            lookup_entry(name, mut out)
+        }
+        sql.pg.Pool.close(move pool)
+        res
+    }
+}
+
+@c_fn("qfs_cb_getattr")
+pub fn cb_getattr(userdata: u64, name: [u8], mut out: AttrOut) -> i32 {
+    if userdata != USERDATA_MAGIC { return EIO }
+    provide { std.sys.Host } {
+        let pool = match try open_pool() { .Ok(p) => p, .Err(_) => return EIO }
+        let res = provide { sql.pg.Pooled(pool) } {
+            get_attr(name, mut out)
+        }
+        sql.pg.Pool.close(move pool)
+        res
+    }
+}
+
+@c_fn("qfs_cb_open")
+pub fn cb_open(userdata: u64, name: [u8], mut out: OpenOut) -> i32 {
+    if userdata != USERDATA_MAGIC { return EIO }
+    if name.len() == 0u64 { return ENOENT }
+    out.direct_io = 1u64
+    0i32
+}
+
+@c_fn("qfs_cb_read")
+pub fn cb_read(userdata: u64, name: [u8], offset: u64, mut buf: [u8], mut out: ReadOut) -> i32 {
+    if userdata != USERDATA_MAGIC { return EIO }
+    provide { std.sys.Host } {
+        let pool = match try open_pool() { .Ok(p) => p, .Err(_) => return EIO }
+        let name_str: str = match try std.bytes.to_str(name) {
+            .Ok(v) => v,
+            .Err(_) => {
+                sql.pg.Pool.close(move pool)
+                return ENOENT
+            }
+        }
+        let res = if name_str.ends_with(".history") {
+            provide { sql.pg.Pooled(pool) } {
+                read_history(name, offset, mut buf, mut out)
+            }
+        } else {
+            let endpoint: str = env_or("AWS_ENDPOINT_URL", "http://localhost:4566")
+            match reactor_config(endpoint) {
+                .Ok(http_cfg) => {
+                    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http_cfg), sql.pg.Pooled(pool) } {
+                        read_db(name, offset, mut buf, mut out)
+                    }
+                }
+                .Err(_) => EIO,
+            }
+        }
+        sql.pg.Pool.close(move pool)
+        res
+    }
+}
+
+@c_fn("qfs_cb_readdir")
+pub fn cb_readdir(userdata: u64, index: u64, mut out: DirEntryOut, mut name: [u8]) -> i32 {
+    if userdata != USERDATA_MAGIC { return EIO }
+    provide { std.sys.Host } {
+        let pool = match try open_pool() { .Ok(p) => p, .Err(_) => return EIO }
+        let res = provide { sql.pg.Pooled(pool) } {
+            readdir_entry(index, mut out, mut name)
+        }
+        sql.pg.Pool.close(move pool)
+        res
+    }
+}
+
+@c_fn("qfs_cb_poll")
+pub fn cb_poll(userdata: u64) -> i32 {
+    if userdata != USERDATA_MAGIC { return EIO }
+    ENOSYS
+}

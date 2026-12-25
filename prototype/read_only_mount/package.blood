@@ -1,0 +1,32 @@
+Package {
+    name: "qfs_read_only_mount"
+    entry: "qfsproto.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "qfs_serve",
+            "qfs_cb_lookup",
+            "qfs_cb_getattr",
+            "qfs_cb_open",
+            "qfs_cb_read",
+            "qfs_cb_readdir",
+            "qfs_cb_poll",
+        ]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-I/usr/include/fuse3", "-DFUSE_USE_VERSION=31"]
+            libs: ["fuse3"]
+        }
+    }
+    deps: [
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}
