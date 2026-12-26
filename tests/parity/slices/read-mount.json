@@ -41,22 +41,24 @@
   "proposed_exceptions": [
     {
       "id": "queue-full-eagain",
-      "decision": null,
-      "status": "pending",
+      "decision": "https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568",
+      "status": "approved",
       "description": "Admission slots deliberately filled by stalled requests; another valid read request arrives; Blood rejects before enqueue/backend work with EAGAIN (11)."
     },
     {
       "id": "strict-range-206",
-      "decision": null,
-      "status": "pending",
+      "decision": "https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568",
+      "status": "approved",
       "description": "S3 proxy ignores Range and returns HTTP 200 with the expected byte count; Go accepts, Blood requires 206 and returns EIO."
     },
     {
       "id": "clean-signal-shutdown",
-      "decision": null,
-      "status": "pending",
+      "decision": "https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568",
+      "status": "approved",
       "description": "SIGINT or SIGTERM with default disposition; Blood cancels/drains, unmounts, and exits 0 within a deadline."
     }
   ],
-  "allowlist": []
+  "allowlist": [
+    "read-mount.json"
+  ]
 }

@@ -803,7 +803,7 @@ def apply_allowlist(diffs: list[dict], allowlist: list[dict]):
             scenario = e.get("scenario")
             field = e.get("field")
             pattern = e.get("pattern")
-            if scenario and d.get("scenario") != scenario:
+            if scenario and d.get("scenario") != scenario and not d.get("path", "").startswith(scenario + "."):
                 continue
             if field and not re.search(field, d.get("path", "")):
                 continue
