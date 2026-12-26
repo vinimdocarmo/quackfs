@@ -68,7 +68,11 @@ pub fn param_null() -> Param { Param.Null }
 pub fn param_bool(v: bool) -> Param { Param.Bool(v) }
 pub fn param_int(v: i64) -> Param { Param.Int(v) }
 pub fn param_text(v: str) -> Param { Param.Text(v.clone()) }
-pub fn param_bytes(v: Vec<u8>) -> Param { Param.Bytes(v.clone()) }
+pub fn param_bytes(v: [u8]) -> Param {
+    let bytes = std.bytes.Bytes.with_capacity(v.len())
+    bytes.push_bytes(v)
+    Param.Bytes(bytes.into_vec())
+}
 
 fn to_pg_param(p: Param) -> pg.Param {
     match p {
@@ -76,7 +80,7 @@ fn to_pg_param(p: Param) -> pg.Param {
         Param.Bool(v) => pg.Param.text(if v { "true" } else { "false" }),
         Param.Int(v) => pg.Param.text(std.text.show(v)),
         Param.Text(v) => pg.Param.text(v),
-        Param.Bytes(v) => pg.Param.ext(17u32, false, Option.Some(v.clone())),
+        Param.Bytes(v) => pg.Param.ext(17u32, true, Option.Some(v.clone())),
     }
 }
 
@@ -384,20 +388,14 @@ pub fn Tx.advisory_xact_lock_2i(mut tx: Tx, ns: i64, filename: str) -> () needs 
     )?
 }
 
-/// Run `body` inside one READ COMMITTED read-write transaction on one leased connection.
-/// The block returns an explicit `Result` so failures stay values and no failure row escapes.
-@inline
-pub fn Pool.read_write_tx<T>(
-    pool: Pool,
-    body: |mut Tx| -> Result<T, model.DomainError> from { body },
-) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn Pool.begin(pool: Pool, sql_text: str) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
     let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
     let lease: sql.pg.Lease = match move acquired {
         .Ok(l) => move l,
         .Err(e) => fail map_sql_error(e),
     }
     let began: Result<Vec<pg.QueryResult>, pg.Error> = try {
-        .Ok(lease.conn.simple_query("BEGIN")?)
+        .Ok(lease.conn.simple_query(sql_text)?)
     } catch { e => .Err(move e) }
     match move began {
         .Ok(_) => ()
@@ -410,42 +408,56 @@ pub fn Pool.read_write_tx<T>(
         pool.inner.discard(move lease)
         fail model.backend_postgres("transaction did not enter InTx state")
     }
-    let handle = Tx { lease: move lease, committed: false }
-    defer {
-        let Tx { lease, committed } = move handle
-        if !committed && !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
-            let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
-                .Ok(lease.conn.simple_query("ROLLBACK")?)
-            } catch { pe => .Err(move pe) }
-        }
-        if !lease.conn.is_closed() && (lease.conn.tx_status() is .Idle) {
-            pool.inner.release(move lease)
-        } else {
-            pool.inner.discard(move lease)
-        }
+    Tx { lease: move lease, committed: false }
+}
+
+pub fn Pool.begin_write(pool: Pool) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    pool.begin("BEGIN")?
+}
+
+/// Call from a defer on the owning request so a canceled scope cannot interrupt rollback.
+pub fn Pool.finish(pool: Pool, move tx: Tx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Tx { lease, committed } = move tx
+    if !committed && !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
+        let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
+            .Ok(lease.conn.simple_query("ROLLBACK")?)
+        } catch { e => .Err(move e) }
     }
-    let body_res: Result<T, model.DomainError> = body(mut handle)
-    match move body_res {
-        Result.Ok(out) => {
-            let ran: Result<Vec<pg.QueryResult>, pg.Error> = try {
-                .Ok(handle.lease.conn.simple_query("COMMIT")?)
-            } catch { e => .Err(move e) }
-            match move ran {
-                .Ok(results) => {
-                    let tag_ok: bool = results.len() == 1u64 && results[0u64].command_tag == "COMMIT"
-                    if !tag_ok || handle.lease.conn.is_closed() || !(handle.lease.conn.tx_status() is .Idle) {
-                        if std.tasks.scope_cancelled() {
-                            fail model.DomainError.Canceled
-                        }
-                        fail model.backend_postgres("failed to commit transaction")
-                    }
-                    handle.committed = true
-                    out
-                }
-                .Err(e) => fail model.backend_postgres("failed to commit transaction: ${std.text.show(e)}"),
-            }
+    pool.release_or_discard(move lease)
+}
+
+pub fn Tx.commit(mut tx: Tx) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try {
+        .Ok(tx.lease.conn.simple_query("COMMIT")?)
+    } catch { e => .Err(move e) }
+    let results = match move ran {
+        .Ok(rows) => move rows,
+        .Err(e) => fail map_pg_error(e),
+    }
+    if results.len() != 1u64 || results[0u64].command_tag != "COMMIT" ||
+        tx.lease.conn.is_closed() || !(tx.lease.conn.tx_status() is .Idle) {
+        if std.tasks.scope_cancelled() {
+            fail model.DomainError.Canceled
         }
-        Result.Err(err) => fail err,
+        fail model.backend_postgres("failed to commit transaction")
+    }
+    tx.committed = true
+}
+
+/// Run `body` inside one READ COMMITTED read-write transaction on one leased connection.
+@inline
+pub fn Pool.read_write_tx<T>(
+    pool: Pool,
+    body: |mut Tx| -> Result<T, model.DomainError> from { body },
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let tx = pool.begin_write()?
+    defer pool.finish(move tx)
+    match move body(mut tx) {
+        .Ok(out) => {
+            tx.commit()?
+            out
+        }
+        .Err(e) => fail e,
     }
 }
 
@@ -457,61 +469,14 @@ pub fn Pool.read_tx<T>(
     pool: Pool,
     body: |mut Tx| -> Result<T, model.DomainError> from { body },
 ) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
-    let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
-    let lease: sql.pg.Lease = match move acquired {
-        .Ok(l) => move l,
-        .Err(e) => fail map_sql_error(e),
-    }
     let begin_sql: str = pg.format_begin_sql(pg.TxOptions { isolation: .RepeatableRead, read_only: true, deferrable: false })
-    let began: Result<Vec<pg.QueryResult>, pg.Error> = try {
-        .Ok(lease.conn.simple_query(begin_sql)?)
-    } catch { e => .Err(move e) }
-    match move began {
-        .Ok(_) => ()
-        .Err(e) => {
-            pool.inner.discard(move lease)
-            fail map_pg_error(e)
+    let tx = pool.begin(begin_sql)?
+    defer pool.finish(move tx)
+    match move body(mut tx) {
+        .Ok(out) => {
+            tx.commit()?
+            out
         }
-    }
-    if lease.conn.is_closed() || !(lease.conn.tx_status() is .InTx) {
-        pool.inner.discard(move lease)
-        fail model.backend_postgres("transaction did not enter InTx state")
-    }
-    let handle = Tx { lease: move lease, committed: false }
-    defer {
-        let Tx { lease, committed } = move handle
-        if !committed && !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
-            let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
-                .Ok(lease.conn.simple_query("ROLLBACK")?)
-            } catch { pe => .Err(move pe) }
-        }
-        if !lease.conn.is_closed() && (lease.conn.tx_status() is .Idle) {
-            pool.inner.release(move lease)
-        } else {
-            pool.inner.discard(move lease)
-        }
-    }
-    let body_res: Result<T, model.DomainError> = body(mut handle)
-    match move body_res {
-        Result.Ok(out) => {
-            let ran: Result<Vec<pg.QueryResult>, pg.Error> = try {
-                .Ok(handle.lease.conn.simple_query("COMMIT")?)
-            } catch { e => .Err(move e) }
-            match move ran {
-                .Ok(results) => {
-                    let tag_ok: bool = results.len() == 1u64 && results[0u64].command_tag == "COMMIT"
-                    if !tag_ok || handle.lease.conn.is_closed() || !(handle.lease.conn.tx_status() is .Idle) {
-                        if std.tasks.scope_cancelled() {
-                            fail model.DomainError.Canceled
-                        }
-                        fail model.backend_postgres("failed to commit transaction")
-                    }
-                    handle.committed = true
-                    out
-                }
-                .Err(e) => fail model.backend_postgres("failed to commit transaction: ${std.text.show(e)}"),
-            }
-        }
-        Result.Err(err) => fail err,
+        .Err(e) => fail e,
     }
 }
