@@ -13,6 +13,7 @@ BLOOD_CC ?= /usr/bin/clang-16
 BLOOD_TOOLCHAIN_AUTO ?= 1
 BLOOD_JOBS ?= 1
 BLOOD_ENV = BLOOD_TOOLCHAIN_AUTO=$(BLOOD_TOOLCHAIN_AUTO) BLOOD_CC=$(BLOOD_CC) BLOOD_JOBS=$(BLOOD_JOBS)
+TEST_SCHEMA = ./db/schema.sql
 
 # 4.14.0 is the last LocalStack image that starts without LOCALSTACK_AUTH_TOKEN.
 # The next release, 2026.3.0, exits 55 when that token is unset.
@@ -65,7 +66,7 @@ db.test.init:
 		echo "Database quackfs_test already exists"; \
 	fi
 
-	@psql -h localhost -p 5432 -U postgres -d quackfs_test -v ON_ERROR_STOP=1 --single-transaction -f ./db/schema.sql;
+	@psql -h localhost -p 5432 -U postgres -d quackfs_test -v ON_ERROR_STOP=1 --single-transaction -f $(TEST_SCHEMA);
 
 db.drop:
 	@echo "Cleaning PostgreSQL database"
@@ -132,7 +133,7 @@ localstack.drop:
 install:
 	go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
 
-# ---- Blood rewrite targets (read-mount slice) ----
+# ---- Blood rewrite targets ----
 
 check-blood:
 	cd blood && $(BLOOD_ENV) blood check
@@ -140,6 +141,8 @@ check-blood:
 
 build-blood:
 	cd blood && $(BLOOD_ENV) blood build quackfs.main -o ../quackfs.blood.exe
+
+test-blood test-blood-tsan: TEST_SCHEMA = tests/parity/fixtures/schema-write-and-checkpoint.sql
 
 test-blood: db.test.drop db.test.init localstack.test.init
 	cd blood && $(BLOOD_ENV) \

@@ -200,7 +200,7 @@ test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, 
             assert Manager.read_file(mgr, "layered.duckdb", 22u64, 4u64)? == bytes_of(b"V2EX")
             assert Manager.read_file(mgr, "layered.duckdb", 24u64, 10u64)? == bytes_of(b"EX")
 
-            // Head-pinned write returns ReadOnly with filename and Head tag; unpinned is deferred Invalid.
+            // Head-pinned write returns ReadOnly with filename and Head tag.
             let pinned_write: Result<(), model.DomainError> = try {
                 Result.Ok(Manager.write_file(mgr, "layered.duckdb", b"zz", 0u64)?)
             } catch { e => Result.Err(move e) }
@@ -215,13 +215,8 @@ test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, 
                 Result.Ok(()) => assert false,
             }
             clear_head(ctrl, ids.db_id)?
-            let unpinned_write: Result<(), model.DomainError> = try {
-                Result.Ok(Manager.write_file(mgr, "layered.duckdb", b"zz", 0u64)?)
-            } catch { e => Result.Err(move e) }
-            match move unpinned_write {
-                Result.Err(e) => assert e is model.DomainError.Invalid,
-                Result.Ok(()) => assert false,
-            }
+            Manager.write_file(mgr, "layered.duckdb", b"zz", 0u64)?
+            assert Manager.read_file(mgr, "layered.duckdb", 0u64, 4u64)? == bytes_of(b"zzHD")
 
             // Missing file maps to NotFound.
             let missing: Result<Vec<u8>, model.DomainError> = try {
@@ -232,6 +227,49 @@ test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, 
                 Result.Ok(_) => assert false,
             }
         }
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "WAL Checkpoint persists the Candidate and reuses the same generation after restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+        let name = "replay-${snapshotcommit.uuid()?}.duckdb"
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let fingerprint = std.crypto.sha256(b"WAL")
+        let file_id = 0u64
+        {
+            let first = Manager.new(setup_pool(1u64)?)
+            defer Manager.close(move first)
+            file_id = first.insert_database_file(name)?
+            first.write_file(name, b"AB", 2u64)?
+            first.write_file(name, b"C", 3u64)?
+            assert first.size_of(name)? == 4u64
+            assert first.read_file(name, 0u64, 10u64)? == bytes_of(b"\x00\x00AC")
+            first.checkpoint_wal(name, .Some(fingerprint))?
+        }
+        let restarted = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move restarted)
+        let .Some(before) = ctrl.query_opt("""
+SELECT tag, encode(wal_sha256, 'hex'), encode(candidate_sha256, 'hex'), snapshot_layer_id
+FROM wal_generations JOIN version_tags ON version_tags.id = wal_generations.version_tag_id
+WHERE database_file_id = $1
+""", [qpg.param_int(file_id.to_i64())])? else { fail model.backend_postgres("missing WAL Generation") }
+        let tag = before.text(0u64)?
+        defer {
+            let _ = try cleanup_fixture(ctrl, name, tag)
+        }
+        assert before.text(1u64)? == std.enc.hex_32(fingerprint)
+        assert before.text(2u64)? == "0a8b0ed02e3481e50ed15ad031d7283120af251b2c2ea260d30b4c0656de8643"
+        restarted.checkpoint_wal(name, .Some(fingerprint))?
+        assert restarted.read_file(name, 0u64, 10u64)? == bytes_of(b"\x00\x00AC")
+        restarted.clear_wal_generation(name)?
+        assert ctrl.query_opt("SELECT 1 FROM wal_generations WHERE database_file_id = $1", [qpg.param_int(file_id.to_i64())])?.is_none()
+        let .Some(history) = ctrl.query_opt("SELECT count(*) FROM layer_references WHERE database_file_id = $1", [qpg.param_int(file_id.to_i64())])? else {
+            fail model.backend_postgres("missing history count")
+        }
+        assert history.u64(0u64)? == 1u64
     }
 }
 

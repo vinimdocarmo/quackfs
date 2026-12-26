@@ -1,0 +1,100 @@
+namespace storage;
+
+pub fn Manager.checkpoint(mgr: Manager, filename: str, tag: str) -> () needs {
+    objectstore.ObjectStore, std.tasks.Tasks,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    mgr.commit_checkpoint(filename, tag, snapshotcommit.Checkpoint.Named)?
+}
+
+pub fn Manager.checkpoint_wal(mgr: Manager, filename: str, fingerprint: Option<[u8; 32]>) -> () needs {
+    objectstore.ObjectStore, std.tasks.Tasks,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    mgr.commit_checkpoint(filename, snapshotcommit.uuid()?, snapshotcommit.Checkpoint.Wal(fingerprint))?
+}
+
+fn Manager.commit_checkpoint(mgr: Manager, filename: str, tag: str, move checkpoint: snapshotcommit.Checkpoint) -> () needs {
+    objectstore.ObjectStore, std.tasks.Tasks,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    acquire_file(mgr, filename)?
+    defer release_file(mgr, filename)
+    let .Some(row) = mgr.pool.query_opt(metadata.SQL_GET_DATABASE_FILE_ID_BY_NAME, [qpg.param_text(filename)])? else {
+        return
+    }
+    let state = take_state(mgr, filename)
+    defer return_state(mgr, filename, move state)
+    let candidate = snapshotcommit.Candidate {
+        database_file_id: row.u64(0u64)?,
+        filename: filename.clone(),
+        tag: tag.clone(),
+        checkpoint,
+        data: state.data.clone(),
+        chunks: state.chunks.clone(),
+    }
+    let outcome = state.writer.commit(mgr.pool, candidate)
+    let snapshotcommit.Outcome { candidate_commit_reconciled, completion } = move outcome
+    if candidate_commit_reconciled || completion is .Ok(.Some(_)) {
+        clear_active(mut state)
+    }
+    match move completion {
+        .Ok(_) => (),
+        .Err(e) => fail move e,
+    }
+}
+
+pub fn Manager.clear_wal_generation(mgr: Manager, filename: str) -> () needs {
+    std.tasks.Tasks,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    acquire_file(mgr, filename)?
+    defer release_file(mgr, filename)
+    qpg.Pool.read_write_tx<()>(mgr.pool, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
+        try {
+            let id = metadata.get_database_file_id_by_name(mut tx, filename) catch {
+                model.DomainError.NotFound => return .Ok(()),
+                e => fail e,
+            }
+            metadata.delete_wal_generation(mut tx, id)?
+            .Ok(())
+        } catch { e => .Err(move e) }
+    })?
+}
+
+fn check_wal_head(mut tx: qpg.Tx, filename: str) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let file_id = metadata.get_database_file_id_by_name(mut tx, filename) catch {
+        model.DomainError.NotFound => return,
+        e => fail e,
+    }
+    snapshotcommit.check_head(mut tx, file_id, filename)?
+}
+
+pub fn Manager.check_wal_writable(mgr: Manager, filename: str) -> () needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    qpg.Pool.read_tx<()>(mgr.pool, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
+        try { .Ok(check_wal_head(mut tx, filename)?) } catch { e => .Err(move e) }
+    })?
+}
+
+/// The synchronous local mutation runs after the final cancellation check.
+/// Deferred transaction cleanup ignores scope cancellation and holds the lock through rollback.
+@inline
+pub fn Manager.with_writable_wal<T>(
+    mgr: Manager, filename: str, body: || -> Result<T, model.DomainError> from { body },
+) -> T needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    let tx = mgr.pool.begin_write()?
+    defer mgr.pool.finish(move tx)
+    tx.advisory_xact_lock_2i(0x57414ci64, filename)?
+    check_wal_head(mut tx, filename)?
+    if std.tasks.scope_cancelled() {
+        fail model.DomainError.Canceled
+    }
+    match move body() {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
