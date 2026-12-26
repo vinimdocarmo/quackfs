@@ -114,6 +114,9 @@ jobs:
             .parity-artifacts/.oracle-cache
           key: blood-0.0.23-${{ hashFiles('tests/parity/oracle.lock', 'blood/package.lock', 'tests/parity/fixtures/read-mount/manifest.json') }}
 
+      - name: Fetch Blood package provenance and dependencies
+        run: cd blood && BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CC=/usr/bin/clang-16 BLOOD_JOBS=1 blood pkg fetch
+
       - name: Static checks (blood check + blood lint)
         run: make check-blood
 
