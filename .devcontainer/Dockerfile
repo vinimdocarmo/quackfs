@@ -63,11 +63,16 @@ RUN apt-get update \
     # Clean up
     && apt-get autoremove -y && apt-get clean -y
 
-# Blood requires Clang 16+ for native/FFI compilation; focal's distro clang is older.
+# Blood needs Clang 16+ and the matching compiler-rt for sanitized native builds.
+# On focal arm64, lld crashes with --icf=safe when linking the TSan runtime.
+# Leave lld uninstalled there so Blood uses GNU ld.
 RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg \
     && echo "deb http://apt.llvm.org/focal/ llvm-toolchain-focal-16 main" > /etc/apt/sources.list.d/llvm-16.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends clang-16 lld-16 \
+    && apt-get install -y --no-install-recommends clang-16 libclang-rt-16-dev \
+    && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+        apt-get install -y --no-install-recommends lld-16; \
+    fi \
     && update-alternatives --install /usr/bin/clang clang /usr/bin/clang-16 100 \
     && update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-16 100 \
     && clang --version \
