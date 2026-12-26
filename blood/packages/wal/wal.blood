@@ -1,2 +1,282 @@
 /// WAL File operations and DatabaseWAL service contract.
 namespace wal;
+
+pub shareable service DatabaseWAL {
+    fn check_writable(filename: str) -> () fails { model.DomainError };
+    fn checkpoint(filename: str, fingerprint: Option<[u8; 32]>) -> () fails { model.DomainError };
+    fn clear_generation(filename: str) -> () fails { model.DomainError };
+    fn mutate(filename: str, path: str, mutation: Mutation, data: [u8]) -> u64 fails { model.DomainError };
+}
+
+pub enum Mutation {
+    Create { directory: str },
+    Write { offset: u64 },
+}
+
+@derive(Copy)
+enum FailedRemoval {
+    Unknown,
+    Fingerprinted([u8; 32]),
+}
+
+struct WalState {
+    gate: std.sync.Semaphore,
+    failed_removal: Option<FailedRemoval>,
+}
+
+pub struct Manager {
+    priv dir: str,
+    priv files: std.sync.Shared<std.sync.Mutex<std.Map<str, WalState>>>,
+}
+
+pub fn Manager.new(dir: str) -> Manager {
+    Manager {
+        dir: dir.clone(),
+        files: std.sync.Shared.new_mutex<std.Map<str, WalState>>(std.Map.new<str, WalState>()),
+    }
+}
+
+pub fn Manager.close(move manager: Manager) {
+    let Manager { dir: _, files } = move manager
+    std.sync.Shared.release_mutex<std.Map<str, WalState>>(move files)
+}
+
+fn Manager.try_acquire(manager: Manager, name: str) -> bool {
+    std.sync.Shared.with_mutex<std.Map<str, WalState>, bool>(manager.files, |mut files: std.Map<str, WalState>| -> bool {
+        if !files.contains(name) {
+            files.insert_str_view(name, WalState { gate: std.sync.Semaphore.new(1u64), failed_removal: .None })
+        }
+        let .Some(state) = files.get_view_str(name) else { return false }
+        state.gate.try_acquire_one()
+    })
+}
+
+fn Manager.acquire(manager: Manager, name: str) -> str needs { std.tasks.Tasks } fails { model.DomainError } {
+    if !model.is_wal_file(name) {
+        fail model.DomainError.Invalid { detail: "invalid WAL File name: $name" }
+    }
+    loop (delay_ns: u64 = 1_000_000u64) {
+        if std.tasks.scope_cancelled() {
+            fail model.DomainError.Canceled
+        }
+        if manager.try_acquire(name) {
+            return std.path.join(manager.dir, name)
+        }
+        std.tasks.sleep(std.time.nanos(delay_ns)) catch { _ => fail model.DomainError.Canceled }
+        continue(std.num.min(delay_ns * 2u64, 10_000_000u64))
+    }
+}
+
+fn Manager.release(manager: Manager, name: str) {
+    std.sync.Shared.with_mutex<std.Map<str, WalState>, ()>(manager.files, |mut files: std.Map<str, WalState>| {
+        if files.get_view_str(name) is .Some(state) {
+            state.gate.release(1u64)
+        }
+    })
+}
+
+fn Manager.baseline(manager: Manager, name: str) -> Option<FailedRemoval> {
+    std.sync.Shared.with_mutex<std.Map<str, WalState>, Option<FailedRemoval>>(manager.files, |mut files: std.Map<str, WalState>| -> Option<FailedRemoval> {
+        let .Some(state) = files.get_view_str(name) else { return .None }
+        state.failed_removal
+    })
+}
+
+fn Manager.set_baseline(manager: Manager, name: str, move baseline: Option<FailedRemoval>) {
+    std.sync.Shared.with_mutex<std.Map<str, WalState>, ()>(manager.files, |mut files: std.Map<str, WalState>| {
+        if files.remove(name) is .Some(state) {
+            let WalState { gate, failed_removal: _ } = move state
+            files.insert_str_view(name, WalState { gate, failed_removal: move baseline })
+        }
+    })
+}
+
+fn io_error(action: str, err: std.sys.IoError) -> model.DomainError {
+    model.backend_io("$action: ${err.path} (${std.text.show(err.kind)})")
+}
+
+fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { model.DomainError } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail io_error("failed to stat WAL File", e)
+        },
+    }
+}
+
+pub fn Manager.exists(manager: Manager, name: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    stat(path)?.is_some()
+}
+
+pub fn Manager.get_file_size(manager: Manager, name: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    match stat(path)? {
+        .Some(info) => info.len,
+        .None => 0u64,
+    }
+}
+
+pub fn Manager.get_mod_time(manager: Manager, name: str) -> std.time.Timestamp needs { std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    match stat(path)? {
+        .Some(info) => info.modified,
+        .None => std.time.Timestamp { ns: 0i64 },
+    }
+}
+
+pub fn Manager.list(manager: Manager) -> Vec<str> needs { std.sys.Fs } fails { model.DomainError } {
+    let entries = try {
+        std.sys.Fs.make_dir_all(manager.dir)?
+        std.sys.Fs.list(manager.dir)?
+    } catch { e => fail io_error("failed to read WAL directory", e) }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.Dir) && model.is_wal_file(entry.name) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+pub fn Manager.read(manager: Manager, name: str, offset: u64, size: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound {
+                return []
+            }
+            fail io_error("failed to open WAL File", e)
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_at(fd, offset, size, mut bytes)? } catch {
+        e => fail io_error("failed to read WAL File", e),
+    }
+    bytes.into_vec()
+}
+
+pub fn Manager.sync(manager: Manager, name: str) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    let fd = try { std.sys.Fs.open(path, .ReadWrite)? } catch {
+        e => fail io_error("failed to open WAL File for syncing", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_error("failed to sync WAL File", e) }
+}
+
+fn open_write(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o644u32)?
+}
+
+pub fn Manager.create(manager: Manager, name: str) -> () needs { DatabaseWAL, std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    let _ = DatabaseWAL.mutate(model.database_filename_from_wal(name), path, Mutation.Create { directory: manager.dir.clone() }, [])?
+}
+
+pub fn Manager.write(manager: Manager, name: str, data: [u8], offset: u64) -> u64 needs { DatabaseWAL, std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    DatabaseWAL.mutate(model.database_filename_from_wal(name), path, Mutation.Write { offset }, data)?
+}
+
+/// Run inside the storage WAL Head lock. This touches only the local file.
+pub fn mutate_local(path: str, mutation: Mutation, data: [u8]) -> u64 needs { std.sys.Fs } fails { model.DomainError } {
+    match mutation {
+        Mutation.Create { directory } => try {
+            std.sys.Fs.make_dir_all(directory)?
+            let fd = open_write(path)?
+            std.sys.Fs.close_quiet(move fd)
+            0u64
+        } catch { e => fail io_error("failed to create WAL File", e) },
+        Mutation.Write { offset } => try {
+            let fd = open_write(path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_at(fd, offset, data)?
+        } catch { e => fail io_error("failed to write WAL File", e) },
+    }
+}
+
+fn fingerprint(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail e
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.with_capacity(65536u64)
+    while std.sys.Fs.read_some_max(fd, mut bytes, 65536u64)? > 0u64 {
+        hash.update(bytes)
+        bytes.clear()
+    }
+    .Some(hash.finish())
+}
+
+fn Manager.record_failure(manager: Manager, name: str, path: str) needs { std.sys.Fs } {
+    let baseline: Option<FailedRemoval> = try {
+        match fingerprint(path)? {
+            .Some(digest) => .Some(FailedRemoval.Fingerprinted(digest)),
+            .None => .None,
+        }
+    } catch { std.sys.IoError { .. } => .Some(FailedRemoval.Unknown) }
+    manager.set_baseline(name, move baseline)
+}
+
+pub fn Manager.remove(manager: Manager, name: str) -> () needs { DatabaseWAL, std.sys.Fs, std.tasks.Tasks } fails { model.DomainError } {
+    let path = manager.acquire(name)?
+    defer manager.release(name)
+    let filename = model.database_filename_from_wal(name)
+    DatabaseWAL.check_writable(filename)?
+    let baseline = manager.baseline(name)
+    if baseline is .Some(FailedRemoval.Unknown) {
+        fail model.backend_io("cannot retry removal of WAL File $name: contents at first failure are unknown")
+    }
+    let current = try { fingerprint(path)? } catch {
+        e => {
+            if baseline.is_some() {
+                fail io_error("cannot read WAL File $name for removal retry", e)
+            }
+            fail io_error("cannot read WAL File $name for removal", e)
+        },
+    }
+    if baseline is .Some(FailedRemoval.Fingerprinted(previous)) {
+        if current.is_none() {
+            fail model.backend_io("cannot read WAL File $name for removal retry: not found")
+        }
+        if current != .Some(previous) {
+            fail model.backend_io("cannot retry removal of WAL File $name: contents changed after failed removal")
+        }
+    }
+    DatabaseWAL.checkpoint(filename, current) catch {
+        e => {
+            if baseline.is_none() {
+                manager.record_failure(name, path)
+            }
+            fail e
+        },
+    }
+    try { std.sys.Fs.remove(path)? } catch {
+        e => {
+            if baseline.is_none() && !(e.kind is std.sys.IoKind.NotFound) {
+                manager.record_failure(name, path)
+            }
+            fail io_error("failed to delete WAL File", e)
+        },
+    }
+    manager.set_baseline(name, .None)
+    DatabaseWAL.clear_generation(filename)?
+}

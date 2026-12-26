@@ -26,6 +26,7 @@ pub const OP_UNLINK: u64 = 6u64;
 pub const OP_OPEN: u64 = 7u64;
 pub const OP_READ: u64 = 8u64;
 pub const OP_WRITE: u64 = 9u64;
+pub const OP_FSYNC: u64 = 10u64;
 
 /// Mirrors qfs_desc in shim.c. Field order is the ABI.
 @repr(C)
@@ -87,6 +88,7 @@ pub shareable service Backend {
     fn read_dir() -> Vec<str> fails { Errno };
     fn create(name: str, mode: u64) -> CreateInfo fails { Errno };
     fn unlink(name: str) -> () fails { Errno };
+    fn fsync(name: str) -> () fails { Errno };
 }
 
 pub shareable extern service Shim {
@@ -251,6 +253,10 @@ fn execute(desc: Desc) -> Reply needs { Shim, Backend } {
             Result.Ok(()) => Reply.Err { code: 0i32 },
             Result.Err(e) => Reply.Err { code: e.code },
         }
+    }
+    if desc.op == OP_FSYNC {
+        Backend.fsync(name) catch { e => return Reply.Err { code: e.code } }
+        return Reply.Err { code: 0i32 }
     }
     Reply.Err { code: ENOSYS }
 }

@@ -139,10 +139,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     return log_fatal("Failed to open storage: ${model.DomainError.message(e)}")
                 }
             }
+            defer storage.Manager.close(move mgr)
             std.sys.Stdio.eprintln("INFO Using PostgreSQL for metadata host=${runtime.postgres_host}")
             std.sys.Stdio.eprintln("INFO Using S3 for data storage endpoint=${runtime.s3_endpoint} bucket=${runtime.s3_bucket} region=${runtime.s3_region}")
 
-            provide { http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty, wiring.ObjectStoreLive(move s3_client), wiring.StorageLive(move mgr) } {
+            provide {
+                http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty,
+                wiring.ObjectStoreLive(move s3_client), wiring.StorageLive(mgr),
+                wiring.DatabaseWALLive(mgr), wiring.WalLive(wal_path),
+            } {
                 let fs: fsx.Fs = fsx.Fs.new()
                 provide { fuse3.Shim, quackfs.BackendLive(move fs) } {
                     let cm: std.ffi.CStr = match try std.ffi.CStr.from_str(mountpoint) {

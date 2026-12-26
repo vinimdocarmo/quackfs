@@ -67,7 +67,7 @@ fn check_wal_head(mut tx: qpg.Tx, filename: str) -> () needs { std.sys.Net, std.
         model.DomainError.NotFound => return,
         e => fail e,
     }
-    snapshotcommit.check_head(mut tx, file_id, filename)?
+    snapshotcommit.check_head(mut tx, file_id, filename, .Wal)?
 }
 
 pub fn Manager.check_wal_writable(mgr: Manager, filename: str) -> () needs {
@@ -86,6 +86,9 @@ pub fn Manager.with_writable_wal<T>(
 ) -> T needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
 } fails { model.DomainError } {
+    if std.tasks.scope_cancelled() {
+        fail model.DomainError.Canceled
+    }
     let tx = mgr.pool.begin_write()?
     defer mgr.pool.finish(move tx)
     tx.advisory_xact_lock_2i(0x57414ci64, filename)?

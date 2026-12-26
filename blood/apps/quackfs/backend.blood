@@ -9,6 +9,7 @@ fn map_domain_error(e: model.DomainError) -> fuse3.Errno {
         model.DomainError.NotFound => fuse3.errno(fuse3.ENOENT),
         model.DomainError.ReadOnly { .. } => fuse3.errno(fuse3.EROFS),
         model.DomainError.Canceled => fuse3.errno(fuse3.EINTR),
+        model.DomainError.Unsupported => fuse3.errno(fuse3.EOPNOTSUPP),
         _ => fuse3.errno(fuse3.EIO),
     }
 }
@@ -16,7 +17,7 @@ fn map_domain_error(e: model.DomainError) -> fuse3.Errno {
 fn attr_info(attr: fsx.Attr) -> fuse3.AttrInfo {
     let kind: u64 = match attr.kind {
         fsx.NodeKind.Dir => 0u64,
-        fsx.NodeKind.DbFile => 1u64,
+        fsx.NodeKind.DbFile | fsx.NodeKind.WalFile => 1u64,
     }
     fuse3.AttrInfo {
         kind,
@@ -37,7 +38,7 @@ fn lookup_info(res: fsx.LookupResult) -> fuse3.LookupInfo {
     }
 }
 
-pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, std.sys.Clock } {
+pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, fsx.WalStore, std.sys.Clock } {
     defer fsx.Fs.close(move fs)
 
     fn root_attr() -> fuse3.AttrInfo fails { fuse3.Errno } {
@@ -65,10 +66,9 @@ pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, std
     }
 
     fn setattr(name: str, has_size: bool, size: u64) -> fuse3.AttrInfo fails { fuse3.Errno } {
-        let _ = has_size
         let _ = size
         let res: Result<fsx.Attr, model.DomainError> = try {
-            .Ok(fsx.Fs.setattr(fs, name)?)
+            .Ok(fsx.Fs.setattr(fs, name, has_size)?)
         } catch { e => .Err(move e) }
         match move res {
             Result.Ok(a) => attr_info(a),
@@ -77,7 +77,7 @@ pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, std
     }
 
     fn open(name: str) -> bool fails { fuse3.Errno } {
-        fsx.Fs.open(fs, name)
+        fsx.Fs.open(fs, name) catch { e => fail map_domain_error(e) }
         true
     }
 
@@ -122,24 +122,8 @@ pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, std
         if !model.is_valid_file_name(name) {
             fail fuse3.errno(fuse3.EINVAL)
         }
-        if model.is_wal_file(name) {
-            fail fuse3.errno(fuse3.EIO)
-        }
-        let ins: Result<u64, model.DomainError> = try {
-            .Ok(fsx.FileStore.insert_database_file(name)?)
-        } catch { e => .Err(move e) }
-        match move ins {
-            Result.Ok(_) => {
-                let lk: Result<fsx.LookupResult, model.DomainError> = try {
-                    .Ok(fsx.Fs.lookup(fs, name)?)
-                } catch { e => .Err(move e) }
-                match move lk {
-                    Result.Ok(r) => fuse3.CreateInfo { lookup: lookup_info(r), direct_io: true },
-                    Result.Err(e) => fail map_domain_error(e),
-                }
-            }
-            Result.Err(e) => fail map_domain_error(e),
-        }
+        let entry = fsx.Fs.create(fs, name) catch { e => fail map_domain_error(e) }
+        fuse3.CreateInfo { lookup: lookup_info(entry), direct_io: true }
     }
 
     fn unlink(name: str) -> () fails { fuse3.Errno } {
@@ -149,6 +133,10 @@ pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, std
         if !model.is_wal_file(name) {
             fail fuse3.errno(fuse3.ENOSYS)
         }
-        fail fuse3.errno(fuse3.EIO)
+        fsx.WalStore.remove(name) catch { e => fail map_domain_error(e) }
+    }
+
+    fn fsync(name: str) -> () fails { fuse3.Errno } {
+        fsx.Fs.fsync(fs, name) catch { e => fail map_domain_error(e) }
     }
 }

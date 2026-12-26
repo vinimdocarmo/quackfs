@@ -384,7 +384,7 @@ pub fn Manager.write_file(mgr: Manager, filename: str, data: [u8], offset: u64) 
     let file_id = qpg.Pool.read_tx<u64>(mgr.pool, |mut tx: qpg.Tx| -> Result<u64, model.DomainError> {
         try {
             let id = metadata.get_database_file_id_by_name(mut tx, filename)?
-            snapshotcommit.check_head(mut tx, id, filename)?
+            snapshotcommit.check_head(mut tx, id, filename, .Write)?
             .Ok(id)
         } catch { e => Result.Err(move e) }
     })?

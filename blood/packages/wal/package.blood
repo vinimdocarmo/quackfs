@@ -2,7 +2,8 @@
 Package {
     name: "wal"
     src: "."
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Env, .Fs, .Scheduler]
     deps: [
         Dep { name: "model" }
     ]

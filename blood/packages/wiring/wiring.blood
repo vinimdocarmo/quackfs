@@ -150,8 +150,7 @@ pub layer ObjectStoreLive(move client: s3.Client): objectstore.ObjectStore needs
     }
 }
 
-/// Live FileStore layer over a concrete storage.Manager; closes storage on provide exit.
-pub layer StorageLive(move mgr: storage.Manager): fsx.FileStore needs {
+pub layer StorageLive(mgr: storage.Manager): fsx.FileStore needs {
     objectstore.ObjectStore,
     std.sys.Net,
     std.sys.Dns,
@@ -161,8 +160,6 @@ pub layer StorageLive(move mgr: storage.Manager): fsx.FileStore needs {
     std.sys.TlsRoots,
     std.tasks.Tasks,
 } {
-    defer storage.Manager.close(move mgr)
-
     fn size_of(filename: str) -> u64 fails { model.DomainError } {
         storage.Manager.size_of(mgr, filename)?
     }
@@ -186,5 +183,71 @@ pub layer StorageLive(move mgr: storage.Manager): fsx.FileStore needs {
 
     fn write_file(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError } {
         storage.Manager.write_file(mgr, filename, data, offset)?
+    }
+}
+
+pub layer DatabaseWALLive(mgr: storage.Manager): wal.DatabaseWAL needs {
+    objectstore.ObjectStore,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    fn check_writable(filename: str) -> () fails { model.DomainError } {
+        mgr.check_wal_writable(filename)?
+    }
+
+    fn checkpoint(filename: str, fingerprint: Option<[u8; 32]>) -> () fails { model.DomainError } {
+        mgr.checkpoint_wal(filename, fingerprint)?
+    }
+
+    fn clear_generation(filename: str) -> () fails { model.DomainError } {
+        mgr.clear_wal_generation(filename)?
+    }
+
+    fn mutate(filename: str, path: str, mutation: wal.Mutation, data: [u8]) -> u64 fails { model.DomainError } {
+        mgr.with_writable_wal(filename, || -> Result<u64, model.DomainError> {
+            try { .Ok(wal.mutate_local(path, mutation, data)?) } catch { e => .Err(move e) }
+        })?
+    }
+}
+
+pub layer WalLive(wal_path: str): fsx.WalStore needs { wal.DatabaseWAL, std.sys.Fs, std.tasks.Tasks } {
+    let manager: wal.Manager = wal.Manager.new(wal_path)
+    defer wal.Manager.close(move manager)
+
+    fn check_writable(filename: str) -> () fails { model.DomainError } {
+        wal.DatabaseWAL.check_writable(model.database_filename_from_wal(filename))?
+    }
+    fn create(filename: str) -> () fails { model.DomainError } {
+        manager.create(filename)?
+    }
+    fn exists(filename: str) -> bool fails { model.DomainError } {
+        manager.exists(filename)?
+    }
+    fn get_file_size(filename: str) -> u64 fails { model.DomainError } {
+        manager.get_file_size(filename)?
+    }
+    fn get_mod_time(filename: str) -> std.time.Timestamp fails { model.DomainError } {
+        manager.get_mod_time(filename)?
+    }
+    fn list_wal_files() -> Vec<str> fails { model.DomainError } {
+        manager.list()?
+    }
+    fn remove(filename: str) -> () fails { model.DomainError } {
+        manager.remove(filename)?
+    }
+    fn read(filename: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError } {
+        manager.read(filename, offset, size)?
+    }
+    fn sync(filename: str) -> () fails { model.DomainError } {
+        manager.sync(filename)?
+    }
+    fn write(filename: str, data: [u8], offset: u64) -> u64 fails { model.DomainError } {
+        manager.write(filename, data, offset)?
     }
 }

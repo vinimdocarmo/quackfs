@@ -3,6 +3,7 @@ Package {
     name: "snapshotcommit"
     src: "."
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "model" }
         Dep { name: "qpg", caps: [.Clock, .Fs, .Net, .Random] }

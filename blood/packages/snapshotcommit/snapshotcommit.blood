@@ -103,14 +103,31 @@ enum Attempt {
     Finished(Option<SnapshotCommit>),
 }
 
+enum CommitPhase {
+    Reservation,
+    Snapshot,
+}
+
 pub fn Writer.commit(mut writer: Writer, pool: qpg.Pool, candidate: Candidate) -> Outcome needs {
+    objectstore.ObjectStore,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    commit_with(mut writer, pool, candidate, |mut tx: qpg.Tx, _phase: CommitPhase| -> Result<(), model.DomainError> {
+        try tx.commit()
+    })
+}
+
+priv fn commit_with(
+    mut writer: Writer, pool: qpg.Pool, candidate: Candidate,
+    send_commit: |mut qpg.Tx, CommitPhase| -> Result<(), model.DomainError> from { send_commit },
+) -> Outcome needs {
     objectstore.ObjectStore,
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
 } {
     let digest = candidate_digest(candidate.data, candidate.chunks)
     let confirmed = false
     loop {
-        let attempt = try writer.attempt(pool, candidate, digest, mut confirmed)
+        let attempt = try writer.attempt(pool, candidate, digest, mut confirmed, send_commit)
         match move attempt {
             .Ok(.Reserved) => (),
             .Ok(.Finished(commit)) => {
@@ -129,7 +146,10 @@ pub fn Writer.commit(mut writer: Writer, pool: qpg.Pool, candidate: Candidate) -
     }
 }
 
-fn Writer.attempt(mut writer: Writer, pool: qpg.Pool, candidate: Candidate, digest: [u8; 32], mut confirmed: bool) -> Attempt needs {
+fn Writer.attempt(
+    mut writer: Writer, pool: qpg.Pool, candidate: Candidate, digest: [u8; 32], mut confirmed: bool,
+    send_commit: |mut qpg.Tx, CommitPhase| -> Result<(), model.DomainError> from { send_commit },
+) -> Attempt needs {
     objectstore.ObjectStore,
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
 } fails { model.DomainError } {
@@ -168,7 +188,7 @@ fn Writer.attempt(mut writer: Writer, pool: qpg.Pool, candidate: Candidate, dige
         }
     }
 
-    check_head(mut tx, file_id, candidate.filename)?
+    check_head(mut tx, file_id, candidate.filename, .Checkpoint)?
     if metadata.find_version_tag_id(mut tx, file_id, candidate.tag)?.is_some() {
         fail model.DomainError.Conflict { detail: "Version Tag \"${candidate.tag}\" already exists for file ${candidate.filename}" }
     }
@@ -184,17 +204,19 @@ fn Writer.attempt(mut writer: Writer, pool: qpg.Pool, candidate: Candidate, dige
         reservation = metadata.find_reservation(mut tx, key)?
         if reservation.is_none() {
             metadata.reserve(mut tx, uuid()?, key)?
-            tx.commit() catch {
-                model.DomainError.Canceled => fail model.DomainError.Canceled,
-                e => fail model.backend_postgres("failed to commit Reservation: ${e.message()}"),
+            match move send_commit(mut tx, .Reservation) {
+                .Ok(()) => (),
+                .Err(model.DomainError.Canceled) => fail model.DomainError.Canceled,
+                .Err(e) => fail model.backend_postgres("failed to commit Reservation: ${e.message()}"),
             }
             return .Reserved
         }
     }
 
     let commit = publish(mut tx, candidate, digest, reservation)?
-    tx.commit() catch {
-        e => {
+    match move send_commit(mut tx, .Snapshot) {
+        .Ok(()) => (),
+        .Err(e) => {
             writer.uncertain = .Some(UncertainCommit { commit, digest, chunks: candidate.chunks.clone() })
             if e is model.DomainError.Canceled {
                 fail model.DomainError.Canceled
@@ -205,9 +227,9 @@ fn Writer.attempt(mut writer: Writer, pool: qpg.Pool, candidate: Candidate, dige
     .Finished(.Some(commit))
 }
 
-pub fn check_head(mut tx: qpg.Tx, file_id: u64, filename: str) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn check_head(mut tx: qpg.Tx, file_id: u64, filename: str, operation: model.ReadOnlyOperation) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
     match try metadata.get_head_version_tag(mut tx, file_id) {
-        .Ok(head) => fail model.read_only(filename, head.tag),
+        .Ok(head) => fail model.read_only_for(filename, head.tag, operation),
         .Err(model.DomainError.NotFound) => (),
         .Err(e) => fail e,
     }

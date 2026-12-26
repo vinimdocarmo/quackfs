@@ -7,4 +7,209 @@ test "Candidate digest preserves the Go persisted range encoding" {
     ]
     assert std.enc.hex_32(candidate_digest(b"", [])) == "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc"
     assert std.enc.hex_32(candidate_digest([0u8, 0u8, 65u8, 66u8], chunks)) == "608007b1c8cc4a666e90e373764a55207f8c0ae59f284d2788ef726ae1b5bb0f"
+    let unchanged = chunks.clone()
+    unchanged[0u64].gap = false
+    unchanged[1u64].committed = true
+    assert candidate_digest(b"data", unchanged) == candidate_digest(b"data", chunks)
+}
+
+test "overlapping cuts rebase only the surviving portions of an implicit zero gap" {
+    let cuts: Vec<model.Chunk> = [
+        model.Chunk { database_file_range: [14u64, 21u64] },
+        model.Chunk { database_file_range: [3u64, 7u64] },
+        model.Chunk { database_file_range: [5u64, 8u64] },
+        model.Chunk { database_file_range: [10u64, 12u64] },
+    ]
+    assert subtract_ranges([4u64, 18u64], cuts) == [[8u64, 10u64], [12u64, 14u64]]
+}
+
+fn test_pool() -> qpg.Pool needs { std.sys.Env } fails { model.DomainError } {
+    let port = std.sys.Env.var("POSTGRES_PORT") ?? "5432"
+    qpg.Pool.open(qpg.Config {
+        host: std.sys.Env.var("POSTGRES_HOST") ?? "localhost",
+        port: std.num.parse_u16(port) ?? 5432u16,
+        user: std.sys.Env.var("POSTGRES_USER") ?? "postgres",
+        password: std.sys.Env.var("POSTGRES_PASSWORD") ?? "password",
+        database: std.sys.Env.var("POSTGRES_DB") ?? "quackfs_test",
+        max_size: 1u64,
+    })?
+}
+
+fn named_candidate(file_id: u64, name: str, tag: str, data: [u8]) -> Candidate {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data)
+    let chunks: Vec<model.Chunk> = []
+    if data.len() > 0u64 {
+        chunks.push(model.Chunk { snapshot_layer_range: [0u64, data.len()], database_file_range: [0u64, data.len()] })
+    }
+    Candidate { database_file_id: file_id, filename: name.clone(), tag: tag.clone(), checkpoint: Checkpoint.Named, data: bytes, chunks }
+}
+
+fn discard_test_file(pool: qpg.Pool, id: u64, tag_prefix: str) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { model.DomainError } {
+    let file = [qpg.param_int(id.to_i64())]
+    let tags = [qpg.param_text("$tag_prefix%")]
+    let _ = pool.exec("DELETE FROM heads WHERE database_file_id = $1", file)?
+    let _ = pool.exec("DELETE FROM reservations WHERE database_file_id = $1", file)?
+    let _ = pool.exec("DELETE FROM chunks WHERE snapshot_layer_id IN (SELECT snapshot_layer_id FROM layer_references WHERE database_file_id = $1)", file)?
+    let _ = pool.exec("DELETE FROM layer_references WHERE database_file_id = $1", file)?
+    let _ = pool.exec("DELETE FROM snapshot_layers WHERE version_tag_id IN (SELECT id FROM version_tags WHERE tag LIKE $1)", tags)?
+    let _ = pool.exec("DELETE FROM version_tags WHERE tag LIKE $1", tags)?
+    let _ = pool.exec("DELETE FROM database_files WHERE id = $1", file)?
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "prior Candidate confirmation survives a later Snapshot Commit failure" {
+    provide { std.sys.Host, objectstore.Memory } {
+        let pool = test_pool()?
+        defer qpg.Pool.close(move pool)
+        let prefix = "writer-${uuid()?}"
+        let name = "$prefix.duckdb"
+        let file_id = pool.read_write_tx<u64>(|mut tx: qpg.Tx| -> Result<u64, model.DomainError> {
+            try metadata.insert_database_file(mut tx, name)
+        })?
+        defer {
+            let _ = try discard_test_file(pool, file_id, prefix)
+        }
+        let writer = Writer.new()
+        let tag_v1 = "$prefix-v1"
+        let tag_v2 = "$prefix-v2"
+        let initial = named_candidate(file_id, name, tag_v1, b"same data")
+        let lost = commit_with(mut writer, pool, initial, |mut tx: qpg.Tx, phase: CommitPhase| -> Result<(), model.DomainError> {
+            try {
+                tx.commit()?
+                if phase is CommitPhase.Snapshot {
+                    return .Err(model.backend_postgres("commit reply lost"))
+                }
+                .Ok(())
+            } catch { e => .Err(move e) }
+        })
+        assert lost.completion is .Err && writer.has_uncertain()
+
+        let next = named_candidate(file_id, name, tag_v2, b"same data")
+        let failed = commit_with(mut writer, pool, next, |mut tx: qpg.Tx, phase: CommitPhase| -> Result<(), model.DomainError> {
+            if phase is CommitPhase.Snapshot {
+                return .Err(model.backend_postgres("synthetic commit failure"))
+            }
+            try tx.commit()
+        })
+        assert failed.candidate_commit_reconciled
+        let .Err(error) = failed.completion else { assert false; return }
+        assert error.message().contains("synthetic commit failure")
+
+        // The caller retired the confirmed Candidate. Only the tag is retried.
+        let tag_only = named_candidate(file_id, name, tag_v2, b"")
+        let recovered = writer.commit(pool, tag_only)
+        assert recovered.completion is .Ok(.Some(_))
+        let .Some(row) = pool.query_opt(
+            "SELECT object_key FROM snapshot_layers JOIN version_tags ON version_tags.id = version_tag_id WHERE tag = $1",
+            [qpg.param_text(tag_v2)],
+        )? else { assert false; return }
+        assert row.text(0u64)? == ""
+
+        let duplicate = writer.commit(pool, next)
+        assert duplicate.completion is .Err(model.DomainError.Conflict { .. })
+        let .Some(tag) = pool.query_opt("SELECT id FROM version_tags WHERE tag = $1", [qpg.param_text(tag_v2)])? else {
+            assert false
+            return
+        }
+        let _ = pool.exec("INSERT INTO heads(database_file_id, version_tag_id) VALUES ($1, $2)",
+            [qpg.param_int(file_id.to_i64()), qpg.param_int(tag.i64(0u64)?)])?
+        let guard = writer.commit(pool, named_candidate(file_id, name, "$prefix-pinned", b"no"))
+        let .Err(error) = guard.completion else { assert false; return }
+        assert error.message() == "cannot checkpoint file: $name is in read-only mode because a Head is set, use DeleteHead first"
+    }
+}
+
+priv layer CheckUploadTransaction(observer: qpg.Pool, file_id: u64): objectstore.ObjectStore needs {
+    objectstore.ObjectStore,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
+        let .Some(row) = observer.query_opt("""
+SELECT pg_try_advisory_xact_lock($1::bigint),
+       (SELECT 'snapshot_layers/' || reservation_id FROM reservations WHERE database_file_id = $1),
+       (SELECT count(*) FROM layer_references WHERE database_file_id = $1)
+""", [qpg.param_int(file_id.to_i64())])? else { fail model.backend_postgres("missing upload observation") }
+        assert row.text(0u64)? == "f"
+        assert row.text(1u64)? == key
+        assert row.u64(2u64)? == 0u64
+        objectstore.ObjectStore.put_object(key, data)?
+    }
+
+    fn get_object(key: str, range: [u64; 2]) -> Vec<u8> fails { model.DomainError } {
+        objectstore.ObjectStore.get_object(key, range)?
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "upload observes a durable Reservation and the Snapshot Commit advisory lock" {
+    provide { std.sys.Host, objectstore.Memory } {
+        let pool = test_pool()?
+        defer qpg.Pool.close(move pool)
+        let observer = test_pool()?
+        defer qpg.Pool.close(move observer)
+        let prefix = "upload-${uuid()?}"
+        let name = "$prefix.duckdb"
+        let file_id = pool.read_write_tx<u64>(|mut tx: qpg.Tx| -> Result<u64, model.DomainError> {
+            try metadata.insert_database_file(mut tx, name)
+        })?
+        defer {
+            let _ = try discard_test_file(pool, file_id, prefix)
+        }
+        provide { CheckUploadTransaction(observer, file_id) } {
+            let writer = Writer.new()
+            let candidate = named_candidate(file_id, name, "$prefix-v1", b"data")
+            let result = writer.commit(pool, candidate)
+            assert result.completion is .Ok(.Some(_))
+        }
+        let sql = "SELECT pg_try_advisory_xact_lock($1::bigint), (SELECT count(*) FROM reservations WHERE database_file_id = $1)"
+        let .Some(row) = observer.query_opt(sql, [qpg.param_int(file_id.to_i64())])? else {
+            fail model.backend_postgres("missing completed upload observation")
+        }
+        assert row.text(0u64)? == "t" && row.u64(1u64)? == 0u64
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "retry reuses its Reservation after an intervening Snapshot Commit" {
+    provide { std.sys.Host, objectstore.Memory } {
+        let pool = test_pool()?
+        defer qpg.Pool.close(move pool)
+        let prefix = "reuse-${uuid()?}"
+        let name = "$prefix.duckdb"
+        let file_id = pool.read_write_tx<u64>(|mut tx: qpg.Tx| -> Result<u64, model.DomainError> {
+            try metadata.insert_database_file(mut tx, name)
+        })?
+        defer {
+            let _ = try discard_test_file(pool, file_id, prefix)
+        }
+        let pending = named_candidate(file_id, name, "$prefix-pending", b"first")
+        let writer = Writer.new()
+        let failed = commit_with(mut writer, pool, pending, |mut tx: qpg.Tx, phase: CommitPhase| -> Result<(), model.DomainError> {
+            if phase is CommitPhase.Snapshot {
+                return .Err(model.backend_postgres("injected Snapshot Commit rollback"))
+            }
+            try tx.commit()
+        })
+        assert failed.completion is .Err && writer.has_uncertain()
+        let .Some(reserved) = pool.query_opt("SELECT 'snapshot_layers/' || reservation_id FROM reservations WHERE database_file_id = $1",
+            [qpg.param_int(file_id.to_i64())])? else { fail model.backend_postgres("missing Reservation") }
+        let key = reserved.text(0u64)?
+        assert objectstore.ObjectStore.get_object(key, [0u64, 4u64])? == std.bytes.of_str("first")
+        let other_writer = Writer.new()
+        let other = other_writer.commit(pool, named_candidate(file_id, name, "$prefix-intervening", b"second"))
+        let .Ok(.Some(before)) = other.completion else { assert false; return }
+        let retry = writer.commit(pool, pending)
+        let .Ok(.Some(after)) = retry.completion else { assert false; return }
+        assert !retry.candidate_commit_reconciled
+        assert before.snapshot_layer_id < after.snapshot_layer_id
+        let .Some(row) = pool.query_opt("SELECT object_key FROM snapshot_layers WHERE id = $1",
+            [qpg.param_int(after.snapshot_layer_id.to_i64())])? else { fail model.backend_postgres("missing retried Snapshot Layer") }
+        assert row.text(0u64)? == key
+    }
 }

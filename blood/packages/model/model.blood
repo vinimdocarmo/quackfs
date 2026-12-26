@@ -9,14 +9,22 @@ pub enum BackendKind {
     Io,
 }
 
+@derive(Copy, Eq, Show)
+pub enum ReadOnlyOperation {
+    Wal,
+    Write,
+    Checkpoint,
+}
+
 /// Closed domain error taxonomy used across packages in `fails { ... }` sets.
 @derive(Eq, Show)
 pub enum DomainError {
     NotFound,
-    ReadOnly { filename: str, head_tag: str },
+    ReadOnly { filename: str, head_tag: str, operation: ReadOnlyOperation },
     Canceled,
     Conflict { detail: str },
     Invalid { detail: str },
+    Unsupported,
     Backend { kind: BackendKind, detail: str },
     Unavailable { detail: str },
 }
@@ -29,7 +37,11 @@ pub fn unavailable_object_store() -> DomainError {
 }
 
 pub fn read_only(filename: str, head_tag: str) -> DomainError {
-    DomainError.ReadOnly { filename: filename.clone(), head_tag: head_tag.clone() }
+    read_only_for(filename, head_tag, .Wal)
+}
+
+pub fn read_only_for(filename: str, head_tag: str, operation: ReadOnlyOperation) -> DomainError {
+    DomainError.ReadOnly { filename: filename.clone(), head_tag: head_tag.clone(), operation }
 }
 
 pub fn backend_postgres(detail: str) -> DomainError {
@@ -58,10 +70,18 @@ pub fn read_only_message(filename: str, head_tag: str) -> str {
 pub fn DomainError.message(e: DomainError) -> str {
     match e {
         DomainError.NotFound => "not found".clone(),
-        DomainError.ReadOnly { filename, head_tag } => read_only_message(filename, head_tag),
+        DomainError.ReadOnly { filename, head_tag, operation } => {
+            let detail = read_only_message(filename, head_tag)
+            match operation {
+                .Wal => detail,
+                .Write => "cannot write to file: $detail",
+                .Checkpoint => "cannot checkpoint file: $detail, use DeleteHead first",
+            }
+        }
         DomainError.Canceled => "canceled".clone(),
         DomainError.Conflict { detail } => detail.clone(),
         DomainError.Invalid { detail } => detail.clone(),
+        DomainError.Unsupported => "operation not supported".clone(),
         DomainError.Backend { kind, detail } => match kind {
             BackendKind.Postgres => detail.clone(),
             BackendKind.ObjectStore => detail.clone(),
@@ -128,7 +148,7 @@ fn trim_wal_suffix(filename: str) -> str {
     let suffix = ".wal"
     let n = filename.len()
     let m = suffix.len()
-    if n >= m && filename[n - m..n] == suffix {
+    if filename.ends_with(suffix) {
         filename[0u64..n - m].clone()
     } else {
         filename.clone()
@@ -136,11 +156,10 @@ fn trim_wal_suffix(filename: str) -> str {
 }
 
 pub fn is_wal_file(filename: str) -> bool {
-    let n = filename.len()
-    if n >= 11u64 && filename[n - 11u64..n] == ".duckdb.wal" {
+    if filename.ends_with(".duckdb.wal") {
         return true
     }
-    if n >= 4u64 && filename[n - 4u64..n] == ".wal" {
+    if filename.ends_with(".wal") {
         return is_legacy_database_file(trim_wal_suffix(filename))
     }
     false
@@ -155,8 +174,7 @@ pub fn is_valid_file_name(filename: str) -> bool {
     if filename.len() == 0u64 || filename.byte(0u64) == '.' {
         return false
     }
-    let n = filename.len()
-    if n >= 7u64 && filename[n - 7u64..n] == ".duckdb" {
+    if filename.ends_with(".duckdb") {
         return true
     }
     is_wal_file(filename)

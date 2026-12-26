@@ -206,7 +206,7 @@ test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, 
             } catch { e => Result.Err(move e) }
             match move pinned_write {
                 Result.Err(e) => match e {
-                    model.DomainError.ReadOnly { filename, head_tag } => {
+                    model.DomainError.ReadOnly { filename, head_tag, .. } => {
                         assert filename == "layered.duckdb"
                         assert head_tag == "layered-v2"
                     }
@@ -270,6 +270,270 @@ WHERE database_file_id = $1
             fail model.backend_postgres("missing history count")
         }
         assert history.u64(0u64)? == 1u64
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "stale implicit gaps preserve intervening commits and later writes extend committed EOF" {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let sparse = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move sparse)
+        let other = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move other)
+        let prefix = "gap-${snapshotcommit.uuid()?}"
+        let file = "$prefix.duckdb"
+        let id = other.insert_database_file(file)?
+        defer {
+            let _ = try cleanup_fixture(ctrl, file, "$prefix-%")
+        }
+        sparse.write_file(file, b"END", 10u64)?
+        other.write_file(file, b"KEEP", 4u64)?
+        other.checkpoint(file, "$prefix-v1")?
+        sparse.checkpoint(file, "$prefix-v2")?
+        assert sparse.read_file(file, 0u64, 30u64)? == bytes_of(b"\x00\x00\x00\x00KEEP\x00\x00END")
+
+        sparse.write_file(file, b"S", 0u64)?
+        sparse.write_file(file, b"!", 15u64)?
+        sparse.write_file(file, b"", 16u64)?
+        sparse.checkpoint(file, "$prefix-v3")?
+        assert sparse.size_of(file)? == 16u64
+        let want = bytes_of(b"S\x00\x00\x00KEEP\x00\x00END\x00\x00!")
+        assert sparse.read_file(file, 0u64, 30u64)? == want
+        let .Some(version) = ctrl.query_opt("SELECT id FROM version_tags WHERE tag = $1", [qpg.param_text("$prefix-v1")])? else {
+            fail model.backend_postgres("missing Version Tag")
+        }
+        sparse.write_file(file, b"Q", 16u64)?
+        assert sparse.size_of(file)? == 17u64
+        set_head(ctrl, id, version.u64(0u64)?)?
+        assert sparse.size_of(file)? == 8u64
+        assert sparse.read_file(file, 0u64, 30u64)? == bytes_of(b"\x00\x00\x00\x00KEEP")
+        clear_head(ctrl, id)?
+        assert sparse.size_of(file)? == 17u64
+        assert sparse.read_file(file, 16u64, 1u64)? == bytes_of(b"Q")
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "failed Head probes surface on reads and writes without staging bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let config = test_pg_config(1u64)
+        config.lock_timeout_ms = 100u64
+        let mgr = Manager.new(qpg.Pool.open(config)?)
+        defer Manager.close(move mgr)
+        let file = "blocked-head-${snapshotcommit.uuid()?}.duckdb"
+        let _ = mgr.insert_database_file(file)?
+        defer {
+            let _ = try ctrl.exec("DELETE FROM database_files WHERE name = $1", [qpg.param_text(file)])
+        }
+        mgr.write_file(file, b"before", 0u64)?
+        {
+            let holder = ctrl.begin_write()?
+            defer ctrl.finish(move holder)
+            let _ = holder.exec("LOCK TABLE heads IN ACCESS EXCLUSIVE MODE", [])?
+            assert (try mgr.read_file(file, 0u64, 6u64)) is .Err(model.DomainError.Backend { .. })
+            assert (try mgr.write_file(file, b"after!", 0u64)) is .Err(model.DomainError.Backend { .. })
+        }
+        assert mgr.read_file(file, 0u64, 6u64)? == bytes_of(b"before")
+        mgr.write_file(file, b"after!", 0u64)?
+        assert mgr.read_file(file, 0u64, 6u64)? == bytes_of(b"after!")
+    }
+}
+
+priv shareable service ConcurrentWrites {
+    fn write(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError };
+    fn read(filename: str) -> Vec<u8> fails { model.DomainError };
+    fn size(filename: str) -> u64 fails { model.DomainError };
+    fn checkpoint(filename: str, tag: str, peer: bool) -> () fails { model.DomainError };
+}
+
+priv layer ConcurrentWritesLive(first: Manager, second: Manager): ConcurrentWrites needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.tasks.Tasks, objectstore.ObjectStore,
+} {
+    fn write(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError } {
+        first.write_file(filename, data, offset)?
+    }
+
+    fn read(filename: str) -> Vec<u8> fails { model.DomainError } {
+        first.read_file(filename, 0u64, 10u64)?
+    }
+
+    fn size(filename: str) -> u64 fails { model.DomainError } {
+        first.size_of(filename)?
+    }
+
+    fn checkpoint(filename: str, tag: str, peer: bool) -> () fails { model.DomainError } {
+        if peer {
+            second.checkpoint(filename, tag)?
+        } else {
+            first.checkpoint(filename, tag)?
+        }
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "concurrent writes are linearizable and duplicate Checkpoints serialize across Managers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let first = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move first)
+        let second = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move second)
+        let prefix = "parallel-${snapshotcommit.uuid()?}"
+        let name = "$prefix.duckdb"
+        let other = "$prefix-other.duckdb"
+        let tag = "$prefix-v1"
+        let _ = first.insert_database_file(name)?
+        let _ = first.insert_database_file(other)?
+        defer {
+            let _ = try ctrl.exec(
+                "DELETE FROM layer_references WHERE database_file_id IN (SELECT id FROM database_files WHERE name = $1)",
+                [qpg.param_text(other)],
+            )
+            let _ = try cleanup_fixture(ctrl, name, tag)
+            let _ = try cleanup_fixture(ctrl, other, tag)
+        }
+        provide { ConcurrentWritesLive(first, second) } {
+            scope {
+                let write_high = fork { ConcurrentWrites.write(name, b"EF", 4u64)? }
+                let reader = fork { ConcurrentWrites.read(name)? }
+                let low = try ConcurrentWrites.write(name, b"ABCD", 0u64)
+                let observed = std.tasks.Task.join(move reader)
+                std.tasks.Task.join(move write_high)?
+                low?
+                let bytes = observed?
+                assert bytes.is_empty() || bytes == bytes_of(b"ABCD") ||
+                    bytes == bytes_of(b"\x00\x00\x00\x00EF") || bytes == bytes_of(b"ABCDEF")
+            }
+            assert first.read_file(name, 0u64, 10u64)? == bytes_of(b"ABCDEF")
+            second.write_file(name, b"staged independently", 0u64)?
+            first.write_file(other, b"other", 0u64)?
+            scope {
+                let peer = fork { ConcurrentWrites.checkpoint(name, tag, true)? }
+                let independent = fork { ConcurrentWrites.checkpoint(other, tag, false)? }
+                let sizer = fork { ConcurrentWrites.size(name)? }
+                let left = try ConcurrentWrites.checkpoint(name, tag, false)
+                let right = std.tasks.Task.join(move peer)
+                let size = std.tasks.Task.join(move sizer)
+                std.tasks.Task.join(move independent)?
+                let n = size?
+                assert n == 6u64 || n == 20u64
+                assert (left.is_ok() && right is .Err(model.DomainError.Conflict { .. })) ||
+                    (right.is_ok() && left is .Err(model.DomainError.Conflict { .. }))
+            }
+        }
+        let .Some(count) = ctrl.query_opt("SELECT count(*) FROM version_tags WHERE tag = $1", [qpg.param_text(tag)])? else {
+            fail model.backend_postgres("missing Checkpoint count")
+        }
+        assert count.u64(0u64)? == 2u64
+    }
+}
+
+priv shareable service LocalMutation {
+    fn run(name: str) -> u64 fails { model.DomainError };
+    fn rendezvous(point: SyncPoint, wait: bool);
+}
+
+@derive(Copy)
+enum SyncPoint {
+    Entered,
+    Interrupt,
+    Interrupted,
+    Finish,
+}
+
+fn signal_or_wait(sem: std.sync.Semaphore, wait: bool) {
+    if wait {
+        assert sem.acquire_timeout(1u64, std.time.seconds(5i64))
+    } else {
+        sem.release(1u64)
+    }
+}
+
+priv layer HoldLocalMutation(manager: Manager): LocalMutation needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let entered: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+    let interrupt: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+    let interrupted: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+    let finish: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+
+    fn run(name: str) -> u64 fails { model.DomainError } {
+        manager.with_writable_wal(name, || -> Result<u64, model.DomainError> {
+            entered.release(1u64)
+            assert finish.acquire_timeout(1u64, std.time.seconds(5i64))
+            .Ok(7u64)
+        })?
+    }
+
+    fn rendezvous(point: SyncPoint, wait: bool) {
+        match point {
+            .Entered => signal_or_wait(entered, wait),
+            .Interrupt => signal_or_wait(interrupt, wait),
+            .Interrupted => signal_or_wait(interrupted, wait),
+            .Finish => signal_or_wait(finish, wait),
+        }
+    }
+}
+
+fn run_canceled_mutation(name: str) needs { LocalMutation, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            LocalMutation.rendezvous(.Interrupt, true)
+            token.cancel()
+            LocalMutation.rendezvous(.Interrupted, false)
+        }
+        let result = try LocalMutation.run(name)
+        std.tasks.Task.join_ok(move watcher)
+        assert result is .Ok(7u64)
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "WAL cancellation holds the PostgreSQL Head lock through the local mutation and rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let mgr = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move mgr)
+        let name = "orphan-${snapshotcommit.uuid()?}.duckdb"
+        provide { HoldLocalMutation(mgr) } {
+            scope {
+                let worker = fork { run_canceled_mutation(name) }
+                LocalMutation.rendezvous(.Entered, true)
+                LocalMutation.rendezvous(.Interrupt, false)
+                LocalMutation.rendezvous(.Interrupted, true)
+                let sql = "SELECT pg_try_advisory_xact_lock(5718348::integer, hashtext($1))"
+                let held = try ctrl.query_opt(sql, [qpg.param_text(name)])
+                LocalMutation.rendezvous(.Finish, false)
+                std.tasks.Task.join_ok(move worker)
+                let .Some(held) = held? else { fail model.backend_postgres("missing Head lock result") }
+                assert held.text(0u64)? == "f"
+                let .Some(released) = ctrl.query_opt(sql, [qpg.param_text(name)])? else {
+                    fail model.backend_postgres("missing Head lock result")
+                }
+                assert released.text(0u64)? == "t"
+            }
+        }
+        scope {
+            std.tasks.scope_token().cancel()
+            let before = try mgr.with_writable_wal(name, || -> Result<u64, model.DomainError> {
+                assert false
+                .Ok(0u64)
+            })
+            assert before is .Err(model.DomainError.Canceled)
+        }
+        assert mgr.with_writable_wal(name, || -> Result<u64, model.DomainError> { .Ok(9u64) })? == 9u64
     }
 }
 

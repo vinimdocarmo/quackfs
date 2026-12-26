@@ -45,6 +45,7 @@ enum {
     QFS_OP_OPEN = 7,
     QFS_OP_READ = 8,
     QFS_OP_WRITE = 9,
+    QFS_OP_FSYNC = 10,
 };
 
 enum {
@@ -366,24 +367,22 @@ static int enqueue_request(qfs_ctx *ctx, fuse_req_t req, uint64_t op, uint64_t i
     if (write_len > QFS_MAX_WRITE) {
         return -EINVAL;
     }
-    uint8_t *copy = NULL;
-    if (write_len > 0) {
-        copy = (uint8_t *)malloc(write_len);
-        if (copy == NULL) {
-            return -ENOMEM;
-        }
-        memcpy(copy, write_data, write_len);
-    }
-
     pthread_mutex_lock(&ctx->lock);
     if (ctx->stop || !ctx->accepting) {
         pthread_mutex_unlock(&ctx->lock);
-        free(copy);
         return -EAGAIN;
     }
     qfs_slot *s = NULL;
     for (int i = 0; i < ctx->capacity; i++) {
         if (ctx->slots[i].state == QFS_SLOT_FREE) {
+            uint8_t *copy = NULL;
+            if (write_len > 0) {
+                copy = (uint8_t *)malloc(write_len);
+                if (copy == NULL) {
+                    pthread_mutex_unlock(&ctx->lock);
+                    return -ENOMEM;
+                }
+            }
             s = &ctx->slots[i];
             s->state = QFS_SLOT_SETUP;
             s->req = req;
@@ -423,10 +422,12 @@ static int enqueue_request(qfs_ctx *ctx, fuse_req_t req, uint64_t op, uint64_t i
     if (s == NULL) {
         atomic_fetch_add_explicit(&ctx->rejected, 1u, memory_order_relaxed);
         pthread_mutex_unlock(&ctx->lock);
-        free(copy);
         return -EAGAIN;
     }
     pthread_mutex_unlock(&ctx->lock);
+    if (write_len > 0) {
+        memcpy(s->write_data, write_data, write_len);
+    }
 
     /* Register before publishing; the latch is atomic and the slot stays SETUP. */
     uint64_t gen = atomic_load_explicit(&s->intr_word, memory_order_acquire) >> 1;
@@ -452,7 +453,10 @@ static void* slot_id_ptr(qfs_ctx *ctx, qfs_slot *s) {
 
 static void op_init(void *userdata, struct fuse_conn_info *conn) {
     (void)userdata;
-    (void)conn;
+    /* Match bazil's write segmentation, which defines captured Candidate chunks. */
+    if (conn->max_write > 128u * 1024u) {
+        conn->max_write = 128u * 1024u;
+    }
 }
 
 static void op_destroy(void *userdata) {
@@ -639,10 +643,24 @@ static void op_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi
 }
 
 static void op_fsync(fuse_req_t req, fuse_ino_t ino, int datasync, struct fuse_file_info *fi) {
-    (void)ino;
     (void)datasync;
     (void)fi;
-    fuse_reply_err(req, 0);
+    qfs_ctx *ctx = (qfs_ctx *)fuse_req_userdata(req);
+    if (ctx == NULL) {
+        fuse_reply_err(req, EIO);
+        return;
+    }
+    char name[QFS_NAME_MAX];
+    size_t nlen = 0;
+    if (!inode_name_copy(ctx, (uint64_t)ino, name, &nlen)) {
+        fuse_reply_err(req, ENOENT);
+        return;
+    }
+    int rc = enqueue_request(ctx, req, QFS_OP_FSYNC, (uint64_t)ino, 0, 0, 0, 0, 0,
+                             name, nlen, NULL, 0, NULL);
+    if (rc != 0) {
+        fuse_reply_err(req, -rc);
+    }
 }
 
 static void op_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi,

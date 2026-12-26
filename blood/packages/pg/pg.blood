@@ -337,7 +337,6 @@ fn rows_from_result(move qr: pg.QueryResult) -> Vec<Row> fails { model.DomainErr
 /// transaction; every query executed through `tx` reuses this connection.
 pub linear struct Tx {
     priv lease: sql.pg.Lease,
-    priv committed: bool,
 }
 
 pub fn Tx.query_all(mut tx: Tx, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
@@ -408,17 +407,17 @@ fn Pool.begin(pool: Pool, sql_text: str) -> Tx needs { std.sys.Net, std.sys.Dns,
         pool.inner.discard(move lease)
         fail model.backend_postgres("transaction did not enter InTx state")
     }
-    Tx { lease: move lease, committed: false }
+    Tx { lease: move lease }
 }
 
 pub fn Pool.begin_write(pool: Pool) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
-    pool.begin("BEGIN")?
+    pool.begin("BEGIN ISOLATION LEVEL READ COMMITTED")?
 }
 
 /// Call from a defer on the owning request so a canceled scope cannot interrupt rollback.
 pub fn Pool.finish(pool: Pool, move tx: Tx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Tx { lease, committed } = move tx
-    if !committed && !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
+    let Tx { lease } = move tx
+    if !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
         let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
             .Ok(lease.conn.simple_query("ROLLBACK")?)
         } catch { e => .Err(move e) }
@@ -441,7 +440,6 @@ pub fn Tx.commit(mut tx: Tx) -> () needs { std.sys.Net, std.sys.Poll } fails { m
         }
         fail model.backend_postgres("failed to commit transaction")
     }
-    tx.committed = true
 }
 
 /// Run `body` inside one READ COMMITTED read-write transaction on one leased connection.

@@ -11,6 +11,8 @@ test "WAL file names" {
     assert is_wal_file("data.duckdb.wal")
     assert is_wal_file("duckdb.wal")
     assert is_wal_file("tmp.wal")
+    assert is_wal_file("é.duckdb.wal")
+    assert !is_wal_file("éééééé")
     assert !is_wal_file("data.wal")
     assert !is_wal_file(".wal")
     assert !is_wal_file("data.duckdb")
@@ -27,6 +29,7 @@ test "valid mount filename rules preserve leading spaces" {
     assert !is_valid_file_name(".hidden.duckdb")
     assert !is_valid_file_name(".wal")
     assert !is_valid_file_name("data.db")
+    assert !is_valid_file_name("éééé")
     assert !is_valid_file_name("data.duckdb.wal.extra")
     assert !is_valid_file_name("data.wal")
 }

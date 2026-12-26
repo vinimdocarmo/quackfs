@@ -12,7 +12,7 @@ Package {
         Dep { name: "objectstore", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "snapshotcommit", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "wal", caps: [.Fs] }
+        Dep { name: "wal", caps: [.Fs, .Scheduler] }
         Dep { name: "fsx", caps: [.Clock] }
     ]
 }
