@@ -27,7 +27,7 @@ env:
 
 jobs:
   blood-read-mount:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     services:
       postgres:
@@ -75,8 +75,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            postgresql-client fuse3 libfuse3-dev pkg-config \
-            clang-16 libclang-rt-16-dev unzip curl ca-certificates python3
+            ca-certificates curl gnupg postgresql-client fuse3 libfuse3-dev pkg-config unzip python3
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-16 main" | sudo tee /etc/apt/sources.list.d/llvm-16.list
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang-16 lld-16 libclang-rt-16-dev
           curl -fsSL -o /tmp/duckdb.zip \
             https://github.com/duckdb/duckdb/releases/download/v1.2.1/duckdb_cli-linux-amd64.zip
           sudo unzip -o /tmp/duckdb.zip -d /usr/local/bin
