@@ -1,0 +1,24 @@
+/// Pure tests for Backend DomainError -> errno mapping and attr conversion.
+namespace quackfs;
+
+test "DomainError maps to Go errno values and attr kinds" {
+    assert map_domain_error(model.DomainError.NotFound).code == fuse3.ENOENT
+    assert map_domain_error(model.read_only("x.duckdb", "v1")).code == fuse3.EROFS
+    assert map_domain_error(model.DomainError.Canceled).code == fuse3.EINTR
+    assert map_domain_error(model.backend_postgres("x")).code == fuse3.EIO
+    assert map_domain_error(model.DomainError.Invalid { detail: "x" }).code == fuse3.EIO
+    let dir: fuse3.AttrInfo = attr_info(fsx.Attr {
+        kind: fsx.NodeKind.Dir,
+        mode: fsx.ROOT_MODE,
+        size: 0u64,
+        atime: std.time.Timestamp { ns: 1i64 },
+        mtime: std.time.Timestamp { ns: 2i64 },
+        ctime: std.time.Timestamp { ns: 3i64 },
+        valid_ns: fsx.ROOT_VALID_NS,
+        nlink: 1u64,
+    })
+    assert dir.kind == 0u64
+    assert dir.mode == 0o755u64
+    assert dir.valid_ns == 1_000_000_000u64
+    assert dir.atime_ns == 1i64
+}

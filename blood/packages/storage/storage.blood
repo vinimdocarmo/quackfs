@@ -1,0 +1,340 @@
+/// Storage Manager and per-Database-File coordinators (read-mount slice).
+namespace storage;
+
+pub struct Coordinator {
+    priv gate: std.sync.Semaphore,
+}
+
+pub fn Coordinator.new() -> Coordinator {
+    Coordinator { gate: std.sync.Semaphore.new(1u64) }
+}
+
+pub struct Manager {
+    priv pool: qpg.Pool,
+    priv coordinators: std.sync.Shared<std.sync.Mutex<std.Map<str, Coordinator>>>,
+}
+
+pub fn Manager.new(move pool: qpg.Pool) -> Manager {
+    let map: std.Map<str, Coordinator> = std.Map.new<str, Coordinator>()
+    Manager {
+        pool: move pool,
+        coordinators: std.sync.Shared.new_mutex<std.Map<str, Coordinator>>(move map),
+    }
+}
+
+pub fn Manager.close(move mgr: Manager) needs { std.sys.Net, std.sys.Poll } {
+    let Manager { pool, coordinators } = move mgr
+    std.sync.Shared.release_mutex<std.Map<str, Coordinator>>(move coordinators)
+    qpg.Pool.close(move pool)
+}
+
+priv fn Manager.try_acquire_file(mgr: Manager, filename: str) -> bool {
+    std.sync.Shared.with_mutex<std.Map<str, Coordinator>, bool>(mgr.coordinators, |mut map: std.Map<str, Coordinator>| -> bool {
+        match map.get_view_str(filename) {
+            Option.Some(coord) => coord.gate.try_acquire_one(),
+            Option.None => {
+                map.insert_str_view(filename, Coordinator.new())
+                match map.get_view_str(filename) {
+                    Option.Some(coord) => coord.gate.try_acquire_one(),
+                    Option.None => false,
+                }
+            }
+        }
+    })
+}
+
+priv fn Manager.release_file(mgr: Manager, filename: str) {
+    std.sync.Shared.with_mutex<std.Map<str, Coordinator>, ()>(mgr.coordinators, |mut map: std.Map<str, Coordinator>| {
+        match map.get_view_str(filename) {
+            Option.Some(coord) => coord.gate.release(1u64),
+            Option.None => (),
+        }
+    })
+}
+
+/// Acquire the exclusive per-file gate with bounded cancellation-aware backoff.
+priv fn Manager.acquire_file(mgr: Manager, filename: str) -> () needs { std.tasks.Tasks } fails { model.DomainError } {
+    loop (delay_ns: u64 = 1_000_000u64) {
+        if std.tasks.scope_cancelled() {
+            fail model.DomainError.Canceled
+        }
+        if mgr.try_acquire_file(filename) {
+            return
+        }
+        let slept: Result<(), std.tasks.Cancelled> = try {
+            .Ok(std.tasks.sleep(std.time.nanos(delay_ns))?)
+        } catch { e => .Err(move e) }
+        match move slept {
+            Result.Ok(()) => (),
+            Result.Err(_) => fail model.DomainError.Canceled,
+        }
+        let next: u64 = if delay_ns >= 10_000_000u64 { 10_000_000u64 } else { delay_ns * 2u64 }
+        continue(next)
+    }
+}
+
+priv fn error_detail(e: model.DomainError) -> str {
+    model.DomainError.message(e)
+}
+
+pub struct HeadInfo {
+    pub layer_id: u64,
+    pub tag: str,
+}
+
+priv fn resolve_head(mut tx: qpg.Tx, database_file_id: u64) -> HeadInfo needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let head_res: Result<metadata.HeadVersionTag, model.DomainError> = try {
+        .Ok(metadata.get_head_version_tag(mut tx, database_file_id)?)
+    } catch { e => .Err(move e) }
+    let head: metadata.HeadVersionTag = match move head_res {
+        Result.Ok(h) => move h,
+        Result.Err(e) => {
+            if e is model.DomainError.NotFound {
+                return HeadInfo { layer_id: 0u64, tag: "".clone() }
+            }
+            if e is model.DomainError.Canceled {
+                fail model.DomainError.Canceled
+            }
+            fail model.backend_postgres("failed to check Head Version Tag: ${error_detail(e)}")
+        }
+    }
+    let layer_res: Result<u64, model.DomainError> = try {
+        .Ok(metadata.get_snapshot_layer_id_by_database_file_and_version_tag_id(mut tx, database_file_id, head.version_tag_id)?)
+    } catch { e => .Err(move e) }
+    match move layer_res {
+        Result.Ok(layer) => HeadInfo { layer_id: layer, tag: head.tag.clone() },
+        Result.Err(e) => {
+            if e is model.DomainError.Canceled {
+                fail model.DomainError.Canceled
+            }
+            fail model.backend_postgres("failed to fetch Snapshot Layer for Head Version Tag: ${error_detail(e)}")
+        }
+    }
+}
+
+priv fn wrap_object_error(e: model.DomainError) -> model.DomainError {
+    if e is model.DomainError.Canceled {
+        return model.DomainError.Canceled
+    }
+    model.backend_object_store("error retrieving data from object store: ${error_detail(e)}")
+}
+
+priv fn get_chunk_data(mut tx: qpg.Tx, chunk: model.Chunk) -> Vec<u8> needs { objectstore.ObjectStore, std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let object_key: str = match try metadata.get_object_key(mut tx, chunk.snapshot_layer_id) {
+        Result.Ok(k) => k,
+        Result.Err(e) => {
+            if e is model.DomainError.Canceled {
+                fail model.DomainError.Canceled
+            }
+            fail model.backend_postgres("error retrieving object key: ${error_detail(e)}")
+        }
+    }
+    if object_key.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    if chunk.snapshot_layer_range[1] <= chunk.snapshot_layer_range[0] {
+        return Vec.new<u8>()
+    }
+    let snapshot_layer_size: u64 = chunk.snapshot_layer_range[1] - chunk.snapshot_layer_range[0]
+    let data_range: [u64; 2] = [chunk.snapshot_layer_range[0], chunk.snapshot_layer_range[1] - 1u64]
+    let data_res: Result<Vec<u8>, model.DomainError> = try {
+        .Ok(objectstore.ObjectStore.get_object(object_key, data_range)?)
+    } catch { e => .Err(move e) }
+    let data: Vec<u8> = match move data_res {
+        Result.Ok(d) => move d,
+        Result.Err(e) => fail wrap_object_error(e),
+    }
+    if data.len() != snapshot_layer_size {
+        fail model.backend_object_store("received incorrect number of bytes from object store: got ${data.len()}, expected ${snapshot_layer_size}")
+    }
+    data
+}
+
+fn read_file_in_tx(mut tx: qpg.Tx, filename: str, offset: u64, size: u64) -> Vec<u8> needs {
+    objectstore.ObjectStore,
+    std.sys.Net,
+    std.sys.Poll,
+} fails { model.DomainError } {
+    let database_file_id: u64 = match try metadata.get_database_file_id_by_name(mut tx, filename) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            if e is model.DomainError.NotFound {
+                fail model.DomainError.NotFound
+            }
+            if e is model.DomainError.Canceled {
+                fail model.DomainError.Canceled
+            }
+            fail model.backend_postgres("failed to get file ID: ${error_detail(e)}")
+        }
+    }
+    let head: HeadInfo = resolve_head(mut tx, database_file_id)?
+    if size == 0u64 || offset >= 9_223_372_036_854_775_807u64 {
+        return Vec.new<u8>()
+    }
+    let max_size: u64 = 9_223_372_036_854_775_807u64 - offset
+    let clamped_size: u64 = if size > max_size { max_size } else { size }
+    let offset_range: [u64; 2] = [offset, offset + clamped_size]
+    let chunks: Vec<model.Chunk> = metadata.visible_chunks(mut tx, database_file_id, head.layer_id, offset_range)?
+    let max_end: u64 = 0u64
+    for c in chunks {
+        if c.database_file_range[1] > max_end {
+            max_end = c.database_file_range[1]
+        }
+    }
+    let buf_len: u64 = if max_end > offset {
+        let avail: u64 = max_end - offset
+        if clamped_size < avail { clamped_size } else { avail }
+    } else {
+        0u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(buf_len)
+    for c in chunks {
+        let lo: u64 = if c.database_file_range[0] > offset { c.database_file_range[0] } else { offset }
+        let end: u64 = offset + clamped_size
+        let hi: u64 = if c.database_file_range[1] < end { c.database_file_range[1] } else { end }
+        if hi <= lo {
+            continue
+        }
+        let snapshot_layer_start: u64 = c.snapshot_layer_range[0] + lo - c.database_file_range[0]
+        let chunk = model.Chunk {
+            snapshot_layer_id: c.snapshot_layer_id,
+            committed: c.committed,
+            snapshot_layer_range: [snapshot_layer_start, snapshot_layer_start + hi - lo],
+            database_file_range: [lo, hi],
+            gap: c.gap,
+        }
+        let data: Vec<u8> = match try get_chunk_data(mut tx, chunk) {
+            Result.Ok(d) => d,
+            Result.Err(e) => {
+                if e is model.DomainError.Canceled {
+                    fail model.DomainError.Canceled
+                }
+                fail model.backend_postgres("failed to get chunk data: ${error_detail(e)}")
+            }
+        }
+        let dest: u64 = lo - offset
+        let copy_len: u64 = if data.len() < hi - lo { data.len() } else { hi - lo }
+        buf.copy_from_slice(dest, data, 0u64, copy_len)
+    }
+    buf.into_vec()
+}
+
+/// Read up to `size` bytes at `offset` from the Head Snapshot or latest committed Snapshot.
+pub fn Manager.read_file(
+    mgr: Manager,
+    filename: str,
+    offset: u64,
+    size: u64,
+) -> Vec<u8> needs {
+    objectstore.ObjectStore,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { model.DomainError } {
+    mgr.acquire_file(filename)?
+    defer mgr.release_file(filename)
+    qpg.Pool.read_tx<Vec<u8>>(mgr.pool, |mut tx: qpg.Tx| -> Result<Vec<u8>, model.DomainError> {
+        try {
+            .Ok(read_file_in_tx(mut tx, filename, offset, size)?)
+        } catch { e => Result.Err(move e) }
+    })?
+}
+
+fn size_of_in_tx(mut tx: qpg.Tx, filename: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let database_file_id: u64 = match try metadata.get_database_file_id_by_name(mut tx, filename) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            if e is model.DomainError.NotFound { fail model.DomainError.NotFound }
+            if e is model.DomainError.Canceled { fail model.DomainError.Canceled }
+            fail model.backend_postgres("failed to get file ID: ${error_detail(e)}")
+        }
+    }
+    let head: HeadInfo = resolve_head(mut tx, database_file_id)?
+    metadata.calc_size_of(mut tx, database_file_id, head.layer_id)?
+}
+
+/// Size of the logical Database File from committed chunks (pinned to the Head if set).
+pub fn Manager.size_of(
+    mgr: Manager,
+    filename: str,
+) -> u64 needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { model.DomainError } {
+    mgr.acquire_file(filename)?
+    defer mgr.release_file(filename)
+    qpg.Pool.read_tx<u64>(mgr.pool, |mut tx: qpg.Tx| -> Result<u64, model.DomainError> {
+        try {
+            .Ok(size_of_in_tx(mut tx, filename)?)
+        } catch { e => Result.Err(move e) }
+    })?
+}
+
+/// List all Database Files in database order.
+pub fn Manager.get_all_database_files(mgr: Manager) -> Vec<metadata.DatabaseFile> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { model.DomainError } {
+    qpg.Pool.read_tx<Vec<metadata.DatabaseFile>>(mgr.pool, |mut tx: qpg.Tx| -> Result<Vec<metadata.DatabaseFile>, model.DomainError> {
+        try {
+            .Ok(metadata.get_all_database_files(mut tx)?)
+        } catch { e => Result.Err(move e) }
+    })?
+}
+
+fn check_write_in_tx(mut tx: qpg.Tx, filename: str) -> HeadInfo needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let database_file_id: u64 = match try metadata.get_database_file_id_by_name(mut tx, filename) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            if e is model.DomainError.Canceled { fail model.DomainError.Canceled }
+            fail model.backend_postgres("failed to get file ID: ${error_detail(e)}")
+        }
+    }
+    resolve_head(mut tx, database_file_id)?
+}
+
+/// Read-mount write guard: Head-pinned files reject writes with ReadOnly (EROFS).
+/// Writes to unpinned Database Files are deferred to write-and-checkpoint.
+pub fn Manager.write_file(mgr: Manager, filename: str, data: [u8], offset: u64) -> () needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { model.DomainError } {
+    let _ = data
+    let _ = offset
+    mgr.acquire_file(filename)?
+    defer mgr.release_file(filename)
+    let head: HeadInfo = qpg.Pool.read_tx<HeadInfo>(mgr.pool, |mut tx: qpg.Tx| -> Result<HeadInfo, model.DomainError> {
+        try {
+            .Ok(check_write_in_tx(mut tx, filename)?)
+        } catch { e => Result.Err(move e) }
+    })?
+    if head.layer_id != 0u64 {
+        fail model.read_only(filename, head.tag)
+    }
+    fail model.DomainError.Invalid { detail: "writes to unpinned Database Files are deferred to write-and-checkpoint".clone() }
+}
+
+/// Database File creation is deferred to write-and-checkpoint.
+pub fn Manager.insert_database_file(mgr: Manager, name: str) -> u64 needs { std.tasks.Tasks } fails { model.DomainError } {
+    let _ = mgr
+    let _ = name
+    fail model.DomainError.Invalid { detail: "creating Database Files is deferred to write-and-checkpoint".clone() }
+}

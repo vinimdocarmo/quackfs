@@ -1,0 +1,2 @@
+/// Reusable test doubles and fault layers.
+namespace testkit;

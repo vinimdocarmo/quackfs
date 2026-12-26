@@ -1,0 +1,18 @@
+/// Non-FFI composition: env/config parsing, mount runtime, and live layers.
+Package {
+    name: "wiring"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "qpg", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "metadata", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "objectstore", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "snapshotcommit", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "wal", caps: [.Fs] }
+        Dep { name: "fsx", caps: [.Clock] }
+    ]
+}

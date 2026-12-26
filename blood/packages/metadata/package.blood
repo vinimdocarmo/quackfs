@@ -1,0 +1,10 @@
+/// Metadata models and literal SQL query functions over transaction-bound handles.
+Package {
+    name: "metadata"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "qpg", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

@@ -1,0 +1,112 @@
+/// Live LocalStack integration tests for the S3 client (tagged integration).
+namespace s3;
+
+fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(v) => v,
+        Option.None => default.clone(),
+    }
+}
+
+fn live_config() -> Config needs { std.sys.Env } {
+    Config {
+        endpoint: env_or("AWS_ENDPOINT_URL", "http://localhost:4566"),
+        region_name: env_or("AWS_REGION", "us-east-1"),
+        bucket_name: env_or("S3_BUCKET_NAME", "quackfs-bucket-test"),
+        access_key: env_or("AWS_ACCESS_KEY_ID", "test"),
+        secret_key: env_or("AWS_SECRET_ACCESS_KEY", "test"),
+        session_token: env_or("AWS_SESSION_TOKEN", "test"),
+        max_attempts: 3u64,
+        retry_quota: 500u64,
+        max_backoff_ms: 100u64,
+    }
+}
+
+@tag("integration")
+@timeout(ms: 60000)
+test "LocalStack PUT, idempotent no-clobber, HEAD, inclusive/one-byte GET ranges, missing-key XML, and >8MiB window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg: Config = live_config()
+        let reac_cfg: http.ClientReactorConfig = match Config.reactor_config(cfg) {
+            Result.Ok(c) => c,
+            Result.Err(e) => {
+                let _ = e
+                assert false
+                http.ClientReactorConfig.default()
+            }
+        }
+        provide { http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty } {
+            let made: Result<Client, Error> = try { Result.Ok(Client.new(cfg)?) } catch { e => Result.Err(move e) }
+            let client: Client = match move made {
+                Result.Ok(c) => c,
+                Result.Err(e) => {
+                    let _ = e
+                    assert false
+                    return
+                }
+            }
+            defer Client.close(move client)
+
+            let stamp: str = std.text.show(std.sys.Clock.now())
+            let prefix: str = "blood-s3-it-${stamp}"
+            let small_key: str = "${prefix}/small"
+            let small: Vec<u8> = std.bytes.of_str("0123456789abcdef")
+
+            Client.put_object(client, small_key, small.view_of())?
+            // Re-upload the same immutable bytes: 412/HEAD reconcile must succeed.
+            Client.put_object(client, small_key, small.view_of())?
+            Client.head_object(client, small_key)?
+
+            let got0: Vec<u8> = Client.get_object(client, small_key, [0u64, 0u64])?
+            assert got0 == std.bytes.of_str("0")
+            let got15: Vec<u8> = Client.get_object(client, small_key, [15u64, 15u64])?
+            assert got15 == std.bytes.of_str("f")
+            let got_mid: Vec<u8> = Client.get_object(client, small_key, [4u64, 9u64])?
+            assert got_mid == std.bytes.of_str("456789")
+
+            let reversed: Result<Vec<u8>, Error> = try {
+                Result.Ok(Client.get_object(client, small_key, [2u64, 1u64])?)
+            } catch { e => Result.Err(move e) }
+            match move reversed {
+                Result.Err(e) => match e.kind {
+                    Kind.InvalidRange { detail } => assert detail == "invalid data range: [2 1]",
+                    _ => assert false,
+                },
+                Result.Ok(_) => assert false,
+            }
+
+            let missing_key: str = "${prefix}/missing"
+            let missing: Result<Vec<u8>, Error> = try {
+                Result.Ok(Client.get_object(client, missing_key, [0u64, 0u64])?)
+            } catch { e => Result.Err(move e) }
+            match move missing {
+                Result.Err(e) => {
+                    assert Error.status(e) is Option.Some(404u16)
+                    assert Error.code(e) == "NoSuchKey"
+                    assert Error.message(e).contains("error retrieving data from S3")
+                }
+                Result.Ok(_) => assert false,
+            }
+            let missing_head: Result<(), Error> = try { Result.Ok(Client.head_object(client, missing_key)?) } catch { e => Result.Err(move e) }
+            match move missing_head {
+                Result.Err(e) => assert Error.status(e) is Option.Some(404u16),
+                Result.Ok(()) => assert false,
+            }
+
+            // >8 MiB object window: a >8 MiB response window must override the 8 MiB default cap.
+            let big_len: u64 = 9u64 * 1024u64 * 1024u64
+            let big: Vec<u8> = Vec.filled<u8>(big_len, 0x5au8)
+            let big_key: str = "${prefix}/big"
+            Client.put_object(client, big_key, big.view_of())?
+            let window_len: u64 = 8u64 * 1024u64 * 1024u64 + 64u64
+            let window: Vec<u8> = Client.get_object(client, big_key, [0u64, window_len - 1u64])?
+            assert window.len() == window_len
+            assert window[0u64] == 0x5au8
+            assert window[window_len - 1u64] == 0x5au8
+            let tail: Vec<u8> = Client.get_object(client, big_key, [big_len - 4u64, big_len - 1u64])?
+            assert tail.len() == 4u64
+            assert tail[0u64] == 0x5au8
+            assert tail[3u64] == 0x5au8
+        }
+    }
+}

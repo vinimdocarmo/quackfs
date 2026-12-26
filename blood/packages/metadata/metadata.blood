@@ -1,0 +1,224 @@
+/// Metadata models and hand-ported literal SQL query functions.
+///
+/// Every query runs through the explicit transaction-bound qpg.Tx handle. SQL text mirrors
+/// the in-scope `db/queries/*.sql` statements verbatim, with `sqlc.arg(...)` replaced by
+/// positional `$N` parameters.
+namespace metadata;
+
+pub struct DatabaseFile {
+    pub id: u64,
+    pub name: str,
+}
+
+pub struct HeadVersionTag {
+    pub version_tag_id: u64,
+    pub tag: str,
+}
+
+pub const SQL_GET_DATABASE_FILE_ID_BY_NAME: str = """
+-- name: GetDatabaseFileIDByName :one
+SELECT id FROM database_files WHERE name = $1
+"""
+
+pub const SQL_GET_ALL_DATABASE_FILES: str = """
+-- name: GetAllDatabaseFiles :many
+SELECT id, name FROM database_files
+"""
+
+pub const SQL_GET_HEAD_VERSION_TAG: str = """
+-- name: GetHeadVersionTag :one
+SELECT v.id as version_tag_id, v.tag as tag
+FROM heads h
+JOIN version_tags v ON h.version_tag_id = v.id
+WHERE h.database_file_id = $1
+"""
+
+pub const SQL_GET_SNAPSHOT_LAYER_ID: str = """
+-- name: GetSnapshotLayerIDByDatabaseFileAndVersionTagID :one
+SELECT
+    snapshot_layers.id
+FROM
+    snapshot_layers
+INNER JOIN
+    layer_references ON layer_references.snapshot_layer_id = snapshot_layers.id
+WHERE
+    layer_references.database_file_id = $1 AND snapshot_layers.version_tag_id = $2
+"""
+
+pub const SQL_CALC_DATABASE_FILE_SIZE: str = """
+-- name: CalcDatabaseFileSize :one
+SELECT
+    UPPER(c.database_file_range)::BIGINT as database_file_size
+FROM
+    chunks c
+INNER JOIN
+    layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id
+WHERE
+    -- if upToSnapshotLayerID is 0, then we don't filter by Snapshot Layer ID
+    ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND
+    lr.database_file_id = $2 AND
+    NOT isempty(c.database_file_range)
+ORDER BY
+    UPPER(c.database_file_range) DESC
+LIMIT 1
+"""
+
+pub const SQL_GET_COMMITTED_CHUNKS_IN_RANGE: str = """
+-- name: GetCommittedChunksInRange :many
+SELECT
+    c.snapshot_layer_id,
+    c.snapshot_layer_range,
+    c.database_file_range
+FROM
+    chunks c
+INNER JOIN
+    layer_references lr ON c.snapshot_layer_id = lr.snapshot_layer_id
+WHERE
+    -- if upToSnapshotLayerID is 0, then we don't filter by Snapshot Layer ID
+    ($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND
+    lr.database_file_id = $2 AND c.database_file_range && $3::INT8RANGE
+ORDER BY
+    c.snapshot_layer_id ASC, c.id ASC
+"""
+
+pub const SQL_GET_OBJECT_KEY: str = """
+-- name: GetObjectKey :one
+SELECT
+    object_key
+FROM
+    snapshot_layers
+WHERE
+    id = $1
+"""
+
+pub const SQL_INSERT_DATABASE_FILE: str = """
+-- name: InsertDatabaseFile :one
+INSERT INTO database_files (name) VALUES ($1) RETURNING id
+"""
+
+/// Format a half-open range in the PostgreSQL int8range text form used by the queries.
+pub fn format_int8range(lo: u64, hi: u64) -> str {
+    let out: str = "["
+    out.push_u64(lo)
+    out.push(",")
+    out.push_u64(hi)
+    out.push(")")
+    out
+}
+
+pub fn get_database_file_id_by_name(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let row = match tx.query_opt(SQL_GET_DATABASE_FILE_ID_BY_NAME, [qpg.param_text(name)])? {
+        Option.Some(r) => r,
+        Option.None => fail model.DomainError.NotFound,
+    }
+    row.u64(0u64)?
+}
+
+pub fn get_all_database_files(mut tx: qpg.Tx) -> Vec<DatabaseFile> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let rows: Vec<qpg.Row> = tx.query_all(SQL_GET_ALL_DATABASE_FILES, [])?
+    let out: Vec<DatabaseFile> = Vec.with_capacity<DatabaseFile>(rows.len())
+    for row in rows {
+        out.push(DatabaseFile { id: row.u64(0u64)?, name: row.text(1u64)? })
+    }
+    out
+}
+
+pub fn get_head_version_tag(mut tx: qpg.Tx, database_file_id: u64) -> HeadVersionTag needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let row = match tx.query_opt(SQL_GET_HEAD_VERSION_TAG, [qpg.param_int(database_file_id.to_i64())])? {
+        Option.Some(r) => r,
+        Option.None => fail model.DomainError.NotFound,
+    }
+    HeadVersionTag {
+        version_tag_id: row.u64(0u64)?,
+        tag: row.text(1u64)?,
+    }
+}
+
+pub fn get_snapshot_layer_id_by_database_file_and_version_tag_id(
+    mut tx: qpg.Tx,
+    database_file_id: u64,
+    version_tag_id: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let row = match tx.query_opt(
+        SQL_GET_SNAPSHOT_LAYER_ID,
+        [qpg.param_int(database_file_id.to_i64()), qpg.param_int(version_tag_id.to_i64())],
+    )? {
+        Option.Some(r) => r,
+        Option.None => fail model.DomainError.NotFound,
+    }
+    row.u64(0u64)?
+}
+
+pub fn calc_size_of(mut tx: qpg.Tx, database_file_id: u64, up_to_snapshot_layer_id: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let row = tx.query_opt(
+        SQL_CALC_DATABASE_FILE_SIZE,
+        [
+            qpg.param_int(up_to_snapshot_layer_id.to_i64()),
+            qpg.param_int(database_file_id.to_i64()),
+        ],
+    )?
+    match row {
+        Option.None => 0u64,
+        Option.Some(r) => r.u64(0u64)?,
+    }
+}
+
+pub fn visible_chunks(
+    mut tx: qpg.Tx,
+    database_file_id: u64,
+    up_to_snapshot_layer_id: u64,
+    offset_range: [u64; 2],
+) -> Vec<model.Chunk> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let range_text: str = format_int8range(offset_range[0], offset_range[1])
+    let rows_res: Result<Vec<qpg.Row>, model.DomainError> = try {
+        .Ok(tx.query_all(
+            SQL_GET_COMMITTED_CHUNKS_IN_RANGE,
+            [
+                qpg.param_int(up_to_snapshot_layer_id.to_i64()),
+                qpg.param_int(database_file_id.to_i64()),
+                qpg.param_text(range_text),
+            ],
+        )?)
+    } catch { e => .Err(move e) }
+    let rows: Vec<qpg.Row> = match move rows_res {
+        Result.Ok(r) => move r,
+        Result.Err(e) => {
+            if e is model.DomainError.Canceled {
+                fail model.DomainError.Canceled
+            }
+            fail model.backend_postgres("failed to query Snapshot Layer chunks for read: ${model.DomainError.message(e)}")
+        }
+    }
+    let out: Vec<model.Chunk> = Vec.with_capacity<model.Chunk>(rows.len())
+    for row in rows {
+        let snapshot_layer_id: u64 = row.u64(0u64)?
+        let snapshot_range_text: str = row.text(1u64)?
+        let database_range_text: str = row.text(2u64)?
+        let snapshot_range: [u64; 2] = model.parse_int8range(snapshot_range_text)?
+        let database_range: [u64; 2] = model.parse_int8range(database_range_text)?
+        out.push(model.Chunk {
+            snapshot_layer_id,
+            committed: true,
+            snapshot_layer_range: snapshot_range,
+            database_file_range: database_range,
+            gap: false,
+        })
+    }
+    out
+}
+
+pub fn get_object_key(mut tx: qpg.Tx, snapshot_layer_id: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let row = tx.query_opt(SQL_GET_OBJECT_KEY, [qpg.param_int(snapshot_layer_id.to_i64())])?
+    match row {
+        Option.None => "",
+        Option.Some(r) => r.text(0u64)?,
+    }
+}
+
+pub fn insert_database_file(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let row = match tx.query_opt(SQL_INSERT_DATABASE_FILE, [qpg.param_text(name)])? {
+        Option.Some(r) => r,
+        Option.None => fail model.backend_postgres("insert database_file returned no row"),
+    }
+    row.u64(0u64)?
+}

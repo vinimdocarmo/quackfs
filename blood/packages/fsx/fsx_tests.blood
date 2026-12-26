@@ -1,0 +1,177 @@
+/// Protocol-neutral fsx node semantics tests with a fake FileStore.
+namespace fsx;
+
+priv fn find_file(files: Vec<(str, Vec<u8>)>, name: str) -> Option<Vec<u8>> {
+    for i in 0u64..files.len() {
+        if files[i].0 == name {
+            return Option.Some(files[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn is_pinned(pinned: Vec<str>, name: str) -> bool {
+    for n in pinned {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+priv layer FakeFiles(files: Vec<(str, Vec<u8>)>, pinned: Vec<str>): FileStore {
+    fn size_of(filename: str) -> u64 fails { model.DomainError } {
+        match find_file(files, filename) {
+            Option.Some(data) => data.len(),
+            Option.None => fail model.DomainError.NotFound,
+        }
+    }
+
+    fn insert_database_file(name: str) -> u64 fails { model.DomainError } {
+        let _ = name
+        fail model.DomainError.Invalid { detail: "fake create unsupported".clone() }
+    }
+
+    fn get_all_database_files() -> Vec<FileRef> fails { model.DomainError } {
+        let out: Vec<FileRef> = Vec.with_capacity<FileRef>(files.len())
+        for i in 0u64..files.len() {
+            out.push(FileRef { id: i + 1u64, name: files[i].0.clone() })
+        }
+        out
+    }
+
+    fn read_file(filename: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError } {
+        let data: Vec<u8> = match find_file(files, filename) {
+            Option.Some(d) => move d,
+            Option.None => fail model.DomainError.NotFound,
+        }
+        if offset >= data.len() || size == 0u64 {
+            return Vec.new<u8>()
+        }
+        let avail: u64 = data.len() - offset
+        let n: u64 = if size < avail { size } else { avail }
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        out.push_bytes(data[offset..offset + n])
+        out
+    }
+
+    fn write_file(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError } {
+        let _ = data
+        let _ = offset
+        if is_pinned(pinned, filename) {
+            fail model.read_only(filename, "v1".clone())
+        }
+        match find_file(files, filename) {
+            Option.Some(_) => (),
+            Option.None => fail model.DomainError.NotFound,
+        }
+    }
+}
+
+fn files() -> Vec<(str, Vec<u8>)> {
+    [
+        ("data.duckdb".clone(), std.bytes.of_str("abcdef")),
+        ("tmp.wal".clone(), std.bytes.of_str("wal")),
+        ("duckdb".clone(), Vec.new<u8>()),
+    ]
+}
+
+fn pinned() -> Vec<str> {
+    ["data.duckdb".clone()]
+}
+
+test "root attributes and lookup contract" {
+    provide { std.sys.Clock.Test, FakeFiles(files(), pinned()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        let fs: Fs = Fs.new()
+        defer Fs.close(move fs)
+        let root: Attr = fs.root_attr()
+        assert root.kind is NodeKind.Dir
+        assert root.mode == 0o755u64
+        assert root.size == 0u64
+        assert root.valid_ns == 1_000_000_000u64
+        assert root.atime.ns == 2_000_000_000i64
+
+        let lk_res: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, "data.duckdb")?) } catch { e => Result.Err(move e) }
+        let lk: LookupResult = match move lk_res {
+            Result.Ok(r) => r,
+            Result.Err(_) => { assert false; LookupResult { kind: NodeKind.DbFile, attr: root, entry_timeout_ns: 0u64 } }
+        }
+        assert lk.kind is NodeKind.DbFile
+        assert lk.entry_timeout_ns == 60_000_000_000u64
+        assert lk.attr.mode == 0o644u64
+        assert lk.attr.size == 6u64
+        assert lk.attr.valid_ns == 0u64
+        assert lk.attr.mtime.ns == 2_000_000_000i64
+
+        // invalid names, hidden names, and WAL names are hidden in the read slice
+        let bad1: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, "bad.txt")?) } catch { e => Result.Err(move e) }
+        assert bad1 is Result.Err
+        let bad2: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, ".hidden.duckdb")?) } catch { e => Result.Err(move e) }
+        assert bad2 is Result.Err
+        let bad3: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, "tmp.wal")?) } catch { e => Result.Err(move e) }
+        assert bad3 is Result.Err
+    }
+}
+
+test "read, attr, setattr no-op, and read_dir filtering" {
+    provide { std.sys.Clock.Fixed, FakeFiles(files(), pinned()) } {
+        let fs: Fs = Fs.new()
+        defer Fs.close(move fs)
+        let lk_res: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, "data.duckdb")?) } catch { e => Result.Err(move e) }
+        let _lk: LookupResult = match move lk_res {
+            Result.Ok(r) => r,
+            Result.Err(_) => { assert false; LookupResult { kind: NodeKind.DbFile, attr: fs.root_attr(), entry_timeout_ns: 0u64 } }
+        }
+        let data: Vec<u8> = Fs.read(fs, "data.duckdb", 1u64, 4u64)?
+        assert data == std.bytes.of_str("bcde")
+        let empty: Vec<u8> = Fs.read(fs, "data.duckdb", 99u64, 4u64)?
+        assert empty.len() == 0u64
+
+        let attr: Attr = Fs.attr(fs, "data.duckdb")?
+        assert attr.mode == 0o644u64 && attr.size == 6u64
+        let after: Attr = Fs.setattr(fs, "data.duckdb")?
+        assert after.size == 6u64 && after.ctime.ns == attr.ctime.ns && after.mtime.ns == attr.mtime.ns
+
+        let entries: Vec<DirEntry> = Fs.read_dir(fs)?
+        assert entries.len() == 2u64
+        assert entries[0u64].name == "data.duckdb"
+        assert entries[1u64].name == "duckdb"
+    }
+}
+
+test "Head-pinned write is ReadOnly and unpinned write updates modified time only" {
+    provide { std.sys.Clock.Test, FakeFiles(files(), pinned()) } {
+        let fs: Fs = Fs.new()
+        defer Fs.close(move fs)
+        let lk1_res: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, "data.duckdb")?) } catch { e => Result.Err(move e) }
+        let _lk1: LookupResult = match move lk1_res {
+            Result.Ok(r) => r,
+            Result.Err(_) => { assert false; LookupResult { kind: NodeKind.DbFile, attr: fs.root_attr(), entry_timeout_ns: 0u64 } }
+        }
+        let ro: Result<u64, model.DomainError> = try { Result.Ok(Fs.write(fs, "data.duckdb", b"xx", 0u64)?) } catch { e => Result.Err(move e) }
+        match move ro {
+            Result.Err(e) => assert e is model.DomainError.ReadOnly,
+            Result.Ok(_) => assert false,
+        }
+
+        // tmp.wal is rejected at lookup in this slice; use a second fake file for unpinned writes
+    }
+    provide { std.sys.Clock.Test, FakeFiles([("open.duckdb".clone(), std.bytes.of_str("wxyz"))], []) } {
+        let fs: Fs = Fs.new()
+        defer Fs.close(move fs)
+        std.sys.Clock.Test.advance(std.time.seconds(3i64))
+        let lk2_res: Result<LookupResult, model.DomainError> = try { Result.Ok(Fs.lookup(fs, "open.duckdb")?) } catch { e => Result.Err(move e) }
+        let _lk: LookupResult = match move lk2_res {
+            Result.Ok(r) => r,
+            Result.Err(_) => { assert false; LookupResult { kind: NodeKind.DbFile, attr: fs.root_attr(), entry_timeout_ns: 0u64 } }
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(5i64))
+        let n: u64 = Fs.write(fs, "open.duckdb", b"zz", 0u64)?
+        assert n == 2u64
+        let attr: Attr = Fs.attr(fs, "open.duckdb")?
+        assert attr.mtime.ns == 8_000_000_000i64
+        assert attr.ctime.ns == 3_000_000_000i64
+        assert attr.atime.ns == 3_000_000_000i64
+    }
+}

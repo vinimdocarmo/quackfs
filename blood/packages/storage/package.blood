@@ -1,0 +1,14 @@
+/// Storage Manager and per-Database-File coordinators.
+Package {
+    name: "storage"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "qpg", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "metadata", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "snapshotcommit", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "objectstore", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,67 @@
+{
+  "duckdb_version": "1.2.1",
+  "checked_in_files": [
+    {
+      "path": "README.md",
+      "sha256": "8bc4d83edec05bdb359251a6483032890e0ee46592c49fd58a21b9f950f187d3",
+      "size": 680
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/11111111-1111-1111-1111-111111111111",
+      "sha256": "f8c511e247f4fd1facfa79696d1989df8df0070fc73174bfc6ace986d4a545b8",
+      "size": 20
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/22222222-2222-2222-2222-222222222222",
+      "sha256": "06d28d9b1716dd138180e4e9e7e7a26ab00c98a3751af947d78e142488808eba",
+      "size": 12
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/33333333-3333-3333-3333-333333333333",
+      "sha256": "7bf52afd1d2eb936aaa7e54e67ae18b8fb24efb51e7edea259e6571b85614c96",
+      "size": 8
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/44444444-4444-4444-4444-444444444444",
+      "sha256": "2d03a2d1345a14bf5d9f6b2001f0c2e4ea37a5bdf03273903323d8a4c088a9b6",
+      "size": 8
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/55555555-5555-5555-5555-555555555555",
+      "sha256": "dfeccc109ae06d2333fae79d0a51fc81d8516ddf3f0d73ba9d4aed6bbb6af89b",
+      "size": 5
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/66666666-6666-6666-6666-666666666666",
+      "sha256": "3ca4f403cfe7556eed157bf9780415d2c9610a96f611fcd685f63143fb0326a6",
+      "size": 13
+    },
+    {
+      "path": "read-mount/objects/snapshot_layers/77777777-7777-7777-7777-777777777777",
+      "sha256": "2f9276d88a1eded23705a4eb4a7803fab101e0be1f72648efd9cf3ac19fdb34e",
+      "size": 10
+    },
+    {
+      "path": "read-mount/seed.sql",
+      "sha256": "027ee1583d47c0da4b18e23d3a041d603eca6466229f03b7e93d45c2b63d8f33",
+      "size": 2680
+    },
+    {
+      "path": "schema.sql",
+      "sha256": "006141c06b6d854c1d4f5f0daa04358413eb67ca753fb2d3929120062596801c",
+      "size": 2506
+    }
+  ],
+  "generated_duckdb": {
+    "real_v1.duckdb": {
+      "sha256": "ce8742daa05320e338e0f20ddbb70ba98102cc0aa030116c047f5b0630c45567",
+      "size": 536576,
+      "sql": "PRAGMA disable_checkpoint_on_shutdown; CREATE TABLE items(id INTEGER, amount INTEGER); INSERT INTO items VALUES (1, 100), (2, 200); CHECKPOINT;"
+    },
+    "real_v2.duckdb": {
+      "sha256": "f09a22b7a8b2e18cd99c6778bfbd423e47829c5accf38a29f571c68323978243",
+      "size": 798720,
+      "sql": "PRAGMA disable_checkpoint_on_shutdown; INSERT INTO items VALUES (3, 300); CHECKPOINT;"
+    }
+  }
+}

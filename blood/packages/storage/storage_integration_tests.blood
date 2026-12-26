@@ -1,0 +1,510 @@
+/// Real-PostgreSQL integration tests for the read-mount storage subset.
+namespace storage;
+
+fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(v) => v,
+        Option.None => default.clone(),
+    }
+}
+
+fn env_u16(name: str, default: u16) -> u16 needs { std.sys.Env } {
+    let raw: str = env_or(name, std.text.show(default))
+    let parsed: Result<u16, std.Malformed> = try {
+        .Ok(std.num.parse_u16(raw)?)
+    } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0u64 }),
+        std.Overflow { .. } => .Err(std.Malformed { at: 0u64 }),
+    }
+    match move parsed {
+        Result.Ok(p) => p,
+        Result.Err(_) => default,
+    }
+}
+
+fn test_pg_config(max_size: u64) -> qpg.Config needs { std.sys.Env } {
+    qpg.Config {
+        host: env_or("POSTGRES_HOST", "localhost"),
+        port: env_u16("POSTGRES_PORT", 5432u16),
+        user: env_or("POSTGRES_USER", "postgres"),
+        password: env_or("POSTGRES_PASSWORD", "password"),
+        database: env_or("POSTGRES_DB", "quackfs_test"),
+        sslmode: qpg.SslMode.Disable,
+        max_size,
+        acquire_timeout_ms: 5_000u64,
+    }
+}
+
+fn setup_pool(max_size: u64) -> qpg.Pool needs { std.sys.Host } fails { model.DomainError } {
+    let cfg: qpg.Config = test_pg_config(max_size)
+    let opened: Result<qpg.Pool, model.DomainError> = try {
+        .Ok(qpg.Pool.open(cfg)?)
+    } catch { e => .Err(move e) }
+    let pool: qpg.Pool = match move opened {
+        Result.Ok(p) => move p,
+        Result.Err(e) => fail e,
+    }
+    let pinged: Result<(), model.DomainError> = try {
+        .Ok(qpg.Pool.ping(pool)?)
+    } catch { e => .Err(move e) }
+    match move pinged {
+        Result.Ok(()) => pool,
+        Result.Err(e) => {
+            qpg.Pool.close(move pool)
+            fail e
+        }
+    }
+}
+
+fn cleanup_fixture(pool: qpg.Pool, name: str, tag_prefix: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let _ = pool.exec("DELETE FROM heads WHERE database_file_id IN (SELECT id FROM database_files WHERE name = $1)", [qpg.param_text(name)])?
+    let _ = pool.exec("DELETE FROM layer_references WHERE database_file_id IN (SELECT id FROM database_files WHERE name = $1)", [qpg.param_text(name)])?
+    let _ = pool.exec("DELETE FROM chunks WHERE snapshot_layer_id IN (SELECT sl.id FROM snapshot_layers sl JOIN version_tags vt ON vt.id = sl.version_tag_id WHERE vt.tag LIKE $1)", [qpg.param_text(tag_prefix)])?
+    let _ = pool.exec("DELETE FROM snapshot_layers WHERE version_tag_id IN (SELECT id FROM version_tags WHERE tag LIKE $1)", [qpg.param_text(tag_prefix)])?
+    let _ = pool.exec("DELETE FROM version_tags WHERE tag LIKE $1", [qpg.param_text(tag_prefix)])?
+    let _ = pool.exec("DELETE FROM database_files WHERE name = $1", [qpg.param_text(name)])?
+}
+
+fn insert_returning_id(
+    pool: qpg.Pool,
+    sql_text: str,
+    params: [qpg.Param],
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let row = match pool.query_opt(sql_text, params)? {
+        Option.Some(r) => r,
+        Option.None => fail model.backend_postgres("seed returned no row"),
+    }
+    row.u64(0u64)?
+}
+
+struct Seeded {
+    db_id: u64,
+    t1: u64,
+    t2: u64,
+    l1: u64,
+    l2: u64,
+}
+
+fn seed_file(pool: qpg.Pool, name: str, tag_prefix: str, sl1: str, sl2: str) -> Seeded needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    cleanup_fixture(pool, name, tag_prefix)?
+    let db_id: u64 = insert_returning_id(pool, "INSERT INTO database_files (name) VALUES ($1) RETURNING id", [qpg.param_text(name)])?
+    let t1: u64 = insert_returning_id(pool, "INSERT INTO version_tags (tag) VALUES ($1) RETURNING id", [qpg.param_text("${tag_prefix}v1")])?
+    let t2: u64 = insert_returning_id(pool, "INSERT INTO version_tags (tag) VALUES ($1) RETURNING id", [qpg.param_text("${tag_prefix}v2")])?
+    let l1: u64 = insert_returning_id(pool, "INSERT INTO snapshot_layers (version_tag_id, object_key) VALUES ($1, $2) RETURNING id", [qpg.param_int(t1.to_i64()), qpg.param_text(sl1)])?
+    let l2: u64 = insert_returning_id(pool, "INSERT INTO snapshot_layers (version_tag_id, object_key) VALUES ($1, $2) RETURNING id", [qpg.param_int(t2.to_i64()), qpg.param_text(sl2)])?
+    let _ = pool.exec("INSERT INTO layer_references (database_file_id, snapshot_layer_id) VALUES ($1, $2)", [qpg.param_int(db_id.to_i64()), qpg.param_int(l1.to_i64())])?
+    let _ = pool.exec("INSERT INTO layer_references (database_file_id, snapshot_layer_id) VALUES ($1, $2)", [qpg.param_int(db_id.to_i64()), qpg.param_int(l2.to_i64())])?
+    Seeded { db_id, t1, t2, l1, l2 }
+}
+
+fn insert_chunk(pool: qpg.Pool, layer_id: u64, sl_range: str, db_range: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let _ = pool.exec(
+        "INSERT INTO chunks (snapshot_layer_id, snapshot_layer_range, database_file_range) VALUES ($1, $2::INT8RANGE, $3::INT8RANGE)",
+        [qpg.param_int(layer_id.to_i64()), qpg.param_text(sl_range), qpg.param_text(db_range)],
+    )?
+}
+
+fn set_head(pool: qpg.Pool, db_id: u64, tag_id: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let _ = pool.exec(
+        "INSERT INTO heads (database_file_id, version_tag_id) VALUES ($1, $2) ON CONFLICT (database_file_id) DO UPDATE SET version_tag_id = $2",
+        [qpg.param_int(db_id.to_i64()), qpg.param_int(tag_id.to_i64())],
+    )?
+}
+
+fn clear_head(pool: qpg.Pool, db_id: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let _ = pool.exec("DELETE FROM heads WHERE database_file_id = $1", [qpg.param_int(db_id.to_i64())])?
+}
+
+fn seed_layered_fixture(pool: qpg.Pool) -> Seeded needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let ids: Seeded = seed_file(
+        pool,
+        "layered.duckdb",
+        "layered-",
+        "snapshot_layers/layered-v1",
+        "snapshot_layers/layered-v2",
+    )?
+    insert_chunk(pool, ids.l1, "[0,4)", "[0,4)")?
+    insert_chunk(pool, ids.l1, "[4,8)", "[4,8)")?
+    insert_chunk(pool, ids.l1, "[8,9)", "[8,9)")?
+    insert_chunk(pool, ids.l1, "[9,13)", "[16,20)")?
+    insert_chunk(pool, ids.l2, "[0,4)", "[0,4)")?
+    insert_chunk(pool, ids.l2, "[4,8)", "[16,20)")?
+    insert_chunk(pool, ids.l2, "[8,12)", "[22,26)")?
+    ids
+}
+
+fn seed_objects() -> () needs { objectstore.MemoryObjectCtrl } {
+    let v1: Vec<u8> = Vec.with_capacity<u8>(13u64)
+    v1.push_bytes(b"V1HD")
+    v1.push_bytes(b"\x00\x00\x00\x00")
+    v1.push_bytes(b"X")
+    v1.push_bytes(b"V1TL")
+    objectstore.MemoryObjectCtrl.put_raw("snapshot_layers/layered-v1", v1.view_of())
+    let v2: Vec<u8> = Vec.with_capacity<u8>(12u64)
+    v2.push_bytes(b"V2HDV2TLV2EX")
+    objectstore.MemoryObjectCtrl.put_raw("snapshot_layers/layered-v2", v2.view_of())
+}
+
+fn bytes_of(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { objectstore.Memory } {
+            let pool: qpg.Pool = setup_pool(4u64)?
+            let mgr: Manager = Manager.new(move pool)
+            defer Manager.close(move mgr)
+            let ctrl: qpg.Pool = setup_pool(2u64)?
+            defer qpg.Pool.close(move ctrl)
+            let ids: Seeded = seed_layered_fixture(ctrl)?
+            seed_objects()
+            set_head(ctrl, ids.db_id, ids.t1)?
+
+            assert Manager.size_of(mgr, "layered.duckdb")? == 20u64
+            let full: Vec<u8> = Manager.read_file(mgr, "layered.duckdb", 0u64, 100u64)?
+            let want_full: Vec<u8> = Vec.with_capacity<u8>(20u64)
+            want_full.push_bytes(b"V1HD\x00\x00\x00\x00X")
+            want_full.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+            want_full.push_bytes(b"V1TL")
+            assert full == want_full
+
+            assert Manager.read_file(mgr, "layered.duckdb", 4u64, 1u64)? == bytes_of(b"\x00")
+            assert Manager.read_file(mgr, "layered.duckdb", 8u64, 1u64)? == bytes_of(b"X")
+            assert Manager.read_file(mgr, "layered.duckdb", 15u64, 5u64)? == bytes_of(b"\x00V1TL")
+            assert Manager.read_file(mgr, "layered.duckdb", 19u64, 10u64)? == bytes_of(b"L")
+            assert Manager.read_file(mgr, "layered.duckdb", 20u64, 10u64)?.len() == 0u64
+            assert Manager.read_file(mgr, "layered.duckdb", 0u64, 0u64)?.len() == 0u64
+
+            // Unpinned latest merges layers newest-over-oldest.
+            clear_head(ctrl, ids.db_id)?
+            assert Manager.size_of(mgr, "layered.duckdb")? == 26u64
+            let latest: Vec<u8> = Manager.read_file(mgr, "layered.duckdb", 0u64, 26u64)?
+            let want_latest: Vec<u8> = Vec.with_capacity<u8>(26u64)
+            want_latest.push_bytes(b"V2HD")
+            want_latest.push_bytes(b"\x00\x00\x00\x00X")
+            want_latest.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+            want_latest.push_bytes(b"V2TL\x00\x00V2EX")
+            assert latest == want_latest
+            assert Manager.read_file(mgr, "layered.duckdb", 16u64, 10u64)? == bytes_of(b"V2TL\x00\x00V2EX")
+            // one-byte read survives under the newer layer when not overlapped
+            assert Manager.read_file(mgr, "layered.duckdb", 8u64, 1u64)? == bytes_of(b"X")
+
+            // Pinned to v2 sees v2's layers only.
+            set_head(ctrl, ids.db_id, ids.t2)?
+            assert Manager.read_file(mgr, "layered.duckdb", 0u64, 26u64)? == want_latest
+            assert Manager.read_file(mgr, "layered.duckdb", 22u64, 4u64)? == bytes_of(b"V2EX")
+            assert Manager.read_file(mgr, "layered.duckdb", 24u64, 10u64)? == bytes_of(b"EX")
+
+            // Head-pinned write returns ReadOnly with filename and Head tag; unpinned is deferred Invalid.
+            let pinned_write: Result<(), model.DomainError> = try {
+                Result.Ok(Manager.write_file(mgr, "layered.duckdb", b"zz", 0u64)?)
+            } catch { e => Result.Err(move e) }
+            match move pinned_write {
+                Result.Err(e) => match e {
+                    model.DomainError.ReadOnly { filename, head_tag } => {
+                        assert filename == "layered.duckdb"
+                        assert head_tag == "layered-v2"
+                    }
+                    _ => assert false,
+                },
+                Result.Ok(()) => assert false,
+            }
+            clear_head(ctrl, ids.db_id)?
+            let unpinned_write: Result<(), model.DomainError> = try {
+                Result.Ok(Manager.write_file(mgr, "layered.duckdb", b"zz", 0u64)?)
+            } catch { e => Result.Err(move e) }
+            match move unpinned_write {
+                Result.Err(e) => assert e is model.DomainError.Invalid,
+                Result.Ok(()) => assert false,
+            }
+
+            // Missing file maps to NotFound.
+            let missing: Result<Vec<u8>, model.DomainError> = try {
+                Result.Ok(Manager.read_file(mgr, "missing-layered.duckdb", 0u64, 4u64)?)
+            } catch { e => Result.Err(move e) }
+            match move missing {
+                Result.Err(e) => assert e is model.DomainError.NotFound,
+                Result.Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+priv shareable service ReadOps {
+    fn read(name: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError };
+    fn size(name: str) -> u64 fails { model.DomainError };
+}
+
+priv layer ManagerReadOps(move mgr: Manager): ReadOps needs {
+    objectstore.ObjectStore,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    defer Manager.close(move mgr)
+
+    fn read(name: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError } {
+        Manager.read_file(mgr, name, offset, size)?
+    }
+
+    fn size(name: str) -> u64 fails { model.DomainError } {
+        Manager.size_of(mgr, name)?
+    }
+}
+
+@tag("integration")
+@timeout(ms: 45000)
+test "capped pool concurrent reads on max_size 1 and 2 share the per-file gate and lease cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { objectstore.Memory } {
+            let ctrl: qpg.Pool = setup_pool(2u64)?
+            defer qpg.Pool.close(move ctrl)
+            let ids: Seeded = seed_layered_fixture(ctrl)?
+            seed_objects()
+            set_head(ctrl, ids.db_id, ids.t1)?
+
+            let sizes: Vec<u64> = [1u64, 2u64]
+            for si in 0u64..sizes.len() {
+                let pool: qpg.Pool = setup_pool(sizes[si])?
+                let mgr: Manager = Manager.new(move pool)
+                provide { ManagerReadOps(move mgr) } {
+                    let bad: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+                    let items: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+                    std.tasks.par_for(items.view_of(), |_i: u64| -> () {
+                        let res: Result<Vec<u8>, model.DomainError> = try {
+                            Result.Ok(ReadOps.read("layered.duckdb", 0u64, 20u64)?)
+                        } catch { e => Result.Err(move e) }
+                        match move res {
+                            Result.Ok(data) => {
+                                if data.len() != 20u64 || data[0u64] != 'V' || data[19u64] != 'L' {
+                                    let _ = bad.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                }
+                            }
+                            Result.Err(_) => {
+                                let _ = bad.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                        let sres: Result<u64, model.DomainError> = try {
+                            Result.Ok(ReadOps.size("layered.duckdb")?)
+                        } catch { e => Result.Err(move e) }
+                        match move sres {
+                            Result.Ok(sz) => if sz != 20u64 {
+                                let _ = bad.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            },
+                            Result.Err(_) => {
+                                let _ = bad.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            }
+                        }
+                    })
+                    assert std.sync.Atomic.into_inner<u64>(move bad) == 0u64
+                }
+            }
+        }
+    }
+}
+
+priv shareable service CancelCtrl {
+    fn set(value: u32);
+    fn get() -> u32;
+}
+
+priv layer CancelCtrlLayer: CancelCtrl {
+    let state: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    fn set(value: u32) {
+        state.store(value, std.sync.Ordering.Release)
+    }
+    fn get() -> u32 {
+        state.load(std.sync.Ordering.Acquire)
+    }
+}
+
+priv shareable service HoldLock {
+    fn lock_and_wait() -> () fails { model.DomainError };
+}
+
+priv layer HolderOps(move ctrl: qpg.Pool): HoldLock needs {
+    CancelCtrl,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    defer qpg.Pool.close(move ctrl)
+
+    fn lock_and_wait() -> () fails { model.DomainError } {
+        qpg.Pool.read_write_tx<()>(ctrl, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
+            let locked_res: Result<i64, model.DomainError> = try {
+                Result.Ok(tx.exec("LOCK TABLE database_files IN ACCESS EXCLUSIVE MODE", [])?)
+            } catch { e => Result.Err(move e) }
+            match move locked_res {
+                Result.Ok(_) => (),
+                Result.Err(e) => return Result.Err(move e),
+            }
+            CancelCtrl.set(1u32)
+            let waited: u64 = 0u64
+            loop {
+                if CancelCtrl.get() == 3u32 {
+                    return Result.Ok(())
+                }
+                if waited >= 500u64 {
+                    return Result.Err(model.DomainError.Canceled)
+                }
+                let slept: Result<(), std.tasks.Cancelled> = try {
+                    Result.Ok(std.tasks.sleep(std.time.millis(10i64))?)
+                } catch { e => Result.Err(move e) }
+                match move slept {
+                    Result.Ok(()) => (),
+                    Result.Err(_) => return Result.Err(model.DomainError.Canceled),
+                }
+                waited += 1u64
+            }
+        })?
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { objectstore.Memory } {
+            let ctrl: qpg.Pool = setup_pool(1u64)?
+            let ids_res: Result<Seeded, model.DomainError> = try {
+                let ids: Seeded = seed_layered_fixture(ctrl)?
+                set_head(ctrl, ids.db_id, ids.t1)?
+                Result.Ok(ids)
+            } catch { e => Result.Err(move e) }
+            let ids: Seeded = match move ids_res {
+                Result.Ok(v) => v,
+                Result.Err(e) => {
+                    qpg.Pool.close(move ctrl)
+                    fail e
+                }
+            }
+            seed_objects()
+            provide { CancelCtrlLayer, HolderOps(move ctrl) } {
+                let pool: qpg.Pool = setup_pool(1u64)?
+                let mgr: Manager = Manager.new(move pool)
+                provide { ManagerReadOps(move mgr) } {
+                    scope {
+                        let holder = fork {
+                            let held: Result<(), model.DomainError> = try {
+                                Result.Ok(HoldLock.lock_and_wait()?)
+                            } catch { e => Result.Err(move e) }
+                            match move held {
+                                Result.Err(_) => (),
+                                Result.Ok(()) => (),
+                            }
+                        }
+                        let spins: u64 = 0u64
+                        while CancelCtrl.get() != 1u32 && spins < 200u64 {
+                            let slept: Result<(), std.tasks.Cancelled> = try {
+                                Result.Ok(std.tasks.sleep(std.time.millis(5i64))?)
+                            } catch { e => Result.Err(move e) }
+                            match move slept {
+                                Result.Ok(()) => (),
+                                Result.Err(_) => break,
+                            }
+                            spins += 1u64
+                        }
+                        assert CancelCtrl.get() == 1u32
+
+                        let canceled_ok: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+                        let bad: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+                        scope {
+                            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                            let watcher = fork {
+                                let slept: Result<(), std.tasks.Cancelled> = try {
+                                    Result.Ok(std.tasks.sleep(std.time.millis(150i64))?)
+                                } catch { e => Result.Err(move e) }
+                                match move slept {
+                                    Result.Ok(()) => (),
+                                    Result.Err(_) => (),
+                                }
+                                tok.cancel()
+                            }
+                            let read_res: Result<Vec<u8>, model.DomainError> = try {
+                                Result.Ok(ReadOps.read("layered.duckdb", 0u64, 20u64)?)
+                            } catch { e => Result.Err(move e) }
+                            match move read_res {
+                                Result.Err(e) => if e is model.DomainError.Canceled {
+                                    canceled_ok.store(1u32, std.sync.Ordering.Release)
+                                } else {
+                                    let _ = bad.fetch_add(1u32, std.sync.Ordering.AcqRel)
+                                },
+                                Result.Ok(_) => {
+                                    let _ = bad.fetch_add(1u32, std.sync.Ordering.AcqRel)
+                                }
+                            }
+                            let _ = std.tasks.Task.join_ok<()>(move watcher)
+                        }
+                        assert canceled_ok.load(std.sync.Ordering.Acquire) == 1u32
+                        assert bad.load(std.sync.Ordering.Acquire) == 0u32
+
+                        CancelCtrl.set(3u32)
+                        let _ = std.tasks.Task.join_ok<()>(move holder)
+
+                        // The canceled lease must not poison the one-connection pool.
+                        let after: Vec<u8> = ReadOps.read("layered.duckdb", 0u64, 20u64)?
+                        assert after.len() == 20u64
+                        assert after[0u64] == 'V'
+                        assert after[19u64] == 'L'
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "small window of a large committed chunk downloads only the window and merges neighboring chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { objectstore.Memory } {
+            let ctrl: qpg.Pool = setup_pool(2u64)?
+            defer qpg.Pool.close(move ctrl)
+            cleanup_fixture(ctrl, "large-chunk.duckdb", "large-")?
+            let ids: Seeded = seed_file(ctrl, "large-chunk.duckdb", "large-", "snapshot_layers/large-v1", "snapshot_layers/large-v2")?
+            // One 1 MiB gap chunk followed by a marker chunk at the end.
+            let gap_size: u64 = 1_048_576u64
+            let total: u64 = gap_size + 16u64
+            let big: Vec<u8> = Vec.filled<u8>(gap_size, 0u8)
+            let marker: Vec<u8> = std.bytes.of_str("marker-after-gap")
+            // snapshot layer object holds gap zeros [0,gap_size) then marker [gap_size,gap_size+16)
+            big.push_bytes(marker.view_of())
+            objectstore.MemoryObjectCtrl.put_raw("snapshot_layers/large-v1", big.view_of())
+            insert_chunk(ctrl, ids.l1, "[0,${gap_size})", "[0,${gap_size})")?
+            insert_chunk(ctrl, ids.l1, "[${gap_size},${total})", "[${gap_size},${total})")?
+            set_head(ctrl, ids.db_id, ids.t1)?
+            let pool: qpg.Pool = setup_pool(2u64)?
+            let mgr: Manager = Manager.new(move pool)
+            defer Manager.close(move mgr)
+
+            objectstore.MemoryObjectCtrl.reset_downloaded()
+            let mid: Vec<u8> = Manager.read_file(mgr, "large-chunk.duckdb", gap_size / 2u64, 4096u64)?
+            assert mid.len() == 4096u64
+            assert objectstore.MemoryObjectCtrl.downloaded_bytes() <= 4096u64
+
+            objectstore.MemoryObjectCtrl.reset_downloaded()
+            let span: Vec<u8> = Manager.read_file(mgr, "large-chunk.duckdb", gap_size - 4u64, 8u64)?
+            assert span.len() == 8u64
+            // 4 zero gap bytes + first 4 marker bytes.
+            assert span[0u64] == 0u8 && span[3u64] == 0u8
+            assert span[4u64] == 'm' && span[7u64] == 'k'
+            assert objectstore.MemoryObjectCtrl.downloaded_bytes() <= 8u64
+            assert Manager.size_of(mgr, "large-chunk.duckdb")? == total
+        }
+    }
+}

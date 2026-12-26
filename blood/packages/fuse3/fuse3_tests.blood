@@ -1,0 +1,54 @@
+/// Pure ABI and constant tests for the fuse3 binding surface.
+namespace fuse3;
+
+test "repr(C) descriptor layout matches the C shim and errno/op constants" {
+    assert std.mem.size_of<Desc>() == 328u64
+    assert EINTR == 4i32
+    assert EIO == 5i32
+    assert EAGAIN == 11i32
+    assert EROFS == 30i32
+    assert ENOSYS == 38i32
+    assert EOPNOTSUPP == 95i32
+    assert OP_LOOKUP < OP_GETATTR
+    assert OP_GETATTR < OP_SETATTR
+    assert OP_SETATTR < OP_READDIR
+    assert OP_READDIR < OP_CREATE
+    assert OP_CREATE < OP_UNLINK
+    assert OP_UNLINK < OP_OPEN
+    assert OP_OPEN < OP_READ
+    assert OP_READ < OP_WRITE
+}
+
+test "name decoding bounds and rejects non-UTF8 while accepting valid names" {
+    let d: Desc = Desc {
+        id: 1u64,
+        op: OP_LOOKUP,
+        ino: 0u64,
+        dir_fh: 0u64,
+        flags: 0u64,
+        offset: 0u64,
+        size: 0u64,
+        mode: 0u64,
+        name_len: 0u64,
+        name: [0u8; 256],
+    }
+    let empty: Result<str, i32> = decode_name(d)
+    assert empty is Result.Ok
+    match empty {
+        Result.Ok(s) => assert s == "",
+        Result.Err(_) => assert false,
+    }
+    d.name_len = 10u64
+    for i in 0u64..10u64 { d.name[i] = b"data.duckd"[i] }
+    let valid: Result<str, i32> = decode_name(d)
+    match valid {
+        Result.Ok(s) => assert s == "data.duckd",
+        Result.Err(_) => assert false,
+    }
+    d.name[0] = 0xffu8
+    let invalid: Result<str, i32> = decode_name(d)
+    assert invalid is Result.Err
+    d.name_len = 257u64
+    let too_long: Result<str, i32> = decode_name(d)
+    assert too_long is Result.Err
+}

@@ -1,0 +1,234 @@
+/// Pure persisted values, filename rules, and the closed DomainError taxonomy.
+namespace model;
+
+/// Which backend produced a DomainError.Backend failure.
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Postgres,
+    ObjectStore,
+    Io,
+}
+
+/// Closed domain error taxonomy used across packages in `fails { ... }` sets.
+@derive(Eq, Show)
+pub enum DomainError {
+    NotFound,
+    ReadOnly { filename: str, head_tag: str },
+    Canceled,
+    Conflict { detail: str },
+    Invalid { detail: str },
+    Backend { kind: BackendKind, detail: str },
+    Unavailable { detail: str },
+}
+
+/// The exact pinned message for an unconfigured object store.
+pub const OBJECT_STORE_UNAVAILABLE_MESSAGE: str = "object storage is not configured for this process";
+
+pub fn unavailable_object_store() -> DomainError {
+    DomainError.Unavailable { detail: OBJECT_STORE_UNAVAILABLE_MESSAGE.clone() }
+}
+
+pub fn read_only(filename: str, head_tag: str) -> DomainError {
+    DomainError.ReadOnly { filename: filename.clone(), head_tag: head_tag.clone() }
+}
+
+pub fn backend_postgres(detail: str) -> DomainError {
+    DomainError.Backend { kind: .Postgres, detail: detail.clone() }
+}
+
+pub fn backend_object_store(detail: str) -> DomainError {
+    DomainError.Backend { kind: .ObjectStore, detail: detail.clone() }
+}
+
+pub fn backend_io(detail: str) -> DomainError {
+    DomainError.Backend { kind: .Io, detail: detail.clone() }
+}
+
+/// Go-compatible ReadOnlyError message text.
+pub fn read_only_message(filename: str, head_tag: str) -> str {
+    if filename.len() > 0u64 {
+        return "${filename} is in read-only mode because a Head is set"
+    }
+    if head_tag.len() > 0u64 {
+        return "file with Head \"${head_tag}\" is in read-only mode because a Head is set"
+    }
+    "file is in read-only mode because a Head is set"
+}
+
+pub fn DomainError.message(e: DomainError) -> str {
+    match e {
+        DomainError.NotFound => "not found".clone(),
+        DomainError.ReadOnly { filename, head_tag } => read_only_message(filename, head_tag),
+        DomainError.Canceled => "canceled".clone(),
+        DomainError.Conflict { detail } => detail.clone(),
+        DomainError.Invalid { detail } => detail.clone(),
+        DomainError.Backend { kind, detail } => match kind {
+            BackendKind.Postgres => detail.clone(),
+            BackendKind.ObjectStore => detail.clone(),
+            BackendKind.Io => detail.clone(),
+        },
+        DomainError.Unavailable { detail } => detail.clone(),
+    }
+}
+
+/// Persisted Chunk value (metadata.Chunk in the Go implementation).
+@derive(Eq, Show)
+pub struct Chunk {
+    pub snapshot_layer_id: u64 = 0u64,
+    pub committed: bool = false,
+    pub snapshot_layer_range: [u64; 2] = [0u64, 0u64],
+    pub database_file_range: [u64; 2] = [0u64, 0u64],
+    pub gap: bool = false,
+}
+
+/// Persisted Snapshot Layer value (metadata.SnapshotLayer in the Go implementation).
+@derive(Eq, Show)
+pub struct SnapshotLayer {
+    pub id: u64 = 0u64,
+    pub database_file_id: u64 = 0u64,
+    pub version_tag_id: u64 = 0u64,
+    pub tag: str = "",
+    pub object_key: str = "",
+    pub active: bool = false,
+    pub data: Vec<u8> = [],
+    pub chunks: Vec<Chunk> = [],
+    pub size: u64 = 0u64,
+}
+
+/// Persisted Version Tag value.
+@derive(Eq, Show)
+pub struct VersionTag {
+    pub id: u64 = 0u64,
+    pub tag: str = "",
+    pub created_at: str = "",
+}
+
+/// Persisted Head value.
+@derive(Eq, Show)
+pub struct Head {
+    pub database_file_id: u64 = 0u64,
+    pub database_file_name: str = "",
+    pub version_tag_id: u64 = 0u64,
+    pub tag: str = "",
+}
+
+/// Mount filename classes.
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    Database,
+    Wal,
+    Invalid,
+}
+
+pub fn is_legacy_database_file(filename: str) -> bool {
+    filename == "duckdb" || filename == "tmp"
+}
+
+fn trim_wal_suffix(filename: str) -> str {
+    let suffix = ".wal"
+    let n = filename.len()
+    let m = suffix.len()
+    if n >= m && filename[n - m..n] == suffix {
+        filename[0u64..n - m].clone()
+    } else {
+        filename.clone()
+    }
+}
+
+pub fn is_wal_file(filename: str) -> bool {
+    let n = filename.len()
+    if n >= 11u64 && filename[n - 11u64..n] == ".duckdb.wal" {
+        return true
+    }
+    if n >= 4u64 && filename[n - 4u64..n] == ".wal" {
+        return is_legacy_database_file(trim_wal_suffix(filename))
+    }
+    false
+}
+
+/// Go storage.IsValidFileName: legacy names or a non-hidden name ending in
+/// `.duckdb` or a WAL File name. Leading spaces are preserved verbatim.
+pub fn is_valid_file_name(filename: str) -> bool {
+    if is_legacy_database_file(filename) {
+        return true
+    }
+    if filename.len() == 0u64 || filename.byte(0u64) == '.' {
+        return false
+    }
+    let n = filename.len()
+    if n >= 7u64 && filename[n - 7u64..n] == ".duckdb" {
+        return true
+    }
+    is_wal_file(filename)
+}
+
+pub fn file_kind(filename: str) -> FileKind {
+    if is_wal_file(filename) {
+        return FileKind.Wal
+    }
+    if is_legacy_database_file(filename) || (filename.len() > 0u64 && filename.byte(0u64) != '.' && filename.ends_with(".duckdb")) {
+        return FileKind.Database
+    }
+    FileKind.Invalid
+}
+
+/// Go WALManager.GetDatabaseFilename: trim one trailing `.wal` suffix.
+pub fn database_filename_from_wal(wal_filename: str) -> str {
+    trim_wal_suffix(wal_filename)
+}
+
+fn parse_u64_decimal(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return Option.None
+    }
+    let v: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return Option.None
+        }
+        let digit: u64 = (b - '0').to_u64()
+        v = v * 10u64 + digit
+    }
+    Option.Some(v)
+}
+
+/// Parse PostgreSQL int8range text ([start,end)) into [start, end].
+/// Supports only the canonical finite half-open form produced by the schema's
+/// int8range columns; rejects unbounded, empty, or malformed forms.
+pub fn parse_int8range(text: str) -> Result<[u64; 2], DomainError> {
+    let raw = text.trim()
+    let n = raw.len()
+    if n < 5u64 || raw.byte(0u64) != '[' || raw.byte(n - 1u64) != ')' {
+        return Result.Err(DomainError.Invalid { detail: "invalid range format: ${raw}" })
+    }
+    let inner = raw[1u64..n - 1u64]
+    let comma: u64 = inner.len()
+    for i in 0u64..inner.len() {
+        if inner.byte(i) == ',' {
+            comma = i
+            break
+        }
+    }
+    if comma >= inner.len() {
+        return Result.Err(DomainError.Invalid { detail: "invalid range format: ${raw}" })
+    }
+    let lo = inner[0u64..comma].trim()
+    let hi = inner[comma + 1u64..inner.len()].trim()
+    if lo.len() == 0u64 || hi.len() == 0u64 {
+        return Result.Err(DomainError.Invalid { detail: "invalid range format: ${raw}" })
+    }
+    let start = match parse_u64_decimal(lo) {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(DomainError.Invalid { detail: "error parsing range start" }),
+    }
+    let end = match parse_u64_decimal(hi) {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(DomainError.Invalid { detail: "error parsing range end" }),
+    }
+    Result.Ok([start, end])
+}
+
+pub fn ranges_overlap(a: [u64; 2], b: [u64; 2]) -> bool {
+    a[0] < b[1] && b[0] < a[1]
+}

@@ -1,0 +1,154 @@
+/// fuse3.Backend implementation over fsx and the closed DomainError mapping.
+namespace quackfs;
+
+fn map_domain_error(e: model.DomainError) -> fuse3.Errno {
+    if std.tasks.scope_cancelled() {
+        return fuse3.errno(fuse3.EINTR)
+    }
+    match e {
+        model.DomainError.NotFound => fuse3.errno(fuse3.ENOENT),
+        model.DomainError.ReadOnly { .. } => fuse3.errno(fuse3.EROFS),
+        model.DomainError.Canceled => fuse3.errno(fuse3.EINTR),
+        _ => fuse3.errno(fuse3.EIO),
+    }
+}
+
+fn attr_info(attr: fsx.Attr) -> fuse3.AttrInfo {
+    let kind: u64 = match attr.kind {
+        fsx.NodeKind.Dir => 0u64,
+        fsx.NodeKind.DbFile => 1u64,
+    }
+    fuse3.AttrInfo {
+        kind,
+        mode: attr.mode,
+        size: attr.size,
+        atime_ns: attr.atime.ns,
+        mtime_ns: attr.mtime.ns,
+        ctime_ns: attr.ctime.ns,
+        valid_ns: attr.valid_ns,
+        nlink: attr.nlink,
+    }
+}
+
+fn lookup_info(res: fsx.LookupResult) -> fuse3.LookupInfo {
+    fuse3.LookupInfo {
+        attr: attr_info(res.attr),
+        entry_timeout_ns: res.entry_timeout_ns,
+    }
+}
+
+pub layer BackendLive(move fs: fsx.Fs): fuse3.Backend needs { fsx.FileStore, std.sys.Clock } {
+    defer fsx.Fs.close(move fs)
+
+    fn root_attr() -> fuse3.AttrInfo fails { fuse3.Errno } {
+        attr_info(fsx.Fs.root_attr(fs))
+    }
+
+    fn lookup(name: str) -> fuse3.LookupInfo fails { fuse3.Errno } {
+        let res: Result<fsx.LookupResult, model.DomainError> = try {
+            .Ok(fsx.Fs.lookup(fs, name)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(r) => lookup_info(r),
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn getattr(name: str) -> fuse3.AttrInfo fails { fuse3.Errno } {
+        let res: Result<fsx.Attr, model.DomainError> = try {
+            .Ok(fsx.Fs.attr(fs, name)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(a) => attr_info(a),
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn setattr(name: str, has_size: bool, size: u64) -> fuse3.AttrInfo fails { fuse3.Errno } {
+        let _ = has_size
+        let _ = size
+        let res: Result<fsx.Attr, model.DomainError> = try {
+            .Ok(fsx.Fs.setattr(fs, name)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(a) => attr_info(a),
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn open(name: str) -> bool fails { fuse3.Errno } {
+        fsx.Fs.open(fs, name)
+        true
+    }
+
+    fn read(name: str, offset: u64, size: u64) -> Vec<u8> fails { fuse3.Errno } {
+        let res: Result<Vec<u8>, model.DomainError> = try {
+            .Ok(fsx.Fs.read(fs, name, offset, size)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(data) => move data,
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn write(name: str, data: [u8], offset: u64) -> u64 fails { fuse3.Errno } {
+        let res: Result<u64, model.DomainError> = try {
+            .Ok(fsx.Fs.write(fs, name, data, offset)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(n) => n,
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn read_dir() -> Vec<str> fails { fuse3.Errno } {
+        let res: Result<Vec<fsx.DirEntry>, model.DomainError> = try {
+            .Ok(fsx.Fs.read_dir(fs)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(entries) => {
+                let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+                for e in entries {
+                    names.push(e.name.clone())
+                }
+                names
+            }
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn create(name: str, mode: u64) -> fuse3.CreateInfo fails { fuse3.Errno } {
+        let _ = mode
+        if !model.is_valid_file_name(name) {
+            fail fuse3.errno(fuse3.EINVAL)
+        }
+        if model.is_wal_file(name) {
+            fail fuse3.errno(fuse3.EIO)
+        }
+        let ins: Result<u64, model.DomainError> = try {
+            .Ok(fsx.FileStore.insert_database_file(name)?)
+        } catch { e => .Err(move e) }
+        match move ins {
+            Result.Ok(_) => {
+                let lk: Result<fsx.LookupResult, model.DomainError> = try {
+                    .Ok(fsx.Fs.lookup(fs, name)?)
+                } catch { e => .Err(move e) }
+                match move lk {
+                    Result.Ok(r) => fuse3.CreateInfo { lookup: lookup_info(r), direct_io: true },
+                    Result.Err(e) => fail map_domain_error(e),
+                }
+            }
+            Result.Err(e) => fail map_domain_error(e),
+        }
+    }
+
+    fn unlink(name: str) -> () fails { fuse3.Errno } {
+        if !model.is_valid_file_name(name) {
+            fail fuse3.errno(fuse3.EINVAL)
+        }
+        if !model.is_wal_file(name) {
+            fail fuse3.errno(fuse3.ENOSYS)
+        }
+        fail fuse3.errno(fuse3.EIO)
+    }
+}

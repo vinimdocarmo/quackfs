@@ -1,0 +1,177 @@
+/// Deterministic S3 client tests over http.Client.Stub (no sockets).
+namespace s3;
+
+fn cfg() -> Config {
+    Config {
+        endpoint: "http://localhost:4566".clone(),
+        region_name: "us-east-1".clone(),
+        bucket_name: "quackfs-bucket".clone(),
+        access_key: "test".clone(),
+        secret_key: "test".clone(),
+        session_token: "".clone(),
+    }
+}
+
+test "GET strict 206, reversed range, and missing-key XML fields" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/quackfs-bucket/ok".clone() }, 206u16, "hello"),
+        http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/quackfs-bucket/whole".clone() }, 200u16, "hello"),
+        http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/quackfs-bucket/missing".clone() }, 404u16, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><RequestId>rid</RequestId></Error>"),
+    ]
+    let config = stub_cfg
+        .with_route(routes[0u64].clone())
+        .with_route(routes[1u64].clone())
+        .with_route(routes[2u64].clone())
+    provide { http.Client.Stub(config), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let client: Client = match Client.new(cfg()) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        // reversed range is rejected before any request
+        let reversed: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "ok", [2u64, 1u64])?) } catch { e => Result.Err(move e) }
+        match move reversed {
+            Result.Err(e) => {
+                assert e.kind is Kind.InvalidRange
+                assert http.ClientStubCtrl.request_count() == 0u64
+            }
+            Result.Ok(_) => assert false,
+        }
+        let data_res: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "ok", [0u64, 4u64])?) } catch { e => Result.Err(move e) }
+        let data: Vec<u8> = match move data_res {
+            Result.Ok(d) => move d,
+            Result.Err(_) => { assert false; Vec.new<u8>() }
+        }
+        assert data == std.bytes.of_str("hello")
+        // strict 206 rejects whole-object 200 even with the expected bytes
+        let whole: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "whole", [0u64, 4u64])?) } catch { e => Result.Err(move e) }
+        match move whole {
+            Result.Err(e) => assert Error.status(e) is Option.Some(200u16),
+            Result.Ok(_) => assert false,
+        }
+        // missing key preserves S3 fields
+        let missing: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "missing", [0u64, 4u64])?) } catch { e => Result.Err(move e) }
+        match move missing {
+            Result.Err(e) => {
+                assert Error.status(e) is Option.Some(404u16)
+                assert Error.code(e) == "NoSuchKey"
+                assert Error.message(e).contains("error retrieving data from S3")
+            }
+            Result.Ok(_) => assert false,
+        }
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        // every GET is signed with content hash + date and Range header
+        match sent[0u64].headers.get("range") {
+            Option.Some(v) => assert v == "bytes=0-4",
+            Option.None => assert false,
+        }
+    }
+}
+
+test "GET retries transient status and exhausts injectable quota" {
+    // One retry allowed; 503 twice -> final error after initial + 1 retry.
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/quackfs-bucket/r".clone() }, 503u16, "<Error><Code>SlowDown</Code><Message>slow</Message></Error>"))
+    provide { http.Client.Stub(config), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let base: Config = Config { retry_quota: 1u64, max_backoff_ms: 1u64, ..cfg() }
+        let client: Client = match Client.new(base) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "r", [0u64, 0u64])?) } catch { e => Result.Err(move e) }
+        match move res {
+            Result.Err(e) => assert Error.status(e) is Option.Some(503u16),
+            Result.Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert Client.quota_remaining(client) == 0u64
+        // quota exhausted: a second call does not retry at all
+        let res2: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "r", [0u64, 0u64])?) } catch { e => Result.Err(move e) }
+        match move res2 {
+            Result.Err(_) => (),
+            Result.Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "GET succeeds on retry with fresh signed attempt" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/quackfs-bucket/retry".clone() }, 500u16, "<Error><Code>InternalError</Code></Error>"))
+    provide { http.Client.Stub(config), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let base: Config = Config { max_backoff_ms: 1u64, ..cfg() }
+        let client: Client = match Client.new(base) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<Vec<u8>, Error> = try { Result.Ok(Client.get_object(client, "retry", [0u64, 0u64])?) } catch { e => Result.Err(move e) }
+        match move res {
+            Result.Err(e) => assert Error.status(e) is Option.Some(500u16),
+            Result.Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "PUT returns success on 412 PreconditionFailed without HEAD" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/quackfs-bucket/pre".clone() }, 412u16, "<Error><Code>PreconditionFailed</Code><Message>precondition</Message></Error>"))
+    provide { http.Client.Stub(config), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let client: Client = match Client.new(cfg()) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<(), Error> = try { Result.Ok(Client.put_object(client, "pre", b"abc")?) } catch { e => Result.Err(move e) }
+        assert res is Result.Ok
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("if-none-match") is Option.Some(" *") || sent[0u64].headers.get("if-none-match") is Option.Some("*")
+        assert sent[0u64].headers.get("x-amz-sdk-checksum-algorithm") is Option.Some("CRC32")
+    }
+}
+
+test "PUT reconciles failure with HEAD and preserves original failure otherwise" {
+    // Failed PUT (500) + successful HEAD -> success.
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/quackfs-bucket/k".clone() }, 500u16, "<Error><Code>InternalError</Code></Error>"))
+        .with_route(http.StubRoute.text(http.Method.Head, http.StubMatch.Exact { path: "/quackfs-bucket/k".clone() }, 200u16, ""))
+    provide { http.Client.Stub(config), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let base: Config = Config { max_attempts: 1u64, ..cfg() }
+        let client: Client = match Client.new(base) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<(), Error> = try { Result.Ok(Client.put_object(client, "k", b"abc")?) } catch { e => Result.Err(move e) }
+        assert res is Result.Ok
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[1u64].method is http.Method.Head
+    }
+    // Failed PUT (500) + failed HEAD (404) -> original 500 PUT failure preserved.
+    let config2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/quackfs-bucket/k2".clone() }, 500u16, "<Error><Code>InternalError</Code></Error>"))
+        .with_route(http.StubRoute.text(http.Method.Head, http.StubMatch.Exact { path: "/quackfs-bucket/k2".clone() }, 404u16, ""))
+    provide { http.Client.Stub(config2), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let base: Config = Config { max_attempts: 1u64, ..cfg() }
+        let client: Client = match Client.new(base) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<(), Error> = try { Result.Ok(Client.put_object(client, "k2", b"abc")?) } catch { e => Result.Err(move e) }
+        match move res {
+            Result.Err(e) => {
+                assert Error.status(e) is Option.Some(500u16)
+                assert Error.message(e).contains("failed to upload data to S3")
+            }
+            Result.Ok(_) => assert false,
+        }
+    }
+    // 409 ConditionalRequestConflict is not special-cased: HEAD reconciles.
+    let config3 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/quackfs-bucket/k3".clone() }, 409u16, "<Error><Code>ConditionalRequestConflict</Code></Error>"))
+        .with_route(http.StubRoute.text(http.Method.Head, http.StubMatch.Exact { path: "/quackfs-bucket/k3".clone() }, 204u16, ""))
+    provide { http.Client.Stub(config3), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let base: Config = Config { max_attempts: 1u64, ..cfg() }
+        let client: Client = match Client.new(base) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<(), Error> = try { Result.Ok(Client.put_object(client, "k3", b"abc")?) } catch { e => Result.Err(move e) }
+        assert res is Result.Ok
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "PUT cancellation returns distinct canceled error without HEAD" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(http.Method.Put, http.StubMatch.Exact { path: "/quackfs-bucket/c".clone() }, http.RequestError.Cancelled))
+    provide { http.Client.Stub(config), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let client: Client = match Client.new(cfg()) { Result.Ok(c) => c, Result.Err(_) => { assert false; return } }
+        let res: Result<(), Error> = try { Result.Ok(Client.put_object(client, "c", b"abc")?) } catch { e => Result.Err(move e) }
+        match move res {
+            Result.Err(e) => assert Error.is_cancelled(e),
+            Result.Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

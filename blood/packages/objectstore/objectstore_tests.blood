@@ -1,0 +1,73 @@
+/// Unit tests for objectstore test layers and pure error mapping.
+namespace objectstore;
+
+test "memory layer supports put/get/range/control, fault and unavailable fail with pinned messages" {
+    provide { Memory } {
+        ObjectStore.put_object("k", b"0123456789")?
+        assert MemoryObjectCtrl.count() == 1u64
+        assert MemoryObjectCtrl.get_raw("k") is Option.Some
+        assert ObjectStore.get_object("k", [0u64, 0u64])? == std.bytes.of_str("0")
+        assert ObjectStore.get_object("k", [4u64, 6u64])? == std.bytes.of_str("456")
+        assert ObjectStore.get_object("k", [8u64, 99u64])? == std.bytes.of_str("89")
+        let rev: Result<Vec<u8>, model.DomainError> = try {
+            Result.Ok(ObjectStore.get_object("k", [3u64, 2u64])?)
+        } catch { e => Result.Err(move e) }
+        match move rev {
+            Result.Err(e) => assert e is model.DomainError.Invalid,
+            Result.Ok(_) => assert false,
+        }
+        let missing: Result<Vec<u8>, model.DomainError> = try {
+            Result.Ok(ObjectStore.get_object("nope", [0u64, 0u64])?)
+        } catch { e => Result.Err(move e) }
+        match move missing {
+            Result.Err(e) => assert e is model.DomainError.Backend,
+            Result.Ok(_) => assert false,
+        }
+        let keys: Vec<str> = MemoryObjectCtrl.keys()
+        assert keys.len() == 1u64 && keys[0u64] == "k"
+    }
+    provide { ObjectStore.Unavailable } {
+        let put_res: Result<(), model.DomainError> = try {
+            Result.Ok(ObjectStore.put_object("k", b"x")?)
+        } catch { e => Result.Err(move e) }
+        match move put_res {
+            Result.Err(e) => match e {
+                model.DomainError.Unavailable { detail } => assert detail == model.OBJECT_STORE_UNAVAILABLE_MESSAGE,
+                _ => assert false,
+            },
+            Result.Ok(()) => assert false,
+        }
+        let get_res: Result<Vec<u8>, model.DomainError> = try {
+            Result.Ok(ObjectStore.get_object("k", [0u64, 0u64])?)
+        } catch { e => Result.Err(move e) }
+        match move get_res {
+            Result.Err(e) => assert e is model.DomainError.Unavailable,
+            Result.Ok(_) => assert false,
+        }
+    }
+    provide { Fault("fault-detail") } {
+        let get_res: Result<Vec<u8>, model.DomainError> = try {
+            Result.Ok(ObjectStore.get_object("k", [0u64, 0u64])?)
+        } catch { e => Result.Err(move e) }
+        match move get_res {
+            Result.Err(e) => match e {
+                model.DomainError.Backend { kind, detail } => {
+                    assert kind is model.BackendKind.ObjectStore
+                    assert detail == "fault-detail"
+                }
+                _ => assert false,
+            },
+            Result.Ok(_) => assert false,
+        }
+    }
+}
+
+test "map_s3_error preserves cancellation and invalid range kinds" {
+    let canceled: model.DomainError = map_s3_error(s3.Error { kind: s3.Kind.Cancelled })
+    assert canceled is model.DomainError.Canceled
+    let invalid: model.DomainError = map_s3_error(s3.Error { kind: s3.Kind.InvalidRange { detail: "invalid data range: [2 1]" } })
+    match invalid {
+        model.DomainError.Invalid { detail } => assert detail == "invalid data range: [2 1]",
+        _ => assert false,
+    }
+}

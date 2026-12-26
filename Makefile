@@ -1,4 +1,5 @@
 .PHONY: build test clean run db.init db.drop db.test.init db.test.drop check
+.PHONY: check-blood build-blood test-blood test-blood-tsan parity
 .PHONY: localstack.start localstack.init localstack.test.init localstack.drop
 
 .DEFAULT_GOAL := run
@@ -6,6 +7,12 @@
 # Set default PGPASSWORD if not defined
 PGPASSWORD ?= password
 export PGPASSWORD
+
+# Blood toolchain settings (0.0.23; Clang 16 + libfuse3 in the Dev Container/CI).
+BLOOD_CC ?= /usr/bin/clang-16
+BLOOD_TOOLCHAIN_AUTO ?= 1
+BLOOD_JOBS ?= 1
+BLOOD_ENV = BLOOD_TOOLCHAIN_AUTO=$(BLOOD_TOOLCHAIN_AUTO) BLOOD_CC=$(BLOOD_CC) BLOOD_JOBS=$(BLOOD_JOBS)
 
 # 4.14.0 is the last LocalStack image that starts without LOCALSTACK_AUTH_TOKEN.
 # The next release, 2026.3.0, exits 55 when that token is unset.
@@ -124,3 +131,43 @@ localstack.drop:
 
 install:
 	go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+
+# ---- Blood rewrite targets (read-mount slice) ----
+
+check-blood:
+	cd blood && $(BLOOD_ENV) blood check
+	cd blood && $(BLOOD_ENV) blood lint
+
+build-blood:
+	cd blood && $(BLOOD_ENV) blood build quackfs.main -o ../quackfs.blood.exe
+
+test-blood: db.test.drop db.test.init localstack.test.init
+	cd blood && $(BLOOD_ENV) \
+		POSTGRES_HOST=localhost POSTGRES_PORT=5432 POSTGRES_USER=postgres \
+		POSTGRES_PASSWORD=$(PGPASSWORD) \
+		POSTGRES_TEST_CONN="postgres://postgres:$(PGPASSWORD)@localhost:5432/quackfs_test?sslmode=disable" \
+		POSTGRES_DB=quackfs_test \
+		S3_BUCKET_NAME=quackfs-bucket-test \
+		AWS_ENDPOINT_URL=$${AWS_ENDPOINT_URL:-http://localhost:4566} \
+		AWS_REGION=$${AWS_REGION:-us-east-1} \
+		AWS_ACCESS_KEY_ID=$${AWS_ACCESS_KEY_ID:-test} \
+		AWS_SECRET_ACCESS_KEY=$${AWS_SECRET_ACCESS_KEY:-test} \
+		AWS_SESSION_TOKEN=$${AWS_SESSION_TOKEN:-test} \
+		blood test
+
+test-blood-tsan: db.test.drop db.test.init localstack.test.init
+	cd blood && $(BLOOD_ENV) \
+		POSTGRES_HOST=localhost POSTGRES_PORT=5432 POSTGRES_USER=postgres \
+		POSTGRES_PASSWORD=$(PGPASSWORD) \
+		POSTGRES_TEST_CONN="postgres://postgres:$(PGPASSWORD)@localhost:5432/quackfs_test?sslmode=disable" \
+		POSTGRES_DB=quackfs_test \
+		S3_BUCKET_NAME=quackfs-bucket-test \
+		AWS_ENDPOINT_URL=$${AWS_ENDPOINT_URL:-http://localhost:4566} \
+		AWS_REGION=$${AWS_REGION:-us-east-1} \
+		AWS_ACCESS_KEY_ID=$${AWS_ACCESS_KEY_ID:-test} \
+		AWS_SECRET_ACCESS_KEY=$${AWS_SECRET_ACCESS_KEY:-test} \
+		AWS_SESSION_TOKEN=$${AWS_SESSION_TOKEN:-test} \
+		blood test --release --tsan
+
+parity: build-blood
+	python3 tests/parity/parity.py $(if $(SLICE),--slice $(SLICE),)

@@ -1,0 +1,6 @@
+/// Pure persisted values, filename rules, and the closed DomainError taxonomy.
+Package {
+    name: "model"
+    src: "."
+    caps: []
+}

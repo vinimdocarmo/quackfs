@@ -1,0 +1,2 @@
+/// WAL File operations and DatabaseWAL service contract.
+namespace wal;

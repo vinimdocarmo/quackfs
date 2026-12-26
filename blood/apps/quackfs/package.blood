@@ -1,0 +1,13 @@
+/// Mount executable: FUSE adapter over fsx, foreground blocking, Go-compatible CLI.
+Package {
+    name: "quackfs"
+    src: "."
+    entry: "quackfs.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "fsx", caps: [.Clock] }
+        Dep { name: "wiring", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "fuse3", allow_ffi: true }
+    ]
+}

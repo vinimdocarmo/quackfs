@@ -1,0 +1,139 @@
+/// Pure/vector tests for the S3 protocol layer.
+namespace s3;
+
+fn test_config() -> Config {
+    Config {
+        endpoint: "https://s3.amazonaws.com".clone(),
+        region_name: "us-east-1".clone(),
+        bucket_name: "examplebucket".clone(),
+        access_key: "AKIAIOSFODNN7EXAMPLE".clone(),
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".clone(),
+        session_token: "".clone(),
+    }
+}
+
+test "AWS SigV4 GET object published vector" {
+    let cfg: Config = test_config()
+    let headers: Vec<Header> = [Header { name: "Range".clone(), value: "bytes=0-9".clone() }]
+    let signed = sign_request(cfg, "GET", "https://examplebucket.s3.amazonaws.com/test.txt", headers, empty_payload_hash(), "20130524T000000Z")?
+    let auth: str = ""
+    for h in signed.headers {
+        if h.name == "authorization" {
+            auth = h.value.clone()
+        }
+    }
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "session token participates in SigV4" {
+    let cfg: Config = Config {
+        session_token: "token-123".clone(),
+        ..test_config()
+    }
+    let signed = sign_request(cfg, "GET", "https://examplebucket.s3.amazonaws.com/test.txt", [], empty_payload_hash(), "20130524T000000Z")?
+    let saw_token: bool = false
+    let has_auth: bool = false
+    for h in signed.headers {
+        if h.name == "x-amz-security-token" && h.value == "token-123" {
+            saw_token = true
+        }
+        if h.name == "authorization" {
+            has_auth = h.value.contains("x-amz-security-token")
+            assert !h.value.contains("token-123")
+        }
+    }
+    assert saw_token && has_auth
+}
+
+test "reserved and duplicate caller headers are rejected" {
+    let cfg: Config = test_config()
+    assert sign_request(cfg, "GET", "https://examplebucket.s3.amazonaws.com/a", [Header { name: "Host".clone(), value: "x".clone() }], empty_payload_hash(), "20130524T000000Z") is Result.Err
+    assert sign_request(cfg, "GET", "https://examplebucket.s3.amazonaws.com/a", [Header { name: "Authorization".clone(), value: "x".clone() }], empty_payload_hash(), "20130524T000000Z") is Result.Err
+    assert sign_request(cfg, "GET", "https://examplebucket.s3.amazonaws.com/a", [Header { name: "Range".clone(), value: "bytes=0-1".clone() }, Header { name: "range".clone(), value: "bytes=0-1".clone() }], empty_payload_hash(), "20130524T000000Z") is Result.Err
+}
+
+test "strict AWS URI encoding and path-style URL" {
+    assert encode_uri_path("snapshot_layers/abc def+~") == "snapshot_layers/abc%20def%2B~"
+    assert encode_uri_component("a/b c") == "a%2Fb%20c"
+    let cfg: Config = Config {
+        endpoint: "http://localhost:4566".clone(),
+        bucket_name: "quackfs-bucket".clone(),
+    }
+    match build_object_url(cfg, "snapshot_layers/abc def") {
+        Result.Ok(u) => assert u == "http://localhost:4566/quackfs-bucket/snapshot_layers/abc%20def",
+        Result.Err(e) => { let _ = e; assert false }
+    }
+    match build_object_url(Config { endpoint: "https://s3.example.com/base/".clone(), bucket_name: "b".clone() }, "k") {
+        Result.Ok(u) => assert u == "https://s3.example.com/base/b/k",
+        Result.Err(e) => { let _ = e; assert false }
+    }
+}
+
+test "canonical query sorts encoded pairs" {
+    let pairs: Vec<(str, str)> = [("b".clone(), "2".clone()), ("a".clone(), "z z".clone()), ("a".clone(), "a".clone())]
+    assert canonical_query(pairs) == "a=a&a=z%20z&b=2"
+}
+
+test "bounded XML error parser" {
+    let body: [u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>missing</Key><RequestId>req-1</RequestId><Condition>c</Condition></Error>"
+    let info = parse_error_xml(body)?
+    assert info.code == "NoSuchKey"
+    assert info.message == "The specified key does not exist."
+    assert info.request_id == "req-1"
+    assert info.condition == "c"
+
+    let escaped: [u8] = b"<Error><Code>A&amp;B</Code><Message>&#65;&#x42;&lt;&gt;&quot;&apos;</Message></Error>"
+    let e2 = parse_error_xml(escaped)?
+    assert e2.code == "A&B"
+    assert e2.message == "AB<>\"'"
+
+    let dtd: [u8] = b"<!DOCTYPE x [<!ENTITY y \"z\">]><Error><Code>x</Code></Error>"
+    assert parse_error_xml(dtd) is Result.Err
+    let bad_entity: [u8] = b"<Error><Message>&bogus;</Message></Error>"
+    assert parse_error_xml(bad_entity) is Result.Err
+    let mismatch: [u8] = b"<Error><Code>x</Message></Error>"
+    assert parse_error_xml(mismatch) is Result.Err
+    let truncated: [u8] = b"<Error><Code>x</Code>"
+    assert parse_error_xml(truncated) is Result.Err
+}
+
+test "retry classification and backoff math" {
+    assert is_retryable_status(408u16)
+    assert is_retryable_status(429u16)
+    assert is_retryable_status(500u16)
+    assert is_retryable_status(502u16)
+    assert is_retryable_status(503u16)
+    assert is_retryable_status(504u16)
+    assert !is_retryable_status(404u16)
+    assert !is_retryable_status(412u16)
+    assert classify_retry_status(503u16, "SlowDown") is RetryClass.Throttled
+    assert classify_retry_status(400u16, "RequestTimeout") is RetryClass.Transient
+    assert classify_retry_status(404u16, "NoSuchKey") is RetryClass.None
+    assert backoff_delay_ms(RetryClass.Transient, 1u64, 0u64, 20_000u64) == 0u64
+    assert backoff_delay_ms(RetryClass.Transient, 1u64, 100_000u64, 20_000u64) <= 50u64
+    assert backoff_delay_ms(RetryClass.Throttled, 1u64, 100_000u64, 20_000u64) <= 1_000u64
+    assert backoff_delay_ms(RetryClass.Transient, 20u64, 123_456u64, 20_000u64) <= 20_000u64
+    assert parse_retry_after_secs(" 2 ") is Option.Some(2u64)
+    assert parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT") is Option.None
+    assert retry_after_delay_ms("100", 20_000u64) is Option.Some(20_000u64)
+}
+
+test "config validation rejects missing credentials and derives transport policy" {
+    let bad: Config = Config { access_key: "".clone() }
+    assert Config.validate(bad) is Result.Err
+    let local: Config = Config { endpoint: "http://localhost:4566".clone() }
+    match Config.reactor_config(local) {
+        Result.Ok(cfg) => assert cfg.allow_http && cfg.allow_private_ips,
+        Result.Err(_) => assert false,
+    }
+    let public: Config = Config { endpoint: "https://s3.amazonaws.com".clone() }
+    match Config.reactor_config(public) {
+        Result.Ok(cfg) => assert !cfg.allow_http && !cfg.allow_private_ips,
+        Result.Err(_) => assert false,
+    }
+}
+
+test "crc32 checksum header is big-endian base64" {
+    // CRC32("123456789") = 0xcbf43926 -> big-endian bytes yPg5Jg==
+    assert crc32_header_value(b"123456789") == "y/Q5Jg=="
+}

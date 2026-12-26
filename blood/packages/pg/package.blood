@@ -1,0 +1,12 @@
+/// Local adapter over pkg/sql and sql.pg (workspace name `qpg` avoids the official `pg` package).
+Package {
+    name: "qpg"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

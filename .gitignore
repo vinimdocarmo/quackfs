@@ -24,3 +24,9 @@ go.work
 
 # Verification proof artifacts (see .agents/skills/verify-quackfs)
 .verify-artifacts/
+
+# Differential parity artifacts (see blood/SPEC.md)
+.parity-artifacts/
+
+# Python bytecode caches
+__pycache__/

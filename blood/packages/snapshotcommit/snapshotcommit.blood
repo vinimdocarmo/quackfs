@@ -1,0 +1,2 @@
+/// Snapshot Commit state machine and Candidate digest.
+namespace snapshotcommit;

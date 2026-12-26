@@ -1,0 +1,421 @@
+/// Low-level libfuse3 bridge bindings and neutral request-dispatch runtime.
+namespace fuse3;
+
+pub const NAME_MAX: u64 = 256u64;
+
+pub const EINTR: i32 = 4i32;
+pub const EIO: i32 = 5i32;
+pub const EBADF: i32 = 9i32;
+pub const EAGAIN: i32 = 11i32;
+pub const ENOENT: i32 = 2i32;
+pub const ENOTDIR: i32 = 20i32;
+pub const EISDIR: i32 = 21i32;
+pub const EINVAL: i32 = 22i32;
+pub const ENOSPC: i32 = 28i32;
+pub const EROFS: i32 = 30i32;
+pub const ENAMETOOLONG: i32 = 36i32;
+pub const ENOSYS: i32 = 38i32;
+pub const EOPNOTSUPP: i32 = 95i32;
+
+pub const OP_LOOKUP: u64 = 1u64;
+pub const OP_GETATTR: u64 = 2u64;
+pub const OP_SETATTR: u64 = 3u64;
+pub const OP_READDIR: u64 = 4u64;
+pub const OP_CREATE: u64 = 5u64;
+pub const OP_UNLINK: u64 = 6u64;
+pub const OP_OPEN: u64 = 7u64;
+pub const OP_READ: u64 = 8u64;
+pub const OP_WRITE: u64 = 9u64;
+
+/// Mirrors qfs_desc in shim.c. Field order is the ABI.
+@repr(C)
+pub struct Desc {
+    pub id: u64,
+    pub op: u64,
+    pub ino: u64,
+    pub dir_fh: u64,
+    pub flags: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub mode: u64,
+    pub name_len: u64,
+    pub name: [u8; 256],
+}
+
+@derive(Copy, Eq, Show)
+pub struct Errno {
+    pub code: i32,
+}
+
+pub fn errno(code: i32) -> Errno {
+    Errno { code }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AttrInfo {
+    pub kind: u64 = 1u64,
+    pub mode: u64 = 0o644u64,
+    pub size: u64 = 0u64,
+    pub atime_ns: i64 = 0i64,
+    pub mtime_ns: i64 = 0i64,
+    pub ctime_ns: i64 = 0i64,
+    pub valid_ns: u64 = 0u64,
+    pub nlink: u64 = 1u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LookupInfo {
+    pub attr: AttrInfo,
+    pub entry_timeout_ns: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CreateInfo {
+    pub lookup: LookupInfo,
+    pub direct_io: bool = true,
+}
+
+/// Neutral domain-free FUSE backend surface implemented by apps/quackfs over fsx.
+pub shareable service Backend {
+    fn root_attr() -> AttrInfo fails { Errno };
+    fn lookup(name: str) -> LookupInfo fails { Errno };
+    fn getattr(name: str) -> AttrInfo fails { Errno };
+    fn setattr(name: str, has_size: bool, size: u64) -> AttrInfo fails { Errno };
+    fn open(name: str) -> bool fails { Errno };
+    fn read(name: str, offset: u64, size: u64) -> Vec<u8> fails { Errno };
+    fn write(name: str, data: [u8], offset: u64) -> u64 fails { Errno };
+    fn read_dir() -> Vec<str> fails { Errno };
+    fn create(name: str, mode: u64) -> CreateInfo fails { Errno };
+    fn unlink(name: str) -> () fails { Errno };
+}
+
+pub shareable extern service Shim {
+    fn qfs_start(mountpoint: std.ffi.CStr, capacity: i64, readers: i64, subtype: std.ffi.CStr) -> i32 = "qfs_start"
+    fn qfs_recv(mut desc: Desc) -> i32 = "qfs_recv"
+    fn qfs_interrupted(id: u64) -> i32 = "qfs_interrupted"
+    fn qfs_stopping() -> i32 = "qfs_stopping"
+    fn qfs_reply_err(id: u64, err: i32) -> i32 = "qfs_reply_err"
+    fn qfs_reply_attr(
+        id: u64,
+        kind: u64,
+        mode: u64,
+        size: u64,
+        atime_ns: i64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        attr_timeout_ns: u64,
+        nlink: u64,
+    ) -> i32 = "qfs_reply_attr"
+    fn qfs_reply_entry(
+        id: u64,
+        kind: u64,
+        mode: u64,
+        size: u64,
+        atime_ns: i64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        attr_timeout_ns: u64,
+        entry_timeout_ns: u64,
+        nlink: u64,
+    ) -> i32 = "qfs_reply_entry"
+    fn qfs_reply_creat(
+        id: u64,
+        mode: u64,
+        size: u64,
+        atime_ns: i64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        attr_timeout_ns: u64,
+        entry_timeout_ns: u64,
+        nlink: u64,
+        direct_io: u64,
+    ) -> i32 = "qfs_reply_creat"
+    fn qfs_reply_open(id: u64, direct_io: u64) -> i32 = "qfs_reply_open"
+    fn qfs_reply_buf(id: u64, buf: [u8]) -> i32 = "qfs_reply_buf"
+    fn qfs_reply_write(id: u64, written: u64) -> i32 = "qfs_reply_write"
+    fn qfs_write_data(id: u64, mut buf: [u8]) -> i32 = "qfs_write_data"
+    fn qfs_dir_reset(id: u64) -> i32 = "qfs_dir_reset"
+    fn qfs_dir_add(id: u64, name: [u8]) -> i32 = "qfs_dir_add"
+    fn qfs_dir_done(id: u64) -> i32 = "qfs_dir_done"
+    fn qfs_finish() -> i32 = "qfs_finish"
+}
+
+priv enum Reply {
+    Err { code: i32 },
+    Attr { attr: AttrInfo, attr_timeout_ns: u64 },
+    Entry { info: LookupInfo },
+    Creat { info: CreateInfo },
+    Open { direct_io: bool },
+    Buf { data: Vec<u8> },
+    Write { size: u64 },
+    Dir { names: Vec<str> },
+}
+
+fn decode_name(desc: Desc) -> Result<str, i32> {
+    if desc.name_len > 256u64 {
+        return Result.Err(EINVAL)
+    }
+    if desc.name_len == 0u64 {
+        return Result.Ok("".clone())
+    }
+    let bytes: [u8] = desc.name[0u64..desc.name_len]
+    let res: Result<str, std.Malformed> = try {
+        .Ok(std.bytes.to_str(bytes)?)
+    } catch { e => .Err(e) }
+    match move res {
+        Result.Ok(s) => Result.Ok(s),
+        Result.Err(_) => Result.Err(EINVAL),
+    }
+}
+
+fn execute(desc: Desc) -> Reply needs { Shim, Backend } {
+    let name: str = match decode_name(desc) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return Reply.Err { code: ENOENT },
+    }
+    if desc.op == OP_LOOKUP {
+        let res: Result<LookupInfo, Errno> = try { .Ok(Backend.lookup(name)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(info) => Reply.Entry { info: move info },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_GETATTR {
+        if desc.ino == 1u64 {
+            let res: Result<AttrInfo, Errno> = try { .Ok(Backend.root_attr()?) } catch { e => .Err(e) }
+            return match move res {
+                Result.Ok(attr) => Reply.Attr { attr_timeout_ns: attr.valid_ns, attr: move attr },
+                Result.Err(e) => Reply.Err { code: e.code },
+            }
+        }
+        let res: Result<AttrInfo, Errno> = try { .Ok(Backend.getattr(name)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(attr) => Reply.Attr { attr_timeout_ns: attr.valid_ns, attr: move attr },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_SETATTR {
+        let has_size: bool = desc.flags != 0u64
+        let res: Result<AttrInfo, Errno> = try { .Ok(Backend.setattr(name, has_size, desc.size)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(attr) => Reply.Attr { attr_timeout_ns: attr.valid_ns, attr: move attr },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_OPEN {
+        let res: Result<bool, Errno> = try { .Ok(Backend.open(name)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(direct_io) => Reply.Open { direct_io },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_READ {
+        let res: Result<Vec<u8>, Errno> = try { .Ok(Backend.read(name, desc.offset, desc.size)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(data) => Reply.Buf { data: move data },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_WRITE {
+        if desc.size > 1_048_576u64 {
+            return Reply.Err { code: EINVAL }
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(desc.size, 0u8)
+        let copied: i32 = Shim.qfs_write_data(desc.id, mut buf.view_of_mut())
+        if copied < 0i32 || copied.to_u64() != desc.size {
+            return Reply.Err { code: EIO }
+        }
+        let res: Result<u64, Errno> = try { .Ok(Backend.write(name, buf.view_of(), desc.offset)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(size) => Reply.Write { size },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_READDIR {
+        let res: Result<Vec<str>, Errno> = try { .Ok(Backend.read_dir()?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(names) => Reply.Dir { names: move names },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_CREATE {
+        let res: Result<CreateInfo, Errno> = try { .Ok(Backend.create(name, desc.mode)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(info) => Reply.Creat { info: move info },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    if desc.op == OP_UNLINK {
+        let res: Result<(), Errno> = try { .Ok(Backend.unlink(name)?) } catch { e => .Err(e) }
+        return match move res {
+            Result.Ok(()) => Reply.Err { code: 0i32 },
+            Result.Err(e) => Reply.Err { code: e.code },
+        }
+    }
+    Reply.Err { code: ENOSYS }
+}
+
+priv fn watch(id: u64, tok: std.tasks.CancelToken, done: std.sync.Atomic<u32>) needs { Shim, std.tasks.Tasks } {
+    loop {
+        if Shim.qfs_interrupted(id) != 0i32 || Shim.qfs_stopping() != 0i32 {
+            tok.cancel()
+            break
+        }
+        if done.load(std.sync.Ordering.Acquire) != 0u32 {
+            break
+        }
+        let slept: Result<(), std.tasks.Cancelled> = try {
+            .Ok(std.tasks.sleep(std.time.millis(5i64))?)
+        } catch { e => .Err(move e) }
+        match move slept {
+            Result.Ok(()) => (),
+            Result.Err(_) => break,
+        }
+    }
+}
+
+priv fn deliver(id: u64, move reply: Reply) needs { Shim } {
+    match move reply {
+        Reply.Err { code } => {
+            let _ = Shim.qfs_reply_err(id, code)
+        }
+        Reply.Attr { attr, attr_timeout_ns } => {
+            let _ = Shim.qfs_reply_attr(
+                id,
+                attr.kind,
+                attr.mode,
+                attr.size,
+                attr.atime_ns,
+                attr.mtime_ns,
+                attr.ctime_ns,
+                attr_timeout_ns,
+                attr.nlink,
+            )
+        }
+        Reply.Entry { info } => {
+            let a: AttrInfo = info.attr
+            let _ = Shim.qfs_reply_entry(
+                id,
+                a.kind,
+                a.mode,
+                a.size,
+                a.atime_ns,
+                a.mtime_ns,
+                a.ctime_ns,
+                a.valid_ns,
+                info.entry_timeout_ns,
+                a.nlink,
+            )
+        }
+        Reply.Creat { info } => {
+            let a: AttrInfo = info.lookup.attr
+            let _ = Shim.qfs_reply_creat(
+                id,
+                a.mode,
+                a.size,
+                a.atime_ns,
+                a.mtime_ns,
+                a.ctime_ns,
+                a.valid_ns,
+                info.lookup.entry_timeout_ns,
+                a.nlink,
+                if info.direct_io { 1u64 } else { 0u64 },
+            )
+        }
+        Reply.Open { direct_io } => {
+            let _ = Shim.qfs_reply_open(id, if direct_io { 1u64 } else { 0u64 })
+        }
+        Reply.Buf { data } => {
+            let _ = Shim.qfs_reply_buf(id, data.view_of())
+        }
+        Reply.Write { size } => {
+            let _ = Shim.qfs_reply_write(id, size)
+        }
+        Reply.Dir { names } => {
+            let reset: i32 = Shim.qfs_dir_reset(id)
+            if reset != 0i32 {
+                let _ = Shim.qfs_reply_err(id, EIO)
+                return
+            }
+            let failed: bool = false
+            for n in names {
+                let add: i32 = Shim.qfs_dir_add(id, n)
+                if add != 0i32 {
+                    let _ = Shim.qfs_reply_err(id, EIO)
+                    failed = true
+                    break
+                }
+            }
+            if !failed {
+                let _ = Shim.qfs_dir_done(id)
+            }
+        }
+    }
+}
+
+priv fn handle(desc: Desc) needs { Shim, Backend, std.tasks.Tasks } {
+    let id: u64 = desc.id
+    if Shim.qfs_interrupted(id) != 0i32 || Shim.qfs_stopping() != 0i32 {
+        let _ = Shim.qfs_reply_err(id, EINTR)
+        return
+    }
+    let done: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let w = fork { watch(id, tok, done) }
+        let reply: Reply = execute(desc)
+        done.store(1u32, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok<()>(move w)
+        if std.tasks.scope_cancelled() && (reply is Reply.Buf || reply is Reply.Dir) {
+            // Cancellation after a partial backend result must surface EINTR.
+            deliver(id, Reply.Err { code: EINTR })
+        } else {
+            deliver(id, move reply)
+        }
+    }
+}
+
+priv fn worker_loop() needs { Shim, Backend, std.tasks.Tasks } {
+    loop {
+        let desc = Desc {
+            id: 0u64,
+            op: 0u64,
+            ino: 0u64,
+            dir_fh: 0u64,
+            flags: 0u64,
+            offset: 0u64,
+            size: 0u64,
+            mode: 0u64,
+            name_len: 0u64,
+            name: [0u8; 256],
+        }
+        if Shim.qfs_recv(mut desc) <= 0i32 {
+            break
+        }
+        handle(desc)
+    }
+}
+
+/// Mount and serve the FUSE filesystem with fixed Blood workers (default 16, <= slot capacity).
+pub fn serve(
+    mountpoint: std.ffi.CStr,
+    capacity: i64,
+    readers: i64,
+    workers: u64,
+    subtype: std.ffi.CStr,
+) -> i32 needs { Shim, Backend, std.tasks.Tasks } {
+    let cap: i64 = if capacity < 1i64 { 1i64 } else if capacity > 64i64 { 64i64 } else { capacity }
+    let want: u64 = if workers == 0u64 { 1u64 } else if workers > cap.to_u64() { cap.to_u64() } else { workers }
+    if Shim.qfs_start(mountpoint, cap, readers, subtype) != 0i32 {
+        return 1i32
+    }
+    let items: Vec<u64> = Vec.with_capacity<u64>(want)
+    for i in 0u64..want {
+        items.push(i)
+    }
+    std.tasks.par_for(items.view_of(), |_i: u64| {
+        worker_loop()
+    })
+    let fin: i32 = Shim.qfs_finish()
+    if fin == 0i32 { 0i32 } else { 1i32 }
+}

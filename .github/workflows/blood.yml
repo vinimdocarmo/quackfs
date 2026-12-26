@@ -1,0 +1,132 @@
+name: Blood
+
+on:
+  push:
+    branches:
+      - blood
+  pull_request:
+    branches:
+      - blood
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_CC: /usr/bin/clang-16
+  BLOOD_TOOLCHAIN_AUTO: "1"
+  BLOOD_JOBS: "1"
+  POSTGRES_HOST: localhost
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: postgres
+  POSTGRES_PASSWORD: postgres
+  POSTGRES_TEST_CONN: postgres://postgres:postgres@localhost:5432/quackfs_test?sslmode=disable
+  PGPASSWORD: postgres
+  AWS_ENDPOINT_URL: http://localhost:4566
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  AWS_SESSION_TOKEN: test
+
+jobs:
+  blood-read-mount:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:12
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+      localstack:
+        # 4.14.0 is the last image that starts without LOCALSTACK_AUTH_TOKEN.
+        image: localstack/localstack:4.14.0
+        env:
+          SERVICES: s3
+          DEFAULT_REGION: us-east-1
+          AWS_DEFAULT_REGION: us-east-1
+          HOSTNAME_EXTERNAL: localhost
+        ports:
+          - 4566:4566
+        options: >-
+          --health-cmd "curl -f http://localhost:4566/_localstack/health"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Install Linux toolchain (Clang 16, TSan runtime, libfuse3, DuckDB, Blood 0.0.23)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            postgresql-client fuse3 libfuse3-dev pkg-config \
+            clang-16 libclang-rt-16-dev unzip curl ca-certificates python3
+          curl -fsSL -o /tmp/duckdb.zip \
+            https://github.com/duckdb/duckdb/releases/download/v1.2.1/duckdb_cli-linux-amd64.zip
+          sudo unzip -o /tmp/duckdb.zip -d /usr/local/bin
+          tmp="$(mktemp -d)"
+          chmod 700 "$tmp"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          TMPDIR="$tmp" sh /tmp/blood-install.sh --version "${BLOOD_VERSION}" --root /opt/blood
+          rm -rf "$tmp" /tmp/blood-install.sh
+          echo "/opt/blood/bin" >> "$GITHUB_PATH"
+          /opt/blood/bin/blood --version
+          clang-16 --version
+
+      - name: Enable FUSE
+        run: |
+          sudo modprobe fuse || true
+          sudo chmod 666 /dev/fuse
+          ls -l /dev/fuse
+
+      - name: Wait for PostgreSQL
+        run: |
+          until pg_isready -h localhost -p 5432 -U postgres; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+
+      - name: Cache Blood toolchain and Go oracle build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood
+            .parity-artifacts/.oracle-cache
+          key: blood-0.0.23-${{ hashFiles('tests/parity/oracle.lock', 'blood/package.lock', 'tests/parity/fixtures/read-mount/manifest.json') }}
+
+      - name: Static checks (blood check + blood lint)
+        run: make check-blood
+
+      - name: Build Blood mount
+        run: make build-blood
+
+      - name: Blood unit + integration tests
+        run: make test-blood
+        env:
+          LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
+
+      - name: Blood native TSan concurrency suite
+        run: make test-blood-tsan
+        env:
+          LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
+
+      - name: Differential parity (read-mount slice)
+        run: make parity SLICE=read-mount
+        env:
+          LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}

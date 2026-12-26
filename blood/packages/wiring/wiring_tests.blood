@@ -1,0 +1,42 @@
+/// Environment/wiring integration tests over the real PostgreSQL test database.
+namespace wiring;
+
+@tag("integration")
+@timeout(ms: 30000)
+test "open_manager boots from environment and serves a read-only metadata query; S3 config failures preserve prefix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg: RuntimeConfig = RuntimeConfig.from_env()
+        let mgr: storage.Manager = open_manager(cfg)?
+        defer storage.Manager.close(move mgr)
+        // Listing touches PostgreSQL metadata only and must succeed against the test schema.
+        let files: Vec<metadata.DatabaseFile> = storage.Manager.get_all_database_files(mgr)?
+        let _ = files
+        let missing: Result<u64, model.DomainError> = try {
+            Result.Ok(storage.Manager.size_of(mgr, "wiring-no-such-file.duckdb")?)
+        } catch { e => Result.Err(move e) }
+        match move missing {
+            Result.Err(e) => assert e is model.DomainError.NotFound,
+            Result.Ok(_) => assert false,
+        }
+
+        // Client construction does not contact S3; invalid endpoint/credentials fail with the Go prefix.
+        let bad_cfg: RuntimeConfig = cfg
+        bad_cfg.s3.endpoint = "".clone()
+        let bad: Result<s3.Client, model.DomainError> = try {
+            Result.Ok(open_s3_client(bad_cfg)?)
+        } catch { e => Result.Err(move e) }
+        match move bad {
+            Result.Err(e) => match e {
+                model.DomainError.Backend { kind, detail } => {
+                    assert kind is model.BackendKind.ObjectStore
+                    assert detail.starts_with("failed to configure object store: ")
+                }
+                _ => assert false,
+            },
+            Result.Ok(c) => {
+                s3.Client.close(move c)
+                assert false
+            }
+        }
+    }
+}

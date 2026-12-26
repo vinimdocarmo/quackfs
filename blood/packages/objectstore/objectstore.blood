@@ -1,0 +1,162 @@
+/// Storage-facing ObjectStore service, configured S3 live layer, and unavailable layer.
+namespace objectstore;
+
+/// Storage-facing object store seam. Storage depends only on this service.
+pub shareable service ObjectStore {
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError };
+    fn get_object(key: str, data_range: [u64; 2]) -> Vec<u8> fails { model.DomainError };
+}
+
+/// Map an S3 client error into the closed domain taxonomy, preserving detail text.
+pub fn map_s3_error(e: s3.Error) -> model.DomainError {
+    if s3.Error.is_cancelled(e) {
+        return model.DomainError.Canceled
+    }
+    let message: str = s3.Error.message(e)
+    match e.kind {
+        s3.Kind.InvalidRange { .. } => model.DomainError.Invalid { detail: message },
+        _ => model.backend_object_store(message),
+    }
+}
+
+/// Live LocalStack/S3 object store layer.
+pub layer ObjectStore.S3(move client: s3.Client): ObjectStore needs { http.Client, std.sys.Clock, std.sys.Random } {
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
+        let res: Result<(), s3.Error> = try {
+            .Ok(s3.Client.put_object(client, key, data)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            .Ok(()) => (),
+            .Err(e) => fail map_s3_error(e),
+        }
+    }
+
+    fn get_object(key: str, data_range: [u64; 2]) -> Vec<u8> fails { model.DomainError } {
+        let res: Result<Vec<u8>, s3.Error> = try {
+            .Ok(s3.Client.get_object(client, key, data_range)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            .Ok(data) => move data,
+            .Err(e) => fail map_s3_error(e),
+        }
+    }
+}
+
+/// Metadata-only layer: every operation fails with the exact pinned message.
+pub layer ObjectStore.Unavailable: ObjectStore {
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
+        let _ = key
+        let _ = data
+        fail model.unavailable_object_store()
+    }
+
+    fn get_object(key: str, data_range: [u64; 2]) -> Vec<u8> fails { model.DomainError } {
+        let _ = key
+        let _ = data_range
+        fail model.unavailable_object_store()
+    }
+}
+
+/// Test control surface for the in-memory ObjectStore test layer.
+pub shareable service MemoryObjectCtrl {
+    fn put_raw(key: str, data: [u8]);
+    fn get_raw(key: str) -> Option<Vec<u8>>;
+    fn keys() -> Vec<str>;
+    fn count() -> u64;
+    fn downloaded_bytes() -> u64;
+    fn reset_downloaded();
+}
+
+/// Deterministic in-memory ObjectStore layer for tests and s3-free storage tests.
+pub layer Memory: ObjectStore, MemoryObjectCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<std.Map<str, Vec<u8>>>> =
+        std.sync.Shared.new_mutex<std.Map<str, Vec<u8>>>(std.Map.new<str, Vec<u8>>())
+    let downloaded: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        copy.push_bytes(data)
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, ()>(state, |mut map: std.Map<str, Vec<u8>>| {
+            map.insert(key.clone(), move copy)
+        })
+    }
+
+    fn get_object(key: str, data_range: [u64; 2]) -> Vec<u8> fails { model.DomainError } {
+        if data_range[0] > data_range[1] {
+            fail model.DomainError.Invalid { detail: "invalid data range: [${data_range[0]} ${data_range[1]}]" }
+        }
+        let stored: Option<Vec<u8>> = std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, Option<Vec<u8>>>(state, |mut map: std.Map<str, Vec<u8>>| -> Option<Vec<u8>> {
+            match map.get_view_str(key) {
+                Option.Some(v) => Option.Some(v.to_owned()),
+                Option.None => Option.None,
+            }
+        })
+        let data: Vec<u8> = match move stored {
+            Option.Some(v) => move v,
+            Option.None => fail model.backend_object_store("error retrieving data from S3: NoSuchKey"),
+        }
+        let lo: u64 = data_range[0]
+        let hi: u64 = data_range[1]
+        if lo >= data.len() {
+            return Vec.new<u8>()
+        }
+        let end: u64 = if hi + 1u64 > data.len() { data.len() } else { hi + 1u64 }
+        let out: Vec<u8> = Vec.with_capacity<u8>(end - lo)
+        out.push_bytes(data[lo..end])
+        let _ = downloaded.fetch_add(out.len(), std.sync.Ordering.AcqRel)
+        out
+    }
+
+    fn put_raw(key: str, data: [u8]) {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        copy.push_bytes(data)
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, ()>(state, |mut map: std.Map<str, Vec<u8>>| {
+            map.insert(key.clone(), move copy)
+        })
+    }
+
+    fn get_raw(key: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, Option<Vec<u8>>>(state, |mut map: std.Map<str, Vec<u8>>| -> Option<Vec<u8>> {
+            match map.get_view_str(key) {
+                Option.Some(v) => Option.Some(v.to_owned()),
+                Option.None => Option.None,
+            }
+        })
+    }
+
+    fn keys() -> Vec<str> {
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, Vec<str>>(state, |mut map: std.Map<str, Vec<u8>>| -> Vec<str> {
+            let out: Vec<str> = std.Map.keys(map)
+            out
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, u64>(state, |mut map: std.Map<str, Vec<u8>>| -> u64 {
+            map.len()
+        })
+    }
+
+    fn downloaded_bytes() -> u64 {
+        downloaded.load(std.sync.Ordering.Acquire)
+    }
+
+    fn reset_downloaded() {
+        downloaded.store(0u64, std.sync.Ordering.Release)
+    }
+}
+
+/// Fault-injection ObjectStore layer: every operation fails with an object-store Backend error.
+pub layer Fault(detail: str): ObjectStore {
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
+        let _ = key
+        let _ = data
+        fail model.backend_object_store(detail.clone())
+    }
+
+    fn get_object(key: str, data_range: [u64; 2]) -> Vec<u8> fails { model.DomainError } {
+        let _ = key
+        let _ = data_range
+        fail model.backend_object_store(detail.clone())
+    }
+}

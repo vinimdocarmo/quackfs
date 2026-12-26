@@ -1,0 +1,931 @@
+{
+  "schema_version": 1,
+  "slice": "read-mount",
+  "oracle_commit": "388430245322a23799eaab1acc2b7a6e2bd0e2f5",
+  "scope_exclusions": [
+    {
+      "scope": "Go CLI and op tool",
+      "files": [
+        "cmd/op/*",
+        "cmd/quackfs/main.go"
+      ],
+      "rationale": "Blood read-mount slice ships only the mount executable; Blood has no op command, interactive browser, or CLI-only workflows (clone/head commands). Go op may still arrange/inspect fixtures out of band."
+    },
+    {
+      "scope": "Clone workflows",
+      "tests_prefix": "TestClone",
+      "rationale": "Clone is a CLI-only storage workflow explicitly out of read-mount mount scope; metadata cloned by Go remains readable by the mount equivalently."
+    },
+    {
+      "scope": "write-and-checkpoint slice",
+      "tests_files": [
+        "internal/storage/checkpoint_test.go",
+        "internal/storage/pin_serialization_test.go",
+        "internal/storage/snapshotcommit/snapshotcommit_test.go",
+        "internal/storage/wal/wal_test.go"
+      ],
+      "rationale": "WAL operations, Active Snapshot Layer, Checkpoint/Snapshot Commit/Reconciliation/Reservation, and mutation behavior are deferred to #87."
+    }
+  ],
+  "tests": {
+    "TestWriteBeyondFileSize": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": []
+    },
+    "TestFileEmptyWriteNonZeroOffset": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": []
+    },
+    "TestStorageCheckpointOnDuckDBCheckpoint": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": []
+    },
+    "TestDBFileMtimeDuringConcurrentWrites": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": []
+    },
+    "TestWalFileAttrFallsBackToNodeTimestampsWhenModTimeMissing": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": []
+    },
+    "TestWalFileAttrSizeProbeErrorPropagates": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": []
+    },
+    "TestDatabaseFileReadErrno": {
+      "status": "mapped",
+      "blood_tests": [
+        "quackfs.DomainError maps to Go errno values and attr kinds",
+        "fsx.root attributes and lookup contract"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "DomainError->errno mapping plus mount-core missing/invalid-name ENOENT checks."
+    },
+    "TestHeadPinHidesWALFileAndRejectsWrites": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.Head-pinned write is ReadOnly and unpinned write updates modified time only",
+        "fsx.root attributes and lookup contract"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Head-pinned write EROFS and WAL/DB lookup visibility in read slice; full WAL node deferred to #87."
+    },
+    "TestCloneAndIndependentDuckDBWritesEndToEnd": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone CLI workflow and writes out of read-mount scope."
+    },
+    "TestCreateWithConcurrentGCDoesNotDeadlock": {
+      "status": "mapped",
+      "blood_tests": [
+        "fuse3.repr(C) descriptor layout matches the C shim and errno/op constants"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "poll -> ENOSYS verified through epoll on mounted file; create mutation deferred to #87."
+    },
+    "TestOpenDatabaseFileAndWALFileUseDirectIO": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.read, attr, setattr no-op, and read_dir filtering"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "DB direct_io verified by existing-fd Head switch; WAL open deferred to #87."
+    },
+    "TestFilePollReturnsENOSYS": {
+      "status": "mapped",
+      "blood_tests": [
+        "fuse3.repr(C) descriptor layout matches the C shim and errno/op constants"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "C shim op_poll replies ENOSYS, epoll observation in mount-core."
+    },
+    "TestMountedFileReflectsExternalHeadSwitch": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.read, attr, setattr no-op, and read_dir filtering"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "mount-core switches Heads out of band and re-reads existing and fresh fds."
+    },
+    "TestWriteToHeadPinnedFileReturnsEROFS": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.Head-pinned write is ReadOnly and unpinned write updates modified time only",
+        "quackfs.DomainError maps to Go errno values and attr kinds"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Head-pinned write EROFS via Backend mapping and mounted write check."
+    },
+    "TestDBFileWriteReadOnlyErrorReturnsEROFS": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.Head-pinned write is ReadOnly and unpinned write updates modified time only",
+        "quackfs.DomainError maps to Go errno values and attr kinds"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "ReadOnly DomainError maps to EROFS."
+    },
+    "TestDBFileAttrUsesCannedSize": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.read, attr, setattr no-op, and read_dir filtering"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Attributes report logical Database File size from FileStore."
+    },
+    "TestDirLookupMissingDatabaseFileReturnsENOENT": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.root attributes and lookup contract"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Missing lookup returns ENOENT."
+    },
+    "TestDirLookupInvalidExtensionReturnsENOENT": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.root attributes and lookup contract"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Invalid extension lookup returns ENOENT (mount-core bad.txt/.hidden)."
+    },
+    "TestDirLookupWALFileReturnsNode": {
+      "status": "deferred",
+      "blood_tests": [
+        "fsx.root attributes and lookup contract"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "WAL nodes excluded from read slice; mount-core verifies WAL names hidden/ENOENT with no WAL fixture; node deferred to #87."
+    },
+    "TestFUSEHeadReadUsesOneSnapshot": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable",
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Repeatable-read read_tx and Head switch consistency; concurrent Checkpoint race deferred to #87."
+    },
+    "TestCommittedChunkReadOnCappedPool": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.capped pool concurrent reads on max_size 1 and 2 share the per-file gate and lease cleanly",
+        "storage.small window of a large committed chunk downloads only the window and merges neighboring chunks"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Concurrent readers on max_size 1 and 2."
+    },
+    "TestCommittedOneByteChunkReadsBack": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows",
+        "storage.small window of a large committed chunk downloads only the window and merges neighboring chunks"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "One-byte chunks in fixture; staging deferred to #87."
+    },
+    "TestCommittedSparseOneByteGapReadsBack": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "One-byte committed zero gap read back."
+    },
+    "TestSmallReadOfLargeChunkDownloadsOnlyTheWindow": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.small window of a large committed chunk downloads only the window and merges neighboring chunks"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Downloaded-byte counter checks window-only range GET and chunk merge."
+    },
+    "TestRangeReadAcrossSnapshotLayersIsByteIdentical": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Overlapping layers/sparse gaps/windows."
+    },
+    "TestReadFileLookup": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows",
+        "storage.cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Existing/missing lookup plus PostgreSQL cancellation and lease cleanup."
+    },
+    "TestReadFileHeadAndVisibleChunksShareSnapshot": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "One REPEATABLE READ READ ONLY transaction; concurrent checkpoint race continues in #87."
+    },
+    "TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "multi-manager active-layer/checkpoint protocol deferred to #87."
+    },
+    "TestSparseGapPreservedWithoutCommittedOverlap": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87)."
+    },
+    "TestStaleSparseGapPartialOverlapLeavesReadableLatestSnapshot": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Read side covered; commit rebase deferred to #87."
+    },
+    "TestPartialRead": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Partial/windowed reads."
+    },
+    "TestGetDataRangeByFileName": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Full and missing file reads."
+    },
+    "TestReadFileStartingMidChunk": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Mid-chunk windows."
+    },
+    "TestGetDataRangeWithHead": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Pinned Head reads."
+    },
+    "TestTimeTravelWithSnapshotLayerIDAboveInt32Max": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "BIGINT casts and u64 layer IDs verified by fixture ordering."
+    },
+    "TestTimeTravelShrinksSizeToHeadSnapshot": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Head switch changes mounted/Manager size."
+    },
+    "TestReadPastTimeTraveledEOFReturnsEmpty": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Window past pinned EOF returns empty."
+    },
+    "TestSizeOfWithHeadIgnoresActiveSnapshotLayerAndRestoresAfterDeleteHead": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Pinned size ignores newer layers; active layer deferred to #87."
+    },
+    "TestHeadLookupDatabaseErrorsSurfaceOnReadsAndWrites": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "PostgreSQL error/cancel propagation on reads; write errors deferred to #87."
+    },
+    "TestHeadReadOnlyMode": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.Head-pinned write is ReadOnly and unpinned write updates modified time only",
+        "quackfs.DomainError maps to Go errno values and attr kinds"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Head-pinned writes EROFS; Head set out of band via SQL."
+    },
+    "TestWriteReadActiveSnapshotLayer": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestCheckpointingNewActiveSnapshotLayer": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestReadFromActiveSnapshotLayer": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestStorageManagerPersistence": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestExampleWorkflow": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestWriteToSameOffsetTwice": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestSnapshotLayersPerVersionTag": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestWithinAndOverlappingWrites": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestConcurrentWrites": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestConcurrentReadWrite": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestConcurrentCheckpoint": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestPostCheckpointLowThenHighOverwritePreservesCommittedData": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestPostCheckpointWritePastEOFAfterNonZeroOffsetActiveWrite": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestCheckpointWithEmptyChunkAfterNonEmptyWrite": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestConcurrentSizeOfWriteFileAndCheckpoint": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestCheckpointRejectsDuplicateTagWithinFile": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestDifferentFilesCanReuseVersionTag": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestCheckpointObjectKeyIsSnapshotLayerScoped": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestGetVersionTagsNewestFirstSnapshotLayerOrder": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestConcurrentCheckpointRejectsDuplicateTagAcrossManagers": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestConcurrentCheckpointAllowsSameTagAcrossFiles": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+    },
+    "TestFuseScenario": {
+      "status": "mapped",
+      "blood_tests": [
+        "fsx.read, attr, setattr no-op, and read_dir filtering"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Mounted read behavior; writes deferred to #87."
+    },
+    "TestCalculateVirtualFileSize": {
+      "status": "mapped",
+      "blood_tests": [
+        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Logical size from committed chunks."
+    },
+    "TestSetupStorageManagerCleanupRemovesAllTables": {
+      "status": "retired",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go test harness cleanup helper; Blood tests use isolated per-run databases/buckets."
+    },
+    "TestIsValidDatabaseFilename": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone target validation outside mount scope; mount filename rules covered by model/mount-core."
+    },
+    "TestCloneTargetWALFileAndLegacyFUSENames": {
+      "status": "mapped",
+      "blood_tests": [
+        "model.valid mount filename rules preserve leading spaces"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Legacy/WAL filename rules covered; clone target validation out of scope."
+    },
+    "TestPutObjectDoesNotOverwriteExistingObject": {
+      "status": "mapped",
+      "blood_tests": [
+        "s3.PUT reconciles failure with HEAD and preserves original failure otherwise",
+        "s3.LocalStack PUT, idempotent no-clobber, HEAD, inclusive/one-byte GET ranges, missing-key XML, and >8MiB window"
+      ],
+      "differential_scenarios": [],
+      "rationale": "Conditional PUT idempotence via stub and LocalStack."
+    },
+    "TestPutObjectReconcilesRetryWhenBothPutRepliesAreLost": {
+      "status": "mapped",
+      "blood_tests": [
+        "s3.PUT reconciles failure with HEAD and preserves original failure otherwise"
+      ],
+      "differential_scenarios": [],
+      "rationale": "PUT failure + HEAD reconciliation stub."
+    },
+    "TestPutObjectHandlesS3ErrorResponses": {
+      "status": "mapped",
+      "blood_tests": [
+        "s3.PUT reconciles failure with HEAD and preserves original failure otherwise",
+        "s3.LocalStack PUT, idempotent no-clobber, HEAD, inclusive/one-byte GET ranges, missing-key XML, and >8MiB window"
+      ],
+      "differential_scenarios": [],
+      "rationale": "Stub error matrix and LocalStack errors; original failure preserved."
+    },
+    "TestGetObjectRangeMapping": {
+      "status": "mapped",
+      "blood_tests": [
+        "s3.GET strict 206, reversed range, and missing-key XML fields",
+        "s3.LocalStack PUT, idempotent no-clobber, HEAD, inclusive/one-byte GET ranges, missing-key XML, and >8MiB window",
+        "storage.small window of a large committed chunk downloads only the window and merges neighboring chunks"
+      ],
+      "differential_scenarios": [],
+      "rationale": "Inclusive/one-byte/reversed GET ranges and window reads."
+    },
+    "TestPutObjectHonorsCanceledContext": {
+      "status": "mapped",
+      "blood_tests": [
+        "s3.PUT cancellation returns distinct canceled error without HEAD"
+      ],
+      "differential_scenarios": [],
+      "rationale": "Cancellation returns distinct canceled error and skips HEAD."
+    },
+    "TestUnavailableRejectsPutAndGet": {
+      "status": "mapped",
+      "blood_tests": [
+        "objectstore.memory layer supports put/get/range/control, fault and unavailable fail with pinned messages"
+      ],
+      "differential_scenarios": [],
+      "rationale": "Unavailable layer pinned message."
+    },
+    "TestOpenServesReadOnlyMetadataQueries": {
+      "status": "mapped",
+      "blood_tests": [
+        "wiring.open_manager boots from environment and serves a read-only metadata query; S3 config failures preserve prefix"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "Runtime wiring boots PostgreSQL/S3 and serves metadata/read end to end."
+    },
+    "TestOpenMetadataServesQueriesWithoutObjectStorage": {
+      "status": "mapped",
+      "blood_tests": [
+        "wiring.open_manager boots from environment and serves a read-only metadata query; S3 config failures preserve prefix"
+      ],
+      "differential_scenarios": [],
+      "rationale": "Metadata-only op wiring retired (no Blood op command); metadata path covered by open_manager test."
+    },
+    "TestWALRemovalRetryAfterLostCommitReply": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+    },
+    "TestFailedCheckpointRetryDropsReconciledActiveSnapshotLayer": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+    },
+    "TestCheckpointReplayReusesUploadAfterManagerRestart": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+    },
+    "TestCheckpointRetryPreservesSnapshotCommitOrder": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+    },
+    "TestHeadMutationsSerializeWithSnapshotCommit": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/pin_serialization_test.go."
+    },
+    "TestSnapshotCommitReservesAndCommitsInSeparateTransactions": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestSnapshotCommitRetryAfterInterveningCommitReusesReservation": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestReconcileConfirmsLostReplyCommit": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestWALCheckpointRetryMatchesCandidate": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestCheckpointWithNewTagCreatesSnapshotCommitAfterReconciliation": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestCommitReportsCandidateConfirmationAfterReservationRetryFails": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestCommitRejectsHeadPinnedFile": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestCommitRejectsDuplicateVersionTag": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestCandidateDigestIdentifiesReservationReuse": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+    },
+    "TestIsWALFile": {
+      "status": "mapped",
+      "blood_tests": [
+        "model.valid mount filename rules preserve leading spaces"
+      ],
+      "differential_scenarios": [
+        "mount-core"
+      ],
+      "rationale": "WAL filename classification covered; WAL operations deferred to #87."
+    },
+    "TestGetDatabaseFilename": {
+      "status": "mapped",
+      "blood_tests": [
+        "model.valid mount filename rules preserve leading spaces"
+      ],
+      "differential_scenarios": [],
+      "rationale": "WAL filename trim covered; WAL operations deferred to #87."
+    },
+    "TestWALManagerBasicOperations": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/wal/wal_test.go."
+    },
+    "TestWALManagerRemove": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/wal/wal_test.go."
+    },
+    "TestWALManagerEdgeCases": {
+      "status": "deferred",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/wal/wal_test.go."
+    },
+    "TestCloneSharesCommittedSnapshotLayersWithZeroCopy": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneAgainstLocalStackMakesNoObjectStoreRequests": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneIndependentPostForkWritesAndCheckpoints": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneOfCloneDivergesIndependently": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneHeadsAreIndependentAcrossPreAndPostForkSnapshots": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneFromTimeTraveledSourceStartsWritable": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneValidationErrors": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestCloneAcceptsLeadingSpaceBoundaryAndMultibyteTargets": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestConcurrentCloneTargetCreation": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Clone is a CLI-only workflow excluded from read-mount; Go-cloned metadata remains readable equivalently."
+    },
+    "TestPlainLogReadsHistoryAndHeadFromSameTransactionView": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestFlagValidationHappensBeforeStorageConnection": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestCloneInvokesStorage": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestClonePreservesLeadingSpaceTarget": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestCloneReportsStorageErrorsCleanly": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestHeadSetInvokesStorage": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestHeadClearInvokesStorage": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestHeadSetReportsStorageErrorsCleanly": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestHeadClearReportsStorageErrorsCleanly": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestPlainModePrintsFullVersionTags": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestNonTTYOutputFallsBackToPlainMode": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestLegitimateFlagLikeFilenamesStillWork": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestNarrowInteractiveTerminalFallsBackToPlainOutput": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestPlainOutputSelectionThreshold": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestInteractiveTableRendersFullVersionTags": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestInteractiveEnterPinsSelectedSnapshot": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestInteractiveHeadFailureKeepsCheckMarkAndAllowsQuit": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestInteractiveLogReportsHeadFailuresOnExit": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestInteractiveLogQuitCancelsBlockedHeadMutation": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    },
+    "TestNarrowWindowSizeMsgSwitchesToPlainFallback": {
+      "status": "out_of_scope",
+      "blood_tests": [],
+      "differential_scenarios": [],
+      "rationale": "Go op CLI/interactive browser excluded; Blood read-mount has no op command."
+    }
+  }
+}

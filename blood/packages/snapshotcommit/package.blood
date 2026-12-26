@@ -1,0 +1,11 @@
+/// Snapshot Commit state machine, Candidate digest, and protocol pieces (write slice).
+Package {
+    name: "snapshotcommit"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "metadata", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "objectstore", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

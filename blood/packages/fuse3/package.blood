@@ -1,0 +1,31 @@
+/// Low-level libfuse3 binding, C shim, deferred request bridge, and neutral Backend surface.
+Package {
+    name: "fuse3"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "qfs_start",
+            "qfs_recv",
+            "qfs_interrupted",
+            "qfs_stopping",
+            "qfs_reply_err",
+            "qfs_reply_entry",
+            "qfs_reply_attr",
+            "qfs_reply_open",
+            "qfs_reply_buf",
+            "qfs_reply_write",
+            "qfs_reply_creat",
+            "qfs_write_data",
+            "qfs_dir_reset",
+            "qfs_dir_add",
+            "qfs_dir_done",
+            "qfs_finish",
+        ]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-I/usr/include/fuse3", "-DFUSE_USE_VERSION=31"]
+            libs: ["fuse3"]
+        }
+    }
+}

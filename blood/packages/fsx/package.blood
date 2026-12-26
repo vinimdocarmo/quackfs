@@ -1,0 +1,9 @@
+/// Protocol-neutral FUSE operation and domain node semantics.
+Package {
+    name: "fsx"
+    src: "."
+    caps: [.Clock]
+    deps: [
+        Dep { name: "model" }
+    ]
+}

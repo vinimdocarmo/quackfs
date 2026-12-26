@@ -1,0 +1,451 @@
+/// Live S3 client operations over the shared HTTP Reactor.
+namespace s3;
+
+pub const GET_PREFIX: str = "error retrieving data from S3: ";
+pub const GET_BODY_PREFIX: str = "error reading data from S3 response: ";
+pub const UPLOAD_PREFIX: str = "failed to upload data to S3: ";
+
+/// Configured S3 client with an atomic retry-token quota.
+pub struct Client {
+    priv config: Config,
+    priv quota: std.sync.Atomic<u64>,
+}
+
+pub fn Client.new(config: Config) -> Result<Client, Error> {
+    Config.validate(config)?
+    let quota: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(config.retry_quota)
+    Result.Ok(Client { config: config.clone(), quota })
+}
+
+pub fn Client.close(move client: Client) {
+    let Client { config, quota } = move client
+    let _ = std.sync.Atomic.into_inner<u64>(move quota)
+    Config.clear_secrets(mut config)
+}
+
+pub fn Client.quota_remaining(client: Client) -> u64 {
+    std.sync.Atomic.load<u64>(client.quota, std.sync.Ordering.Acquire)
+}
+
+pub fn Client.take_retry(client: Client) -> bool {
+    if client.config.retry_quota == 0u64 {
+        return true
+    }
+    loop {
+        let cur: u64 = std.sync.Atomic.load<u64>(client.quota, std.sync.Ordering.Acquire)
+        if cur == 0u64 {
+            break false
+        }
+        let (prev, ok): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            client.quota,
+            cur,
+            cur - 1u64,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if ok {
+            break true
+        }
+        let _ = prev
+    }
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } {
+    let res: Result<Vec<u8>, std.os.Errno> = try {
+        .Ok(std.sys.Random.bytes(8u64)?)
+    } catch { e => .Err(e) }
+    match move res {
+        .Ok(bytes) => if bytes.len() >= 8u64 { std.bytes.load_u64_le(bytes, 0u64) } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn current_amz_date() -> str needs { std.sys.Clock } {
+    let now = std.time.utc(std.sys.Clock.wall())
+    let base: str = std.time.format_civil(now, "%Y%m%dT%H%M%S")
+    "${base}Z"
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn map_client_error(e: http.ClientError) -> Error {
+    let detail: str = std.text.show(e)
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => Error { kind: Kind.Cancelled },
+            http.RequestError.Connect { detail } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: true } },
+            http.RequestError.Dns { host, detail } => Error { kind: Kind.Transport { detail: "dns ${host}: ${detail}", retryable: true } },
+            http.RequestError.Timeout { phase } => Error { kind: Kind.Transport { detail: "timeout ($phase): ${detail}", retryable: true } },
+            http.RequestError.Transport { detail } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: true } },
+            http.RequestError.BodyRead { detail } => Error { kind: Kind.BodyRead { detail: detail.clone() } },
+            http.RequestError.Tls { detail, .. } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: false } },
+            http.RequestError.InvalidUrl { .. }
+            | http.RequestError.InvalidHeader { .. }
+            | http.RequestError.Insecure
+            | http.RequestError.Downgrade { .. }
+            | http.RequestError.BadRedirect { .. }
+            | http.RequestError.TooManyRedirects { .. } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: false } },
+        },
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { seen, max } => Error { kind: Kind.BodyTooLarge { seen, max } },
+            http.ResponseError.Status => Error { kind: Kind.Transport { detail: detail.clone(), retryable: false } },
+            http.ResponseError.Decode { detail } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: false } },
+            http.ResponseError.Malformed { detail } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: false } },
+        },
+    }
+}
+
+priv fn Error.is_retryable_transport(e: Error) -> bool {
+    match e.kind {
+        Kind.Transport { retryable, .. } => retryable,
+        _ => false,
+    }
+}
+
+priv fn bounded_snippet(body: [u8]) -> str {
+    if body.len() == 0u64 {
+        return "".clone()
+    }
+    let n: u64 = if body.len() > 200u64 { 200u64 } else { body.len() }
+    std.text.from_utf8_lossy(body[0u64..n])
+}
+
+priv fn parse_info_best_effort(body: [u8]) -> (ErrorInfo, str) {
+    let parsed: Result<ErrorInfo, Error> = try {
+        .Ok(parse_error_xml(body)?)
+    } catch { e => .Err(move e) }
+    match move parsed {
+        .Ok(info) => (move info, "".clone()),
+        .Err(_) => (ErrorInfo { code: "", message: "", request_id: "", condition: "" }, bounded_snippet(body)),
+    }
+}
+
+priv fn http_error_from_response(status: u16, body: [u8]) -> (Error, str) {
+    let (info, detail): (ErrorInfo, str) = parse_info_best_effort(body)
+    let code: str = info.code.clone()
+    let e: Error = Error {
+        kind: Kind.Http {
+            status,
+            code: info.code,
+            message: info.message,
+            request_id: info.request_id,
+            condition: info.condition,
+            detail,
+        },
+    }
+    (e, code)
+}
+
+priv fn sleep_retry(client: Client, class: RetryClass, retry_index: u64, retry_after: Option<str>) -> () needs { std.sys.Clock, std.sys.Random } {
+    let delay: u64 = match retry_after {
+        Option.Some(raw) => match retry_after_delay_ms(raw, client.config.max_backoff_ms) {
+            Option.Some(v) => v,
+            Option.None => backoff_delay_ms(class, retry_index, random_u64(), client.config.max_backoff_ms),
+        },
+        Option.None => backoff_delay_ms(class, retry_index, random_u64(), client.config.max_backoff_ms),
+    }
+    let remaining: u64 = delay
+    while remaining > 0u64 && !std.tasks.scope_cancelled() {
+        let step: u64 = if remaining > 5u64 { 5u64 } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining -= step
+    }
+}
+
+priv fn build_request(
+    signed: Signed,
+    method: http.Method,
+    move body: http.ClientBody,
+    max_response_bytes: u64,
+) -> Result<http.ClientRequest, Error> {
+    let req: http.ClientRequest = http.ClientRequest.new(method, signed.url.clone())
+    for h in signed.headers {
+        let next: Result<http.ClientRequest, http.InvalidHeader> = try {
+            .Ok(req.with_header(h.name, h.value)?)
+        } catch { e => .Err(e) }
+        match move next {
+            .Ok(r) => req = r,
+            .Err(_) => return Result.Err(err(Kind.Config { detail: "invalid request header" })),
+        }
+    }
+    let req_body: http.ClientRequest = match move body {
+        http.ClientBody.Empty => req,
+        http.ClientBody.Bytes { data } => req.with_bytes_body(move data),
+        http.ClientBody.Text { data } => req.with_text_body(data),
+        http.ClientBody.Json { data } => req.with_json_body(data),
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+    Result.Ok(req_body.with_timeout(timeout).with_max_response_bytes(max_response_bytes))
+}
+
+priv fn send_once(
+    client: Client,
+    method: str,
+    method_enum: http.Method,
+    url: str,
+    headers: Vec<Header>,
+    payload_hash: str,
+    move body: http.ClientBody,
+    max_response_bytes: u64,
+) -> Result<http.ClientResponse, Error> needs { http.Client, std.sys.Clock } {
+    let amz_date: str = current_amz_date()
+    let signed: Signed = sign_request(client.config, method, url, headers, payload_hash, amz_date)?
+    let req: http.ClientRequest = build_request(signed, method_enum, move body, max_response_bytes)?
+    let res: Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch { e => .Err(move e) }
+    match move res {
+        .Ok(resp) => Result.Ok(resp),
+        .Err(ce) => Result.Err(map_client_error(ce)),
+    }
+}
+
+/// Fetch an inclusive byte range. Strictly requires HTTP 206 for ranged GETs.
+pub fn Client.get_object(
+    client: Client,
+    key: str,
+    data_range: [u64; 2],
+) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let lo: u64 = data_range[0]
+    let hi: u64 = data_range[1]
+    if lo > hi {
+        fail err(Kind.InvalidRange { detail: "invalid data range: [${lo} ${hi}]" })
+    }
+    let url: str = match build_object_url(client.config, key) {
+        Result.Ok(u) => u,
+        Result.Err(e) => fail with_context(e, GET_PREFIX),
+    }
+    let diff: u64 = hi - lo
+    let expected: u64 = if diff == std.u64.MAX { std.u64.MAX } else { diff + 1u64 }
+    let max_response_bytes: u64 = if expected > std.u64.MAX - ERROR_BODY_ALLOWANCE { std.u64.MAX } else { expected + ERROR_BODY_ALLOWANCE }
+    let range_value: str = "bytes=${lo}-${hi}"
+    let headers: Vec<Header> = [Header { name: "Range".clone(), value: range_value }]
+    let payload_hash: str = empty_payload_hash()
+    let result: Vec<u8> = loop (attempt: u64 = 1u64) {
+        if std.tasks.scope_cancelled() {
+            fail with_context(err(Kind.Cancelled), GET_PREFIX)
+        }
+        let send: Result<http.ClientResponse, Error> = send_once(
+            client,
+            "GET",
+            http.Method.Get,
+            url,
+            headers,
+            payload_hash,
+            http.ClientBody.Empty,
+            max_response_bytes,
+        )
+        match move send {
+            Result.Err(ce) => {
+                let e: Error = ce
+                if e.is_cancelled() {
+                    fail with_context(e, GET_PREFIX)
+                }
+                let retry: bool = e.is_retryable_transport() && attempt < client.config.max_attempts && Client.take_retry(client)
+                if retry {
+                    sleep_retry(client, RetryClass.Transient, attempt, Option.None)
+                    continue(attempt + 1u64)
+                }
+                if e.kind is Kind.BodyRead {
+                    fail with_context(e, GET_BODY_PREFIX)
+                }
+                fail with_context(e, GET_PREFIX)
+            }
+            Result.Ok(resp) => {
+                let status: u16 = resp.status
+                if status == 206u16 {
+                    break resp.body
+                }
+                if status == 200u16 {
+                    let e: Error = Error {
+                        kind: Kind.Http {
+                            status: 200u16,
+                            code: "".clone(),
+                            message: "expected HTTP 206 Partial Content".clone(),
+                            request_id: "".clone(),
+                            condition: "".clone(),
+                            detail: "".clone(),
+                        },
+                    }
+                    fail with_context(e, GET_PREFIX)
+                }
+                let retry_after: Option<str> = resp.header("Retry-After")
+                let (e, code): (Error, str) = http_error_from_response(status, resp.body.view_of())
+                let class: RetryClass = classify_retry_status(status, code)
+                if class != RetryClass.None && attempt < client.config.max_attempts && Client.take_retry(client) {
+                    sleep_retry(client, class, attempt, retry_after)
+                    continue(attempt + 1u64)
+                }
+                fail with_context(e, GET_PREFIX)
+            }
+        }
+    }
+    if std.tasks.scope_cancelled() {
+        fail with_context(err(Kind.Cancelled), GET_PREFIX)
+    }
+    result
+}
+
+/// HEAD an object; succeeds on any 2xx. Used by PUT reconciliation and tests.
+pub fn Client.head_object(client: Client, key: str) -> () needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let url: str = match build_object_url(client.config, key) {
+        Result.Ok(u) => u,
+        Result.Err(e) => fail e,
+    }
+    let payload_hash: str = empty_payload_hash()
+    loop (attempt: u64 = 1u64) {
+        if std.tasks.scope_cancelled() {
+            fail err(Kind.Cancelled)
+        }
+        let send: Result<http.ClientResponse, Error> = send_once(
+            client,
+            "HEAD",
+            http.Method.Head,
+            url,
+            [],
+            payload_hash,
+            http.ClientBody.Empty,
+            0u64,
+        )
+        match move send {
+            Result.Err(ce) => {
+                let e: Error = ce
+                if e.is_cancelled() {
+                    fail e
+                }
+                let retry: bool = e.is_retryable_transport() && attempt < client.config.max_attempts && Client.take_retry(client)
+                if retry {
+                    sleep_retry(client, RetryClass.Transient, attempt, Option.None)
+                    continue(attempt + 1u64)
+                }
+                fail e
+            }
+            Result.Ok(resp) => {
+                let status: u16 = resp.status
+                if status >= 200u16 && status < 300u16 {
+                    return
+                }
+                let retry_after: Option<str> = resp.header("Retry-After")
+                let hcode: Option<str> = resp.header("x-amz-error-code")
+                let hmsg: Option<str> = resp.header("x-amz-error-message")
+                let (e, code): (Error, str) = http_error_from_response(status, resp.body.view_of())
+                let class: RetryClass = if code.len() > 0u64 {
+                    classify_retry_status(status, code)
+                } else {
+                    match hcode {
+                        Option.Some(c) => classify_retry_status(status, c),
+                        Option.None => classify_retry_status(status, ""),
+                    }
+                }
+                if class != RetryClass.None && attempt < client.config.max_attempts && Client.take_retry(client) {
+                    sleep_retry(client, class, attempt, retry_after)
+                    continue(attempt + 1u64)
+                }
+                let final_err: Error = match e.kind {
+                    Kind.Http { status: s, code: c, message: m, request_id: rid, condition: cond, detail } => Error {
+                        kind: Kind.Http {
+                            status: s,
+                            code: if c.len() > 0u64 { c.clone() } else { hcode ?? "".clone() },
+                            message: if m.len() > 0u64 { m.clone() } else { hmsg ?? "".clone() },
+                            request_id: rid.clone(),
+                            condition: cond.clone(),
+                            detail: detail.clone(),
+                        },
+                        context: e.context.clone(),
+                    },
+                    _ => e,
+                }
+                fail final_err
+            }
+        }
+    }
+}
+
+/// Conditional no-clobber PUT with CRC32 and HEAD reconciliation.
+pub fn Client.put_object(client: Client, key: str, data: [u8]) -> () needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let url: str = match build_object_url(client.config, key) {
+        Result.Ok(u) => u,
+        Result.Err(e) => fail with_context(e, UPLOAD_PREFIX),
+    }
+    let payload_hash: str = std.enc.hex_32(std.crypto.sha256(data))
+    let headers: Vec<Header> = [
+        Header { name: "If-None-Match".clone(), value: "*".clone() },
+        Header { name: "x-amz-sdk-checksum-algorithm".clone(), value: "CRC32".clone() },
+        Header { name: "x-amz-checksum-crc32".clone(), value: crc32_header_value(data) },
+        Header { name: "Content-Type".clone(), value: "application/octet-stream".clone() },
+    ]
+    let outcome: Result<(), Error> = loop (attempt: u64 = 1u64) {
+        if std.tasks.scope_cancelled() {
+            break Result.Err(with_context(err(Kind.Cancelled), UPLOAD_PREFIX))
+        }
+        let body_vec: Vec<u8> = copy_bytes(data)
+        let send: Result<http.ClientResponse, Error> = send_once(
+            client,
+            "PUT",
+            http.Method.Put,
+            url,
+            headers,
+            payload_hash,
+            http.ClientBody.Bytes { data: move body_vec },
+            ERROR_BODY_ALLOWANCE,
+        )
+        match move send {
+            Result.Err(ce) => {
+                let e: Error = ce
+                if e.is_cancelled() {
+                    break Result.Err(with_context(e, UPLOAD_PREFIX))
+                }
+                let retry: bool = e.is_retryable_transport() && attempt < client.config.max_attempts && Client.take_retry(client)
+                if retry {
+                    sleep_retry(client, RetryClass.Transient, attempt, Option.None)
+                    continue(attempt + 1u64)
+                }
+                break Result.Err(with_context(e, UPLOAD_PREFIX))
+            }
+            Result.Ok(resp) => {
+                let status: u16 = resp.status
+                if status >= 200u16 && status < 300u16 {
+                    break Result.Ok(())
+                }
+                let retry_after: Option<str> = resp.header("Retry-After")
+                let (e, code): (Error, str) = http_error_from_response(status, resp.body.view_of())
+                if status == 412u16 && code == "PreconditionFailed" {
+                    break Result.Ok(())
+                }
+                let class: RetryClass = classify_retry_status(status, code)
+                if class != RetryClass.None && attempt < client.config.max_attempts && Client.take_retry(client) {
+                    sleep_retry(client, class, attempt, retry_after)
+                    continue(attempt + 1u64)
+                }
+                break Result.Err(with_context(e, UPLOAD_PREFIX))
+            }
+        }
+    }
+    match move outcome {
+        Result.Ok(()) => ()
+        Result.Err(orig) => {
+            if orig.is_cancelled() {
+                fail orig
+            }
+            if std.tasks.scope_cancelled() {
+                fail with_context(err(Kind.Cancelled), UPLOAD_PREFIX)
+            }
+            let head_res: Result<(), Error> = try {
+                .Ok(Client.head_object(client, key)?)
+            } catch { e => .Err(move e) }
+            match move head_res {
+                Result.Ok(()) => ()
+                Result.Err(he) => {
+                    if he.is_cancelled() {
+                        fail with_context(he, UPLOAD_PREFIX)
+                    }
+                    fail orig
+                }
+            }
+        }
+    }
+}

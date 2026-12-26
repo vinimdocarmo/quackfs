@@ -1,0 +1,11 @@
+/// Storage-facing ObjectStore service, configured S3 live layer, and memory/fault layers.
+Package {
+    name: "objectstore"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

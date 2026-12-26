@@ -1,0 +1,517 @@
+/// Local PostgreSQL adapter over pkg/sql and sql.pg.
+///
+/// The workspace package is named `qpg` because a local package named `pg` cannot coexist
+/// with the official `pg` dependency pulled in by `sql.pg`.
+namespace qpg;
+
+pub const DEFAULT_MAX_SIZE: u64 = 10u64;
+pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000u64;
+
+@derive(Copy, Eq, Show)
+pub enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyFull,
+}
+
+/// QuackFS PostgreSQL configuration. Defaults preserve the Go wiring contract.
+pub struct Config {
+    pub host: str = "localhost",
+    pub port: u16 = 5432u16,
+    pub user: str = "postgres",
+    pub password: str = "password",
+    pub database: str = "quackfs",
+    pub sslmode: SslMode = .Disable,
+    pub application_name: str = "",
+    pub max_size: u64 = DEFAULT_MAX_SIZE,
+    pub acquire_timeout_ms: u64 = DEFAULT_ACQUIRE_TIMEOUT_MS,
+    /// Server-side `statement_timeout` startup option in milliseconds; 0 leaves it unset.
+    pub statement_timeout_ms: u64 = 0u64,
+    /// Server-side `lock_timeout` startup option in milliseconds; 0 leaves it unset.
+    pub lock_timeout_ms: u64 = 0u64,
+}
+
+fn pg_sslmode(mode: SslMode) -> pg.SslMode {
+    match mode {
+        SslMode.Disable => pg.SslMode.Disable,
+        SslMode.Prefer => pg.SslMode.Prefer,
+        SslMode.Require => pg.SslMode.Require,
+        SslMode.VerifyFull => pg.SslMode.VerifyFull,
+    }
+}
+
+fn startup_options(config: Config) -> str {
+    let out: str = ""
+    if config.statement_timeout_ms > 0u64 {
+        out.push("-c statement_timeout=")
+        out.push_u64(config.statement_timeout_ms)
+    }
+    if config.lock_timeout_ms > 0u64 {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push("-c lock_timeout=")
+        out.push_u64(config.lock_timeout_ms)
+    }
+    out
+}
+
+/// SQL parameter wrapper exposed to metadata without leaking pkg/sql types.
+pub enum Param {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+pub fn param_null() -> Param { Param.Null }
+pub fn param_bool(v: bool) -> Param { Param.Bool(v) }
+pub fn param_int(v: i64) -> Param { Param.Int(v) }
+pub fn param_text(v: str) -> Param { Param.Text(v.clone()) }
+pub fn param_bytes(v: Vec<u8>) -> Param { Param.Bytes(v.clone()) }
+
+fn to_pg_param(p: Param) -> pg.Param {
+    match p {
+        Param.Null => pg.Param.null(),
+        Param.Bool(v) => pg.Param.text(if v { "true" } else { "false" }),
+        Param.Int(v) => pg.Param.text(std.text.show(v)),
+        Param.Text(v) => pg.Param.text(v),
+        Param.Bytes(v) => pg.Param.ext(17u32, false, Option.Some(v.clone())),
+    }
+}
+
+fn to_pg_params(params: [Param]) -> Vec<pg.Param> {
+    let out: Vec<pg.Param> = Vec.with_capacity<pg.Param>(params.len())
+    for p in params {
+        out.push(to_pg_param(p))
+    }
+    out
+}
+
+pub struct Row {
+    priv cells: Vec<Option<str>>,
+}
+
+fn decode_error(detail: str) -> model.DomainError {
+    model.backend_postgres("invalid metadata value: ${detail}")
+}
+
+pub fn Row.opt_text(row: Row, col: u64) -> Option<str> fails { model.DomainError } {
+    if col >= row.cells.len() {
+        fail decode_error("column index out of range")
+    }
+    match row.cells[col] {
+        Option.None => Option.None,
+        Option.Some(s) => Option.Some(s.clone()),
+    }
+}
+
+pub fn Row.text(row: Row, col: u64) -> str fails { model.DomainError } {
+    match row.opt_text(col)? {
+        Option.Some(s) => s,
+        Option.None => fail decode_error("unexpected NULL"),
+    }
+}
+
+pub fn Row.i64(row: Row, col: u64) -> i64 fails { model.DomainError } {
+    let s: str = row.text(col)?
+    try {
+        std.text.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fail decode_error("invalid i64"),
+        std.Overflow { .. } => fail decode_error("invalid i64"),
+    }
+}
+
+pub fn Row.u64(row: Row, col: u64) -> u64 fails { model.DomainError } {
+    let s: str = row.text(col)?
+    try {
+        std.text.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail decode_error("invalid u64"),
+        std.Overflow { .. } => fail decode_error("invalid u64"),
+    }
+}
+
+pub struct Pool {
+    priv inner: sql.pg.Pool,
+}
+
+fn map_pg_error(e: pg.Error) -> model.DomainError {
+    if std.tasks.scope_cancelled() {
+        return model.DomainError.Canceled
+    }
+    match e {
+        pg.Error.Server(srv) => {
+            let code: str = srv.code.clone()
+            let message: str = srv.message.clone()
+            if code == "23505" {
+                return model.DomainError.Conflict { detail: "unique violation: ${message}" }
+            }
+            if code == "57014" {
+                return model.DomainError.Backend { kind: .Postgres, detail: "timeout: ${message}" }
+            }
+            if code == "55P03" {
+                return model.DomainError.Backend { kind: .Postgres, detail: "busy: ${message}" }
+            }
+            if code == "40001" {
+                return model.DomainError.Conflict { detail: "serialization failure: ${message}" }
+            }
+            if code == "23P01" {
+                let constraint: str = srv.constraint.clone()
+                return model.DomainError.Conflict { detail: "exclusion violation (${constraint}): ${message}" }
+            }
+            model.backend_postgres("${code}: ${message}")
+        }
+        pg.Error.Io(detail) => model.backend_postgres(detail),
+        pg.Error.Protocol(detail) => model.backend_postgres(detail),
+        pg.Error.Config(detail) => model.backend_postgres(detail),
+        pg.Error.Auth(detail) => model.backend_postgres(detail),
+        pg.Error.Tls(detail) => model.backend_postgres(detail),
+        pg.Error.Codec(detail) => model.backend_postgres(detail),
+        pg.Error.Unsupported(detail) => model.backend_postgres(detail),
+        pg.Error.Closed => model.DomainError.Canceled,
+    }
+}
+
+fn map_sql_error(e: sql.Error) -> model.DomainError {
+    if std.tasks.scope_cancelled() {
+        return model.DomainError.Canceled
+    }
+    match e {
+        sql.Error.Timeout => model.DomainError.Backend { kind: .Postgres, detail: "timeout" },
+        sql.Error.Busy => model.DomainError.Backend { kind: .Postgres, detail: "busy" },
+        sql.Error.UniqueViolation => model.DomainError.Conflict { detail: "unique violation" },
+        sql.Error.ForeignKeyViolation => model.DomainError.Conflict { detail: "foreign key violation" },
+        sql.Error.Constraint => model.DomainError.Conflict { detail: "constraint violation" },
+        sql.Error.NotFound => model.DomainError.NotFound,
+        sql.Error.Connection => model.backend_postgres("connection failed"),
+        sql.Error.Transaction => model.backend_postgres("transaction failed"),
+        sql.Error.Decode => model.backend_postgres("decode failed"),
+        sql.Error.Syntax { .. } => model.backend_postgres("syntax error"),
+        sql.Error.Usage => model.backend_postgres("usage error"),
+        sql.Error.Internal => model.backend_postgres("internal error"),
+        sql.Error.MigrationMismatch { .. } => model.backend_postgres("migration mismatch"),
+    }
+}
+
+pub fn Pool.open(config: Config) -> Pool fails { model.DomainError } {
+    let pg_cfg: pg.Config = pg.Config {
+        host: config.host.clone(),
+        port: config.port,
+        user: config.user.clone(),
+        password: config.password.clone(),
+        database: config.database.clone(),
+        sslmode: pg_sslmode(config.sslmode),
+        application_name: config.application_name.clone(),
+        options: startup_options(config),
+    }
+    let pool_cfg: sql.pg.PoolConfig = sql.pg.PoolConfig {
+        pg: pg_cfg,
+        max_size: config.max_size,
+        acquire_timeout_ms: config.acquire_timeout_ms,
+        idle_ttl_ns: 0u64,
+        max_lifetime_ns: 0u64,
+        test_on_checkout: false,
+    }
+    let res: Result<sql.pg.Pool, sql.Error> = try { .Ok(sql.pg.Pool.open(pool_cfg)?) } catch { e => .Err(e) }
+    match move res {
+        .Ok(inner) => Pool { inner },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { inner } = move pool
+    sql.pg.Pool.close(move inner)
+}
+
+priv fn Pool.release_or_discard(pool: Pool, move lease: sql.pg.Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if lease.conn.is_closed() || !(lease.conn.tx_status() is .Idle) {
+        pool.inner.discard(move lease)
+    } else {
+        pool.inner.release(move lease)
+    }
+}
+
+/// Fail-fast startup connectivity probe.
+pub fn Pool.ping(pool: Pool) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
+    let lease: sql.pg.Lease = match move acquired {
+        .Ok(l) => move l,
+        .Err(e) => fail map_sql_error(e),
+    }
+    let res: Result<Vec<pg.QueryResult>, pg.Error> = try { .Ok(lease.conn.simple_query("SELECT 1")?) } catch { e => .Err(move e) }
+    match move res {
+        .Ok(_) => {
+            pool.release_or_discard(move lease)
+            ()
+        }
+        .Err(e) => {
+            pool.inner.discard(move lease)
+            fail map_pg_error(e)
+        }
+    }
+}
+
+pub fn Pool.query_all(pool: Pool, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
+    let lease: sql.pg.Lease = match move acquired {
+        .Ok(l) => move l,
+        .Err(e) => fail map_sql_error(e),
+    }
+    let pg_params: Vec<pg.Param> = to_pg_params(params)
+    let res: Result<pg.QueryResult, pg.Error> = try {
+        .Ok(lease.conn.query(sql_text, pg_params.view_of(), 0u64, pg.PrepareMode.None)?)
+    } catch { e => .Err(move e) }
+    match move res {
+        .Ok(qr) => {
+            pool.release_or_discard(move lease)
+            rows_from_result(qr)?
+        }
+        .Err(e) => {
+            pool.inner.discard(move lease)
+            fail map_pg_error(e)
+        }
+    }
+}
+
+pub fn Pool.query_opt(pool: Pool, sql_text: str, params: [Param]) -> Option<Row> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let rows: Vec<Row> = pool.query_all(sql_text, params)?
+    if rows.len() > 1u64 {
+        fail decode_error("multiple rows for query_opt")
+    }
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(Row { cells: rows[0u64].cells.clone() })
+}
+
+pub fn Pool.exec(pool: Pool, sql_text: str, params: [Param]) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
+    let lease: sql.pg.Lease = match move acquired {
+        .Ok(l) => move l,
+        .Err(e) => fail map_sql_error(e),
+    }
+    let pg_params: Vec<pg.Param> = to_pg_params(params)
+    let res: Result<i64, pg.Error> = try {
+        .Ok(lease.conn.exec(sql_text, pg_params.view_of(), 0u64, pg.PrepareMode.None)?)
+    } catch { e => .Err(move e) }
+    match move res {
+        .Ok(changes) => {
+            pool.release_or_discard(move lease)
+            changes
+        }
+        .Err(e) => {
+            pool.inner.discard(move lease)
+            fail map_pg_error(e)
+        }
+    }
+}
+
+fn rows_from_result(move qr: pg.QueryResult) -> Vec<Row> fails { model.DomainError } {
+    let out: Vec<Row> = Vec.with_capacity<Row>(qr.rows.len())
+    for values in move qr.rows {
+        let cells: Vec<Option<str>> = Vec.with_capacity<Option<str>>(values.len())
+        for cell in move values {
+            match move cell {
+                Option.None => cells.push(Option.None),
+                Option.Some(raw) => {
+                    let text: str = try {
+                        std.bytes.to_str(raw)?
+                    } catch {
+                        std.Malformed { .. } => fail decode_error("non-UTF-8 text cell"),
+                    }
+                    cells.push(Option.Some(move text))
+                }
+            }
+        }
+        out.push(Row { cells })
+    }
+    out
+}
+
+/// Explicit transaction-bound handle. Holds the single checked-out lease for the whole
+/// transaction; every query executed through `tx` reuses this connection.
+pub linear struct Tx {
+    priv lease: sql.pg.Lease,
+    priv committed: bool,
+}
+
+pub fn Tx.query_all(mut tx: Tx, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let pg_params: Vec<pg.Param> = to_pg_params(params)
+    let res: Result<pg.QueryResult, pg.Error> = try {
+        .Ok(tx.lease.conn.query(sql_text, pg_params.view_of(), 0u64, pg.PrepareMode.None)?)
+    } catch { e => .Err(move e) }
+    match move res {
+        .Ok(qr) => rows_from_result(qr)?,
+        .Err(e) => fail map_pg_error(e),
+    }
+}
+
+pub fn Tx.query_opt(mut tx: Tx, sql_text: str, params: [Param]) -> Option<Row> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let rows: Vec<Row> = tx.query_all(sql_text, params)?
+    if rows.len() > 1u64 {
+        fail decode_error("multiple rows for query_opt")
+    }
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(Row { cells: rows[0u64].cells.clone() })
+}
+
+pub fn Tx.exec(mut tx: Tx, sql_text: str, params: [Param]) -> i64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let pg_params: Vec<pg.Param> = to_pg_params(params)
+    let res: Result<i64, pg.Error> = try {
+        .Ok(tx.lease.conn.exec(sql_text, pg_params.view_of(), 0u64, pg.PrepareMode.None)?)
+    } catch { e => .Err(move e) }
+    match move res {
+        .Ok(changes) => changes,
+        .Err(e) => fail map_pg_error(e),
+    }
+}
+
+
+/// Transaction-scoped Database File advisory lock (Checkpoint/Head protocol).
+pub fn Tx.advisory_xact_lock_i64(mut tx: Tx, database_file_id: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let _rows: Vec<Row> = tx.query_all(
+        "SELECT pg_advisory_xact_lock($1::BIGINT)",
+        [param_int(database_file_id.to_i64())],
+    )?
+}
+
+/// Transaction-scoped WAL Head advisory lock: namespace 0x57414c and hashtext(filename).
+pub fn Tx.advisory_xact_lock_2i(mut tx: Tx, ns: i64, filename: str) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+    let _rows: Vec<Row> = tx.query_all(
+        "SELECT pg_advisory_xact_lock($1::integer, hashtext($2))",
+        [param_int(ns), param_text(filename)],
+    )?
+}
+
+/// Run `body` inside one READ COMMITTED read-write transaction on one leased connection.
+/// The block returns an explicit `Result` so failures stay values and no failure row escapes.
+@inline
+pub fn Pool.read_write_tx<T>(
+    pool: Pool,
+    body: |mut Tx| -> Result<T, model.DomainError> from { body },
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
+    let lease: sql.pg.Lease = match move acquired {
+        .Ok(l) => move l,
+        .Err(e) => fail map_sql_error(e),
+    }
+    let began: Result<Vec<pg.QueryResult>, pg.Error> = try {
+        .Ok(lease.conn.simple_query("BEGIN")?)
+    } catch { e => .Err(move e) }
+    match move began {
+        .Ok(_) => ()
+        .Err(e) => {
+            pool.inner.discard(move lease)
+            fail map_pg_error(e)
+        }
+    }
+    if lease.conn.is_closed() || !(lease.conn.tx_status() is .InTx) {
+        pool.inner.discard(move lease)
+        fail model.backend_postgres("transaction did not enter InTx state")
+    }
+    let handle = Tx { lease: move lease, committed: false }
+    defer {
+        let Tx { lease, committed } = move handle
+        if !committed && !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
+            let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
+                .Ok(lease.conn.simple_query("ROLLBACK")?)
+            } catch { pe => .Err(move pe) }
+        }
+        if !lease.conn.is_closed() && (lease.conn.tx_status() is .Idle) {
+            pool.inner.release(move lease)
+        } else {
+            pool.inner.discard(move lease)
+        }
+    }
+    let body_res: Result<T, model.DomainError> = body(mut handle)
+    match move body_res {
+        Result.Ok(out) => {
+            let ran: Result<Vec<pg.QueryResult>, pg.Error> = try {
+                .Ok(handle.lease.conn.simple_query("COMMIT")?)
+            } catch { e => .Err(move e) }
+            match move ran {
+                .Ok(results) => {
+                    let tag_ok: bool = results.len() == 1u64 && results[0u64].command_tag == "COMMIT"
+                    if !tag_ok || handle.lease.conn.is_closed() || !(handle.lease.conn.tx_status() is .Idle) {
+                        if std.tasks.scope_cancelled() {
+                            fail model.DomainError.Canceled
+                        }
+                        fail model.backend_postgres("failed to commit transaction")
+                    }
+                    handle.committed = true
+                    out
+                }
+                .Err(e) => fail model.backend_postgres("failed to commit transaction: ${std.text.show(e)}"),
+            }
+        }
+        Result.Err(err) => fail err,
+    }
+}
+
+/// Run `body` inside one REPEATABLE READ READ ONLY transaction on one leased connection.
+/// The block returns an explicit `Result` so failures stay values and no open failure row
+/// escapes. Commits on `Ok`; rolls back and returns/discards the lease on `Err`.
+@inline
+pub fn Pool.read_tx<T>(
+    pool: Pool,
+    body: |mut Tx| -> Result<T, model.DomainError> from { body },
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+    let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
+    let lease: sql.pg.Lease = match move acquired {
+        .Ok(l) => move l,
+        .Err(e) => fail map_sql_error(e),
+    }
+    let begin_sql: str = pg.format_begin_sql(pg.TxOptions { isolation: .RepeatableRead, read_only: true, deferrable: false })
+    let began: Result<Vec<pg.QueryResult>, pg.Error> = try {
+        .Ok(lease.conn.simple_query(begin_sql)?)
+    } catch { e => .Err(move e) }
+    match move began {
+        .Ok(_) => ()
+        .Err(e) => {
+            pool.inner.discard(move lease)
+            fail map_pg_error(e)
+        }
+    }
+    if lease.conn.is_closed() || !(lease.conn.tx_status() is .InTx) {
+        pool.inner.discard(move lease)
+        fail model.backend_postgres("transaction did not enter InTx state")
+    }
+    let handle = Tx { lease: move lease, committed: false }
+    defer {
+        let Tx { lease, committed } = move handle
+        if !committed && !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
+            let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
+                .Ok(lease.conn.simple_query("ROLLBACK")?)
+            } catch { pe => .Err(move pe) }
+        }
+        if !lease.conn.is_closed() && (lease.conn.tx_status() is .Idle) {
+            pool.inner.release(move lease)
+        } else {
+            pool.inner.discard(move lease)
+        }
+    }
+    let body_res: Result<T, model.DomainError> = body(mut handle)
+    match move body_res {
+        Result.Ok(out) => {
+            let ran: Result<Vec<pg.QueryResult>, pg.Error> = try {
+                .Ok(handle.lease.conn.simple_query("COMMIT")?)
+            } catch { e => .Err(move e) }
+            match move ran {
+                .Ok(results) => {
+                    let tag_ok: bool = results.len() == 1u64 && results[0u64].command_tag == "COMMIT"
+                    if !tag_ok || handle.lease.conn.is_closed() || !(handle.lease.conn.tx_status() is .Idle) {
+                        if std.tasks.scope_cancelled() {
+                            fail model.DomainError.Canceled
+                        }
+                        fail model.backend_postgres("failed to commit transaction")
+                    }
+                    handle.committed = true
+                    out
+                }
+                .Err(e) => fail model.backend_postgres("failed to commit transaction: ${std.text.show(e)}"),
+            }
+        }
+        Result.Err(err) => fail err,
+    }
+}

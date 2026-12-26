@@ -1,0 +1,163 @@
+/// QuackFS mount executable: Go-compatible flags/banner/lifecycle over wiring + fuse3.
+namespace quackfs;
+
+const BANNER: str = "\n  __\n>(o )___\n (  ._> /\n  '---'\nDifferential Storage System for DuckDB\n\t\n";
+
+fn env_u64(name: str, default: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(v) => {
+            let parsed: Result<u64, std.Malformed> = try {
+                .Ok(std.num.parse_u64(v)?)
+            } catch {
+                std.Malformed { .. } => .Err(std.Malformed { at: 0u64 }),
+                std.Overflow { .. } => .Err(std.Malformed { at: 0u64 }),
+            }
+            match move parsed {
+                Result.Ok(n) => if n == 0u64 { default } else { n },
+                Result.Err(_) => default,
+            }
+        }
+        Option.None => default,
+    }
+}
+
+fn print_usage(home: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage of quackfs:")
+    std.sys.Stdio.eprintln("  -mount string")
+    std.sys.Stdio.eprintln("        Mount point for the FUSE filesystem")
+    std.sys.Stdio.eprintln("  -wal-path string")
+    std.sys.Stdio.eprintln("        Directory for WAL Files (default \"$home\")")
+}
+
+fn usage_error(msg: str, home: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    print_usage(home)
+    2u8
+}
+
+fn log_fatal(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$msg")
+    1u8
+}
+
+fn flag_value(args: Vec<str>, index: u64, prefix_len: u64, name: str) -> Result<(str, u64), str> {
+    let arg: str = args[index].clone()
+    if arg.len() > prefix_len && arg.byte(prefix_len) == '=' {
+        return Result.Ok((arg[prefix_len + 1u64..arg.len()].clone(), index + 1u64))
+    }
+    if index + 1u64 >= args.len() {
+        return Result.Err("flag needs an argument: $name")
+    }
+    Result.Ok((args[index + 1u64].clone(), index + 2u64))
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let home: str = match std.sys.home_dir() {
+        Option.Some(h) => h,
+        Option.None => return log_fatal("Failed to get home directory"),
+    }
+    let mountpoint: str = "".clone()
+    let wal_path: str = home.clone()
+    let arg_i: u64 = 0u64
+    let parsing: bool = true
+    while arg_i < args.len() {
+        let arg: str = args[arg_i].clone()
+        if arg == "--" && parsing {
+            break
+        }
+        if parsing && (arg == "-h" || arg == "--help") {
+            print_usage(home)
+            return 0u8
+        }
+        let mount_prefix_a: bool = arg == "-mount" || arg.starts_with("-mount=")
+        let mount_prefix_b: bool = arg == "--mount" || arg.starts_with("--mount=")
+        if parsing && (mount_prefix_a || mount_prefix_b) {
+            let plen: u64 = if arg.starts_with("--") { 7u64 } else { 6u64 }
+            match flag_value(args, arg_i, plen, if mount_prefix_a { "-mount" } else { "--mount" }) {
+                Result.Ok(v) => {
+                    mountpoint = v.0
+                    arg_i = v.1
+                    continue
+                }
+                Result.Err(msg) => return usage_error(msg, home),
+            }
+        }
+        let wal_prefix_a: bool = arg == "-wal-path" || arg.starts_with("-wal-path=")
+        let wal_prefix_b: bool = arg == "--wal-path" || arg.starts_with("--wal-path=")
+        if parsing && (wal_prefix_a || wal_prefix_b) {
+            let plen: u64 = if arg.starts_with("--") { 10u64 } else { 9u64 }
+            match flag_value(args, arg_i, plen, if wal_prefix_a { "-wal-path" } else { "--wal-path" }) {
+                Result.Ok(v) => {
+                    wal_path = v.0
+                    arg_i = v.1
+                    continue
+                }
+                Result.Err(msg) => return usage_error(msg, home),
+            }
+        }
+        if parsing && arg.starts_with("-") {
+            return usage_error("flag provided but not defined: $arg", home)
+        }
+        parsing = false
+        arg_i += 1u64
+    }
+    if mountpoint.len() == 0u64 {
+        return log_fatal("Usage: ./quackfs -mount <mountpoint>")
+    }
+
+    let banner_res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Stdio.write_out(BANNER)?)
+    } catch { e => .Err(move e) }
+    let _ = move banner_res
+
+    let runtime: wiring.RuntimeConfig = wiring.RuntimeConfig.from_env()
+    let s3_client: s3.Client = match try wiring.open_s3_client(runtime) {
+        Result.Ok(c) => move c,
+        Result.Err(e) => return log_fatal("Failed to open storage: ${model.DomainError.message(e)}"),
+    }
+    let reac_cfg: http.ClientReactorConfig = match wiring.RuntimeConfig.reactor_config(runtime) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            s3.Client.close(move s3_client)
+            return log_fatal("Failed to open storage: ${model.DomainError.message(e)}")
+        }
+    }
+
+    let slots: u64 = env_u64("QUACKFS_SLOTS", 16u64)
+    let workers: u64 = env_u64("QUACKFS_WORKERS", 16u64)
+    let readers: u64 = env_u64("QUACKFS_READERS", 2u64)
+    let capacity: i64 = if slots > 64u64 { 64i64 } else { slots.to_i64() }
+    let readers_i: i64 = if readers > 8u64 { 8i64 } else { readers.to_i64() }
+
+    provide { std.mem.Arena } {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let mgr = match try wiring.open_manager(runtime) {
+                Result.Ok(m) => move m,
+                Result.Err(e) => {
+                    s3.Client.close(move s3_client)
+                    return log_fatal("Failed to open storage: ${model.DomainError.message(e)}")
+                }
+            }
+            std.sys.Stdio.eprintln("INFO Using PostgreSQL for metadata host=${runtime.postgres_host}")
+            std.sys.Stdio.eprintln("INFO Using S3 for data storage endpoint=${runtime.s3_endpoint} bucket=${runtime.s3_bucket} region=${runtime.s3_region}")
+
+            provide { http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty, wiring.ObjectStoreLive(move s3_client), wiring.StorageLive(move mgr) } {
+                let fs: fsx.Fs = fsx.Fs.new()
+                provide { fuse3.Shim, quackfs.BackendLive(move fs) } {
+                    let cm: std.ffi.CStr = match try std.ffi.CStr.from_str(mountpoint) {
+                        Result.Ok(c) => move c,
+                        Result.Err(_) => return log_fatal("Failed to mount FUSE: invalid mountpoint"),
+                    }
+                    std.sys.Stdio.eprintln("INFO FUSE filesystem mounted mountpoint=$mountpoint")
+                    std.sys.Stdio.eprintln("INFO Storing WAL File in path=$wal_path")
+                    let rc: i32 = fuse3.serve(cm, capacity, readers_i, workers, c"")
+                    if rc != 0i32 {
+                        return log_fatal("Failed to serve FUSE FS")
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}

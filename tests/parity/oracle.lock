@@ -1,0 +1,9 @@
+{
+  "read-mount": {
+    "kind": "go",
+    "repository": "vinimdocarmo/quackfs",
+    "commit": "388430245322a23799eaab1acc2b7a6e2bd0e2f5",
+    "subject": "Align QuackFS with the storage glossary (#63)"
+  },
+  "write-and-checkpoint": null
+}

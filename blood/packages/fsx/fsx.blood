@@ -1,0 +1,222 @@
+/// Protocol-neutral FUSE node and operation semantics (read-mount slice).
+namespace fsx;
+
+pub const ROOT_MODE: u64 = 0o755u64;
+pub const FILE_MODE: u64 = 0o644u64;
+pub const ROOT_VALID_NS: u64 = 1_000_000_000u64;
+pub const DB_ENTRY_TIMEOUT_NS: u64 = 60_000_000_000u64;
+
+/// Node kind as seen by the neutral backend.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Dir,
+    DbFile,
+}
+
+/// Protocol-neutral attribute snapshot.
+@derive(Eq, Show)
+pub struct Attr {
+    pub kind: NodeKind,
+    pub mode: u64,
+    pub size: u64,
+    pub atime: std.time.Timestamp,
+    pub mtime: std.time.Timestamp,
+    pub ctime: std.time.Timestamp,
+    pub valid_ns: u64,
+    pub nlink: u64,
+}
+
+/// Result of looking up a child of the root directory.
+@derive(Eq, Show)
+pub struct LookupResult {
+    pub kind: NodeKind,
+    pub attr: Attr,
+    pub entry_timeout_ns: u64,
+}
+
+pub struct DirEntry {
+    pub name: str,
+}
+
+pub struct FileRef {
+    pub id: u64,
+    pub name: str,
+}
+
+/// Storage-facing Database File seam owned by fsx.
+pub shareable service FileStore {
+    fn size_of(filename: str) -> u64 fails { model.DomainError };
+    fn insert_database_file(name: str) -> u64 fails { model.DomainError };
+    fn get_all_database_files() -> Vec<FileRef> fails { model.DomainError };
+    fn read_file(filename: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError };
+    fn write_file(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError };
+}
+
+/// WAL File seam owned by fsx (live implementation arrives in write-and-checkpoint).
+pub shareable service WalStore {
+    fn check_writable(filename: str) -> () fails { model.DomainError };
+    fn create(filename: str) -> () fails { model.DomainError };
+    fn exists(filename: str) -> bool fails { model.DomainError };
+    fn get_file_size(filename: str) -> u64 fails { model.DomainError };
+    fn get_mod_time(filename: str) -> std.time.Timestamp fails { model.DomainError };
+    fn list_wal_files() -> Vec<str> fails { model.DomainError };
+    fn remove(filename: str) -> () fails { model.DomainError };
+    fn read(filename: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError };
+    fn sync(filename: str) -> () fails { model.DomainError };
+    fn write(filename: str, data: [u8], offset: u64) -> u64 fails { model.DomainError };
+}
+
+pub struct DbFileState {
+    priv created: std.time.Timestamp,
+    priv modified: std.time.Timestamp,
+    priv accessed: std.time.Timestamp,
+}
+
+/// Domain filesystem state: per-node timestamps and per-file synchronization.
+pub struct Fs {
+    priv nodes: std.sync.Shared<std.sync.Mutex<std.Map<str, DbFileState>>>,
+}
+
+pub fn Fs.new() -> Fs {
+    let map: std.Map<str, DbFileState> = std.Map.new<str, DbFileState>()
+    Fs { nodes: std.sync.Shared.new_mutex<std.Map<str, DbFileState>>(move map) }
+}
+
+pub fn Fs.close(move fs: Fs) {
+    let Fs { nodes } = move fs
+    std.sync.Shared.release_mutex<std.Map<str, DbFileState>>(move nodes)
+}
+
+fn now() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.sys.Clock.wall()
+}
+
+pub fn Fs.root_attr(fs: Fs) -> Attr needs { std.sys.Clock } {
+    let _ = fs
+    let t: std.time.Timestamp = now()
+    Attr {
+        kind: NodeKind.Dir,
+        mode: ROOT_MODE,
+        size: 0u64,
+        atime: t,
+        mtime: t,
+        ctime: t,
+        valid_ns: ROOT_VALID_NS,
+        nlink: 1u64,
+    }
+}
+
+/// Lookup of a valid Database File name. Invalid names yield NotFound (ENOENT).
+pub fn Fs.lookup(fs: Fs, name: str) -> LookupResult needs { FileStore, std.sys.Clock } fails { model.DomainError } {
+    if !model.is_valid_file_name(name) {
+        fail model.DomainError.NotFound
+    }
+    if model.is_wal_file(name) {
+        fail model.DomainError.NotFound
+    }
+    let size: u64 = FileStore.size_of(name)?
+    let t: std.time.Timestamp = now()
+    let state = DbFileState { created: t, modified: t, accessed: t }
+    std.sync.Shared.with_mutex<std.Map<str, DbFileState>, ()>(fs.nodes, |mut map: std.Map<str, DbFileState>| {
+        map.insert(name.clone(), move state)
+    })
+    LookupResult {
+        kind: NodeKind.DbFile,
+        attr: Attr {
+            kind: NodeKind.DbFile,
+            mode: FILE_MODE,
+            size,
+            atime: t,
+            mtime: t,
+            ctime: t,
+            valid_ns: 0u64,
+            nlink: 1u64,
+        },
+        entry_timeout_ns: DB_ENTRY_TIMEOUT_NS,
+    }
+}
+
+fn lookup_state(fs: Fs, name: str) -> Option<DbFileState> {
+    std.sync.Shared.with_mutex<std.Map<str, DbFileState>, Option<DbFileState>>(fs.nodes, |mut map: std.Map<str, DbFileState>| -> Option<DbFileState> {
+        match map.get_view_str(name) {
+            Option.Some(st) => Option.Some(DbFileState { created: st.created, modified: st.modified, accessed: st.accessed }),
+            Option.None => Option.None,
+        }
+    })
+}
+
+pub fn Fs.attr(fs: Fs, name: str) -> Attr needs { FileStore } fails { model.DomainError } {
+    let st: DbFileState = match lookup_state(fs, name) {
+        Option.Some(s) => s,
+        Option.None => fail model.DomainError.NotFound,
+    }
+    let size: u64 = FileStore.size_of(name)?
+    Attr {
+        kind: NodeKind.DbFile,
+        mode: FILE_MODE,
+        size,
+        atime: st.accessed,
+        mtime: st.modified,
+        ctime: st.created,
+        valid_ns: 0u64,
+        nlink: 1u64,
+    }
+}
+
+/// Open always succeeds and marks direct I/O in the backend.
+pub fn Fs.open(fs: Fs, name: str) -> () {
+    let _ = fs
+    let _ = name
+    ()
+}
+
+pub fn Fs.read(fs: Fs, name: str, offset: u64, size: u64) -> Vec<u8> needs { FileStore } fails { model.DomainError } {
+    let _ = fs
+    FileStore.read_file(name, offset, size)?
+}
+
+pub fn Fs.write(fs: Fs, name: str, data: [u8], offset: u64) -> u64 needs { FileStore, std.sys.Clock } fails { model.DomainError } {
+    FileStore.write_file(name, data, offset)?
+    let t: std.time.Timestamp = now()
+    std.sync.Shared.with_mutex<std.Map<str, DbFileState>, ()>(fs.nodes, |mut map: std.Map<str, DbFileState>| {
+        match map.get_view_str(name) {
+            Option.Some(st) => {
+                let updated = DbFileState { created: st.created, modified: t, accessed: st.accessed }
+                map.insert(name.clone(), move updated)
+            }
+            Option.None => (),
+        }
+    })
+    data.len()
+}
+
+/// ReadDirAll lists Database Files in database order, excluding WAL names.
+pub fn Fs.read_dir(fs: Fs) -> Vec<DirEntry> needs { FileStore } fails { model.DomainError } {
+    let _ = fs
+    let files: Vec<FileRef> = FileStore.get_all_database_files()?
+    let out: Vec<DirEntry> = Vec.with_capacity<DirEntry>(files.len())
+    for f in files {
+        if model.is_wal_file(f.name) {
+            continue
+        }
+        out.push(DirEntry { name: f.name.clone() })
+    }
+    out
+}
+
+pub fn Fs.release(fs: Fs, name: str) -> () {
+    let _ = fs
+    let _ = name
+    ()
+}
+
+pub fn Fs.fsync(fs: Fs, name: str) -> () {
+    let _ = fs
+    let _ = name
+    ()
+}
+
+/// Database File setattr is a successful no-op replying current attrs.
+pub fn Fs.setattr(fs: Fs, name: str) -> Attr needs { FileStore } fails { model.DomainError } {
+    fs.attr(name)?
+}

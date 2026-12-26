@@ -1,0 +1,9 @@
+/// WAL File operations and narrow DatabaseWAL service contract (write slice).
+Package {
+    name: "wal"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "model" }
+    ]
+}

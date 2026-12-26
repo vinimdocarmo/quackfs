@@ -1,0 +1,190 @@
+/// Non-FFI composition: env/config parsing, runtime construction, and live layers.
+namespace wiring;
+
+fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(v) => v,
+        Option.None => default.clone(),
+    }
+}
+
+fn env_port(name: str, default: u16) -> u16 needs { std.sys.Env } {
+    let raw: str = env_or(name, "5432")
+    let parsed: Result<u16, std.Malformed> = try {
+        .Ok(std.num.parse_u16(raw)?)
+    } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0u64 }),
+        std.Overflow { .. } => .Err(std.Malformed { at: 0u64 }),
+    }
+    match move parsed {
+        Result.Ok(p) => p,
+        Result.Err(_) => default,
+    }
+}
+
+pub struct RuntimeConfig {
+    pub postgres: qpg.Config,
+    pub s3: s3.Config,
+    pub postgres_host: str,
+    pub s3_endpoint: str,
+    pub s3_bucket: str,
+    pub s3_region: str,
+}
+
+/// Parse the preserved QuackFS environment contract and defaults.
+pub fn RuntimeConfig.from_env() -> RuntimeConfig needs { std.sys.Env } {
+    let host: str = env_or("POSTGRES_HOST", "localhost")
+    let port: u16 = env_port("POSTGRES_PORT", 5432u16)
+    let user: str = env_or("POSTGRES_USER", "postgres")
+    let password: str = env_or("POSTGRES_PASSWORD", "password")
+    let database: str = env_or("POSTGRES_DB", "quackfs")
+
+    let endpoint: str = env_or("AWS_ENDPOINT_URL", "http://localhost:4566")
+    let region_name: str = env_or("AWS_REGION", "us-east-1")
+    let bucket: str = env_or("S3_BUCKET_NAME", "quackfs-bucket")
+    let access_key: str = env_or("AWS_ACCESS_KEY_ID", "test")
+    let secret_key: str = env_or("AWS_SECRET_ACCESS_KEY", "test")
+    let session_token: str = env_or("AWS_SESSION_TOKEN", "test")
+
+    let pg_cfg: qpg.Config = qpg.Config {
+        host: host.clone(),
+        port,
+        user,
+        password,
+        database,
+        sslmode: qpg.SslMode.Disable,
+    }
+    let s3_cfg: s3.Config = s3.Config {
+        endpoint: endpoint.clone(),
+        region_name: region_name.clone(),
+        bucket_name: bucket.clone(),
+        access_key,
+        secret_key,
+        session_token,
+    }
+    RuntimeConfig {
+        postgres: pg_cfg,
+        s3: s3_cfg,
+        postgres_host: host,
+        s3_endpoint: endpoint,
+        s3_bucket: bucket,
+        s3_region: region_name,
+    }
+}
+
+/// Validate S3 configuration and build the Reactor transport config for it.
+pub fn RuntimeConfig.reactor_config(config: RuntimeConfig) -> Result<http.ClientReactorConfig, model.DomainError> {
+    let res: Result<http.ClientReactorConfig, s3.Error> = s3.Config.reactor_config(config.s3)
+    match move res {
+        Result.Ok(cfg) => Result.Ok(cfg),
+        Result.Err(e) => Result.Err(model.backend_object_store("failed to configure object store: ${s3.Error.message(e)}")),
+    }
+}
+
+/// Open and ping the PostgreSQL pool, preserving Go's startup error prefixes.
+pub fn open_manager(config: RuntimeConfig) -> storage.Manager needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { model.DomainError } {
+    let opened: Result<qpg.Pool, model.DomainError> = try {
+        .Ok(qpg.Pool.open(config.postgres)?)
+    } catch { e => .Err(move e) }
+    let pool: qpg.Pool = match move opened {
+        Result.Ok(p) => move p,
+        Result.Err(e) => fail model.backend_postgres("failed to create database connection: ${model.DomainError.message(e)}"),
+    }
+    let pinged: Result<(), model.DomainError> = try {
+        .Ok(qpg.Pool.ping(pool)?)
+    } catch { e => .Err(move e) }
+    match move pinged {
+        Result.Ok(()) => (),
+        Result.Err(e) => {
+            qpg.Pool.close(move pool)
+            fail model.backend_postgres("failed to connect to database: ${model.DomainError.message(e)}")
+        }
+    }
+    storage.Manager.new(move pool)
+}
+
+/// Build a validated S3 client (snapshots config; maps config failures to the Go prefix).
+pub fn open_s3_client(config: RuntimeConfig) -> s3.Client fails { model.DomainError } {
+    let res: Result<s3.Client, s3.Error> = try {
+        .Ok(s3.Client.new(config.s3)?)
+    } catch { e => .Err(move e) }
+    match move res {
+        Result.Ok(c) => move c,
+        Result.Err(e) => fail model.backend_object_store("failed to configure object store: ${s3.Error.message(e)}"),
+    }
+}
+
+/// Live S3-backed ObjectStore layer. Clears secret material when the provide scope exits.
+pub layer ObjectStoreLive(move client: s3.Client): objectstore.ObjectStore needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    defer s3.Client.close(move client)
+
+    fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
+        let res: Result<(), s3.Error> = try {
+            .Ok(s3.Client.put_object(client, key, data)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(()) => (),
+            Result.Err(e) => fail objectstore.map_s3_error(e),
+        }
+    }
+
+    fn get_object(key: str, data_range: [u64; 2]) -> Vec<u8> fails { model.DomainError } {
+        let res: Result<Vec<u8>, s3.Error> = try {
+            .Ok(s3.Client.get_object(client, key, data_range)?)
+        } catch { e => .Err(move e) }
+        match move res {
+            Result.Ok(data) => move data,
+            Result.Err(e) => fail objectstore.map_s3_error(e),
+        }
+    }
+}
+
+/// Live FileStore layer over a concrete storage.Manager; closes storage on provide exit.
+pub layer StorageLive(move mgr: storage.Manager): fsx.FileStore needs {
+    objectstore.ObjectStore,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    defer storage.Manager.close(move mgr)
+
+    fn size_of(filename: str) -> u64 fails { model.DomainError } {
+        storage.Manager.size_of(mgr, filename)?
+    }
+
+    fn insert_database_file(name: str) -> u64 fails { model.DomainError } {
+        storage.Manager.insert_database_file(mgr, name)?
+    }
+
+    fn get_all_database_files() -> Vec<fsx.FileRef> fails { model.DomainError } {
+        let files: Vec<metadata.DatabaseFile> = storage.Manager.get_all_database_files(mgr)?
+        let out: Vec<fsx.FileRef> = Vec.with_capacity<fsx.FileRef>(files.len())
+        for f in files {
+            out.push(fsx.FileRef { id: f.id, name: f.name.clone() })
+        }
+        out
+    }
+
+    fn read_file(filename: str, offset: u64, size: u64) -> Vec<u8> fails { model.DomainError } {
+        storage.Manager.read_file(mgr, filename, offset, size)?
+    }
+
+    fn write_file(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError } {
+        storage.Manager.write_file(mgr, filename, data, offset)?
+    }
+}

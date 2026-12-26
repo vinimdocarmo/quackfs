@@ -1,0 +1,62 @@
+{
+  "id": "read-mount",
+  "issue": 86,
+  "oracle": "read-mount",
+  "description": "Read-only time-travel FUSE mount over Go-format PostgreSQL metadata and S3 Snapshot Layers.",
+  "required_blood_tests": [
+    "qpg",
+    "model",
+    "metadata",
+    "s3",
+    "objectstore",
+    "storage",
+    "fsx",
+    "wiring",
+    "fuse3",
+    "quackfs"
+  ],
+  "scenarios": [
+    {
+      "id": "mount-core",
+      "type": "equivalence",
+      "description": "CLI flags/exit codes, startup banner, mount options, root/file stat + directory listing, filename rules, full/partial/one-byte/sparse-gap/overlapping reads, real DuckDB query, direct_io, poll/ENOSYS, Head-pinned EROFS, setattr no-op, out-of-band Head switch without remount, clean fusermount3 unmount, PostgreSQL/S3 canonical state."
+    },
+    {
+      "id": "strict-range-200",
+      "type": "equivalence",
+      "description": "S3 proxy ignores Range and returns HTTP 200 with the requested bytes (proposed exception: Go accepts, Blood requires 206 and returns EIO)."
+    },
+    {
+      "id": "signal-shutdown",
+      "type": "equivalence",
+      "description": "SIGTERM/SIGINT with default disposition while serving (proposed exception: Blood drains/cancels, unmounts and exits 0; Go terminates by signal and leaves a stale mount)."
+    },
+    {
+      "id": "interrupt-acceptance",
+      "type": "blood-acceptance",
+      "description": "Kernel FUSE_INTERRUPT on stalled HTTP headers/body, active PostgreSQL wait, and withheld PostgreSQL reply with client-visible EINTR, unrelated successful read, discarded lease cleanup, saturated queue-full EAGAIN probe, and bounded shutdown."
+    }
+  ],
+  "handoff_scenarios": [],
+  "proposed_exceptions": [
+    {
+      "id": "queue-full-eagain",
+      "decision": null,
+      "status": "pending",
+      "description": "Admission slots deliberately filled by stalled requests; another valid read request arrives; Blood rejects before enqueue/backend work with EAGAIN (11)."
+    },
+    {
+      "id": "strict-range-206",
+      "decision": null,
+      "status": "pending",
+      "description": "S3 proxy ignores Range and returns HTTP 200 with the expected byte count; Go accepts, Blood requires 206 and returns EIO."
+    },
+    {
+      "id": "clean-signal-shutdown",
+      "decision": null,
+      "status": "pending",
+      "description": "SIGINT or SIGTERM with default disposition; Blood cancels/drains, unmounts, and exits 0 within a deadline."
+    }
+  ],
+  "allowlist": []
+}

@@ -1,0 +1,56 @@
+/// Pure unit tests for model values and filename rules.
+namespace model;
+
+test "legacy database names" {
+    assert is_legacy_database_file("duckdb")
+    assert is_legacy_database_file("tmp")
+    assert !is_legacy_database_file("other")
+}
+
+test "WAL file names" {
+    assert is_wal_file("data.duckdb.wal")
+    assert is_wal_file("duckdb.wal")
+    assert is_wal_file("tmp.wal")
+    assert !is_wal_file("data.wal")
+    assert !is_wal_file(".wal")
+    assert !is_wal_file("data.duckdb")
+}
+
+test "valid mount filename rules preserve leading spaces" {
+    assert is_valid_file_name("duckdb")
+    assert is_valid_file_name("tmp")
+    assert is_valid_file_name("data.duckdb")
+    assert is_valid_file_name("  spaced.duckdb")
+    assert is_valid_file_name("data.duckdb.wal")
+    assert is_valid_file_name("tmp.wal")
+    assert !is_valid_file_name("")
+    assert !is_valid_file_name(".hidden.duckdb")
+    assert !is_valid_file_name(".wal")
+    assert !is_valid_file_name("data.db")
+    assert !is_valid_file_name("data.duckdb.wal.extra")
+    assert !is_valid_file_name("data.wal")
+}
+
+test "WAL database filename strips one .wal suffix" {
+    assert database_filename_from_wal("data.duckdb.wal") == "data.duckdb"
+    assert database_filename_from_wal("tmp.wal") == "tmp"
+    assert database_filename_from_wal("data.duckdb") == "data.duckdb"
+}
+
+test "int8range canonical parsing" {
+    let r = parse_int8range("[10,20)")?
+    assert r[0] == 10u64 && r[1] == 20u64
+    let spaced = parse_int8range("[ 0 , 5 )")?
+    assert spaced[0] == 0u64 && spaced[1] == 5u64
+    assert parse_int8range("[,5)") is Result.Err
+    assert parse_int8range("[1,]") is Result.Err
+    assert parse_int8range("(1,5)") is Result.Err
+    assert parse_int8range("empty") is Result.Err
+}
+
+test "read-only message matches Go forms" {
+    assert read_only_message("data.duckdb", "v1") == "data.duckdb is in read-only mode because a Head is set"
+    assert read_only_message("", "v1") == "file with Head \"v1\" is in read-only mode because a Head is set"
+    assert read_only_message("", "") == "file is in read-only mode because a Head is set"
+    assert unavailable_object_store().message() == "object storage is not configured for this process"
+}
