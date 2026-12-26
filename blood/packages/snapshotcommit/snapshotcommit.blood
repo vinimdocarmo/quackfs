@@ -1,2 +1,33 @@
 /// Snapshot Commit state machine and Candidate digest.
 namespace snapshotcommit;
+
+pub enum Checkpoint {
+    Named,
+    Wal(Option<[u8; 32]>),
+}
+
+pub struct Candidate {
+    pub database_file_id: u64,
+    pub filename: str,
+    pub tag: str,
+    pub checkpoint: Checkpoint,
+    pub data: std.bytes.Bytes,
+    pub chunks: Vec<model.Chunk>,
+}
+
+pub fn candidate_digest(data: [u8], chunks: [model.Chunk]) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    let encoded = std.bytes.Bytes.with_capacity(32u64)
+    encoded.push_u64_be(data.len())
+    hash.update(encoded)
+    hash.update(data)
+    for chunk in chunks {
+        encoded.clear()
+        encoded.push_u64_be(chunk.snapshot_layer_range[0])
+        encoded.push_u64_be(chunk.snapshot_layer_range[1])
+        encoded.push_u64_be(chunk.database_file_range[0])
+        encoded.push_u64_be(chunk.database_file_range[1])
+        hash.update(encoded)
+    }
+    hash.finish()
+}
