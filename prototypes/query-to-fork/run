@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+prototype=prototypes/query-to-fork
+scratch=$(mktemp -d /tmp/quackfs-48.XXXXXXXX)
+suffix=$(python3 -c 'from uuid import uuid4; print(uuid4().hex[:12])')
+export POSTGRES_DB="quackfs_prototype_48_$suffix"
+export S3_BUCKET_NAME="quackfs-prototype-48-$suffix"
+export PGPASSWORD="${POSTGRES_PASSWORD:-password}"
+
+mount_pid=
+cleanup() {
+    if [[ -n "$mount_pid" ]]; then
+        fusermount3 -u "$scratch/db" 2>/dev/null || true
+        kill "$mount_pid" 2>/dev/null || true
+        wait "$mount_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+make localstack.start
+createdb -h "${POSTGRES_HOST:-localhost}" -p "${POSTGRES_PORT:-5432}" -U "${POSTGRES_USER:-postgres}" "$POSTGRES_DB"
+psql -h "${POSTGRES_HOST:-localhost}" -p "${POSTGRES_PORT:-5432}" -U "${POSTGRES_USER:-postgres}" \
+    -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 --single-transaction -f db/schema.sql >"$scratch/schema.log"
+docker exec "${LOCALSTACK_CONTAINER:-localstack}" awslocal s3 mb "s3://$S3_BUCKET_NAME"
+if ! python3 -c 'import duckdb; assert duckdb.__version__ == "1.2.1"' 2>/dev/null; then
+    python3 -m pip install --target "$scratch/python" duckdb==1.2.1
+    export PYTHONPATH="$scratch/python${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+mkdir "$scratch/db" "$scratch/wal"
+go build -o "$scratch/mount" "./$prototype/mount"
+"$scratch/mount" "$scratch" >"$scratch/mount.log" 2>&1 &
+mount_pid=$!
+for attempt in {1..100}; do
+    [[ -S "$scratch/mount.sock" ]] && break
+    kill -0 "$mount_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if [[ ! -S "$scratch/mount.sock" ]]; then
+    cat "$scratch/mount.log" >&2
+    exit 1
+fi
+printf 'Prototype resources: %s %s %s\n' "$scratch" "$POSTGRES_DB" "$S3_BUCKET_NAME"
+python3 "$prototype/worker.py" "$scratch" "${1:-8048}"

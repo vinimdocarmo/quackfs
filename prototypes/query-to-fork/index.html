@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuackFS · Query to fork</title>
+  <style>
+    :root {
+      font: 16px system-ui, sans-serif;
+      color: #242f2a;
+      background: #f2f5f0;
+      --border: #ccd7cc;
+      --accent: #185645;
+      --quiet: #495e53;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; padding-bottom: 5rem; }
+    header { background: #182d25; color: white; }
+    .masthead, main { max-width: 82rem; padding: 1.15rem 1.5rem; margin: auto; }
+    .masthead, .row, .actions, .variant { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+    .masthead strong { font-size: 1.15rem; }
+    .masthead span { color: #cad9d0; }
+    .target { padding: .5rem 0 1.2rem; }
+    h1 { font-size: 1.8rem; margin: .4rem 0; }
+    h2 { font-size: 1.2rem; margin: 0; }
+    p { margin: .45rem 0; }
+    small, .muted { color: var(--quiet); }
+    code { overflow-wrap: anywhere; }
+    button, select, input, textarea { font: inherit; }
+    button, select, input:not([type=checkbox]) {
+      border: 1px solid var(--border); border-radius: .45rem; padding: .48rem .7rem;
+      background: white; color: inherit;
+    }
+    button:not(:disabled) { cursor: pointer; }
+    button:disabled { opacity: .58; }
+    button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+    button[aria-pressed=true] { border-color: var(--accent); background: #e0efe7; }
+    :focus-visible { outline: 3px solid #3263be; outline-offset: 3px; }
+    .badge { background: #dfede4; color: #234b36; border-radius: 2rem; padding: .2rem .55rem; font-size: .85rem; }
+    .tabs { margin-bottom: .85rem; }
+    .workspace { display: grid; gap: 1rem; align-items: start; }
+    .workspace.beside { grid-template-columns: minmax(0, 3fr) minmax(19rem, 2fr); }
+    .panel { background: white; border: 1px solid var(--border); border-radius: .65rem; padding: 1rem; min-width: 0; }
+    .panel > .row:first-child { justify-content: space-between; }
+    label { display: inline-block; }
+    textarea {
+      display: block; width: 100%; min-height: 9rem; margin: .8rem 0;
+      padding: .85rem; border: 1px solid var(--border); border-radius: .4rem;
+      background: #f6f8f5; font: 1rem/1.6 ui-monospace, monospace; resize: vertical;
+    }
+    .status { min-height: 1.75rem; overflow-wrap: anywhere; }
+    .results { overflow: auto; }
+    table { text-align: left; border-collapse: collapse; width: 100%; }
+    th, td { padding: .4rem .6rem; border-bottom: 1px solid var(--border); }
+    th { background: #f1f5f1; }
+    ol { list-style: none; padding: 0; margin-bottom: 0; }
+    li { padding: .75rem 0; border-top: 1px solid var(--border); }
+    .entry { justify-content: space-between; }
+    .sample { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; margin-top: 1rem; }
+    .variant {
+      position: fixed; bottom: .8rem; left: 50%; transform: translateX(-50%);
+      background: #182d25; color: white; padding: .45rem; border-radius: .6rem; flex-wrap: nowrap;
+      width: max-content; max-width: calc(100vw - 1rem);
+    }
+    .variant button { color: #182d25; }
+    dialog { border: 1px solid var(--border); border-radius: .65rem; padding: 1.3rem; max-width: min(33rem, 95vw); }
+    dialog::backdrop { background: #15241d9c; }
+    dialog input { width: 100%; margin: .4rem 0 .7rem; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .75rem; }
+    dd { margin: 0; }
+    @media (max-width: 52rem) {
+      .workspace.beside { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header><div class="masthead"><strong>QuackFS</strong><span>Query-to-fork prototype</span></div></header>
+  <main>
+    <section class="target" aria-labelledby="target-name">
+      <label for="database">Query target</label>
+      <select id="database" disabled></select>
+      <div class="row"><h1 id="target-name">Loading workspace</h1><span class="badge" id="target-kind" hidden></span></div>
+      <p class="muted" id="lineage"></p>
+      <p id="notice" role="status"></p>
+    </section>
+    <nav class="tabs row" aria-label="Workspace views">
+      <button id="editor-view" type="button" hidden>SQL editor</button>
+      <button id="history-view" type="button" aria-controls="history">Version history</button>
+    </nav>
+    <div class="workspace" id="workspace">
+      <section class="panel" id="editor" aria-label="SQL editor">
+        <div class="row"><label for="sql"><strong>SQL editor</strong></label><small>One autocommit statement at a time</small></div>
+        <textarea id="sql" spellcheck="false"></textarea>
+        <div class="actions">
+          <button type="button" class="primary" id="run" disabled>Run SQL</button>
+          <button type="button" id="publish" disabled>Publish version</button>
+        </div>
+        <p class="status" id="sql-status" role="status"></p>
+        <p class="muted" id="working-version"></p>
+        <div class="results" id="results"></div>
+        <div class="sample">
+          <button type="button" id="sample">Load sample write</button>
+          <small id="wal"></small>
+          <label id="drop-option" hidden><input type="checkbox" id="drop-reply"> Drop next named Checkpoint reply</label>
+        </div>
+      </section>
+      <section class="panel" id="history" aria-labelledby="history-heading" hidden>
+        <div class="row"><h2 id="history-heading">Version history</h2><button type="button" id="refresh">Refresh history</button></div>
+        <p id="history-file"></p>
+        <p class="muted">Each confirmed version can be forked.</p>
+        <ol id="versions"></ol>
+      </section>
+    </div>
+  </main>
+  <dialog id="fork-dialog" aria-labelledby="fork-title">
+    <form id="fork-form">
+      <h2 id="fork-title">Create a writable fork</h2>
+      <dl>
+        <dt>Source database</dt><dd id="fork-source"></dd>
+        <dt>Version Tag</dt><dd><code id="fork-tag"></code></dd>
+      </dl>
+      <label for="fork-name">New Database File</label>
+      <input id="fork-name" required autofocus maxlength="55" placeholder="sales-analysis.duckdb">
+      <p>The editor will switch to the new fork. Your source database keeps its current working state.</p>
+      <p id="fork-error" role="status"></p>
+      <div class="actions">
+        <button id="fork-cancel" type="button">Cancel</button>
+        <button id="fork-submit" type="submit" class="primary">Create fork and switch</button>
+      </div>
+    </form>
+  </dialog>
+  <nav class="variant" aria-label="Prototype layout">
+    <span>Layout</span>
+    <button type="button" data-layout="beside">Side-by-side history</button>
+    <button type="button" data-layout="page">History view</button>
+  </nav>
+  <script src="/app.js" defer></script>
+</body>
+</html>
