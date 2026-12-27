@@ -143,7 +143,7 @@ jobs:
         env:
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
 
-      - name: Differential parity (read-mount slice)
-        run: make parity SLICE=read-mount
+      - name: Differential parity (both mount slices)
+        run: make parity
         env:
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}

@@ -128,7 +128,7 @@ class S3Proxy:
 
 
 class PGProxy:
-    """TCP proxy with optional reply withholding on the first matching query."""
+    """Withhold a query reply or drop the COMMIT reply of a matching transaction."""
 
     def __init__(self, upstream_host: str, upstream_port: int, marker: bytes,
                  mode: str = "pass", hold_seconds: float = 10.0):
@@ -141,6 +141,8 @@ class PGProxy:
         self.held_once = threading.Event()
         self.client_closed = threading.Event()
         self.held_closed = threading.Event()
+        self.commit_reply_dropped = threading.Event()
+        self.frontend_bytes = 0
         self.connections = []
         self.server = None
         self.thread = None
@@ -156,7 +158,7 @@ class PGProxy:
                 client.settimeout(None)
                 with proxy.lock:
                     proxy.connections.append(self.client_address)
-                state = {"hold": False, "tail": b"", "closed": False}
+                state = {"hold": False, "tail": b"", "closed": False, "matched_tx": False}
                 stop = threading.Event()
 
                 def client_to_server():
@@ -165,16 +167,24 @@ class PGProxy:
                             data = client.recv(65536)
                             if not data:
                                 break
-                            if proxy.mode == "withhold_reply" and not state["hold"]:
+                            with proxy.lock:
+                                proxy.frontend_bytes += len(data)
+                            if proxy.mode in ("withhold_reply", "drop_commit") and not state["hold"]:
                                 scan = state["tail"] + data
-                                if proxy.marker in scan:
+                                matched = proxy.marker in scan
+                                if proxy.mode == "drop_commit":
+                                    state["matched_tx"] |= matched
+                                    if b"ROLLBACK\x00" in scan:
+                                        state["matched_tx"] = False
+                                    matched = state["matched_tx"] and b"Q\x00\x00\x00\x0bCOMMIT\x00" in scan
+                                if matched:
                                     with proxy.lock:
                                         if not proxy.held_once.is_set():
                                             proxy.held_once.set()
                                             state["hold"] = True
                                     state["tail"] = b""
                                 else:
-                                    state["tail"] = scan[-4096:]
+                                    state["tail"] = scan[-(max(len(proxy.marker), 12) - 1):]
                             try:
                                 upstream.sendall(data)
                             except OSError:
@@ -205,12 +215,21 @@ class PGProxy:
                             pass
 
                 def server_to_client():
+                    tail = b""
                     try:
                         while not stop.is_set():
                             data = upstream.recv(65536)
                             if not data:
                                 break
                             if state["hold"]:
+                                if proxy.mode == "drop_commit":
+                                    scan = tail + data
+                                    if b"C\x00\x00\x00\x0bCOMMIT\x00" not in scan:
+                                        tail = scan[-11:]
+                                        continue
+                                    proxy.commit_reply_dropped.set()
+                                    client.shutdown(socket.SHUT_RDWR)
+                                    break
                                 # Server already produced the reply; withhold it from the client.
                                 deadline = time.time() + proxy.hold_seconds
                                 while not state["closed"] and time.time() < deadline:

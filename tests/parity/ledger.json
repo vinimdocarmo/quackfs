@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
-  "slice": "read-mount",
-  "oracle_commit": "388430245322a23799eaab1acc2b7a6e2bd0e2f5",
+  "oracle_commits": {
+    "read-mount": "388430245322a23799eaab1acc2b7a6e2bd0e2f5",
+    "write-and-checkpoint": "0d3875af14af9d274f106fdd95d4d27dbd61f09b"
+  },
   "scope_exclusions": [
     {
       "scope": "Go CLI and op tool",
@@ -9,53 +11,44 @@
         "cmd/op/*",
         "cmd/quackfs/main.go"
       ],
-      "rationale": "Blood read-mount slice ships only the mount executable; Blood has no op command, interactive browser, or CLI-only workflows (clone/head commands). Go op may still arrange/inspect fixtures out of band."
+      "rationale": "Blood ships the mount executable. Go op can arrange or inspect fixtures out of band."
     },
     {
       "scope": "Clone workflows",
       "tests_prefix": "TestClone",
-      "rationale": "Clone is a CLI-only storage workflow explicitly out of read-mount mount scope; metadata cloned by Go remains readable by the mount equivalently."
-    },
-    {
-      "scope": "write-and-checkpoint slice",
-      "tests_files": [
-        "internal/storage/checkpoint_test.go",
-        "internal/storage/pin_serialization_test.go",
-        "internal/storage/snapshotcommit/snapshotcommit_test.go",
-        "internal/storage/wal/wal_test.go"
-      ],
-      "rationale": "WAL operations, Active Snapshot Layer, Checkpoint/Snapshot Commit/Reconciliation/Reservation, and mutation behavior are deferred to #87."
+      "rationale": "CLI-only Clone is excluded; the mount still reads shared Snapshot Layers through Layer References."
     }
   ],
   "tests": {
     "TestWriteBeyondFileSize": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": []
+      "differential_scenarios": ["write-core"]
     },
     "TestFileEmptyWriteNonZeroOffset": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": []
+      "differential_scenarios": ["write-core"],
+      "rationale": "The Go test writes nonempty data at a nonzero offset in a new file."
     },
     "TestStorageCheckpointOnDuckDBCheckpoint": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": []
+      "differential_scenarios": ["duckdb-checkpoint", "go-to-blood", "blood-to-go"]
     },
     "TestDBFileMtimeDuringConcurrentWrites": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": []
+      "status": "mapped",
+      "blood_tests": ["fsx.Head-pinned write is ReadOnly and unpinned write updates modified time only"],
+      "differential_scenarios": ["write-core"]
     },
     "TestWalFileAttrFallsBackToNodeTimestampsWhenModTimeMissing": {
-      "status": "deferred",
-      "blood_tests": [],
+      "status": "mapped",
+      "blood_tests": ["fsx.WAL attributes fall back to node timestamps only when the modtime probe reports missing"],
       "differential_scenarios": []
     },
     "TestWalFileAttrSizeProbeErrorPropagates": {
-      "status": "deferred",
-      "blood_tests": [],
+      "status": "mapped",
+      "blood_tests": ["fsx.WAL attributes fall back to node timestamps only when the modtime probe reports missing"],
       "differential_scenarios": []
     },
     "TestDatabaseFileReadErrno": {
@@ -78,7 +71,7 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "Head-pinned write EROFS and WAL/DB lookup visibility in read slice; full WAL node deferred to #87."
+      "rationale": "Head-pinned Database File write EROFS; head-wal-serialization covers a live WAL File across the Head change."
     },
     "TestCloneAndIndependentDuckDBWritesEndToEnd": {
       "status": "out_of_scope",
@@ -94,7 +87,7 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "poll -> ENOSYS verified through epoll on mounted file; create mutation deferred to #87."
+      "rationale": "mount-core exercises the kernel poll/ENOSYS path; write-core creates and writes files. Go-only GC orchestration is outside the Blood mount scope."
     },
     "TestOpenDatabaseFileAndWALFileUseDirectIO": {
       "status": "mapped",
@@ -104,7 +97,7 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "DB direct_io verified by existing-fd Head switch; WAL open deferred to #87."
+      "rationale": "Existing Database File fd observes the Head switch; an existing WAL File fd observes local changes in write-core."
     },
     "TestFilePollReturnsENOSYS": {
       "status": "mapped",
@@ -179,14 +172,14 @@
       "rationale": "Invalid extension lookup returns ENOENT (mount-core bad.txt/.hidden)."
     },
     "TestDirLookupWALFileReturnsNode": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [
         "fsx.root attributes and lookup contract"
       ],
       "differential_scenarios": [
-        "mount-core"
+        "mount-core", "write-core"
       ],
-      "rationale": "WAL nodes excluded from read slice; mount-core verifies WAL names hidden/ENOENT with no WAL fixture; node deferred to #87."
+      "rationale": "A visible WAL File has zero entry validity, local size and modtime; a missing or pinned WAL File is hidden."
     },
     "TestFUSEHeadReadUsesOneSnapshot": {
       "status": "mapped",
@@ -197,7 +190,7 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "Repeatable-read read_tx and Head switch consistency; concurrent Checkpoint race deferred to #87."
+      "rationale": "Repeatable-read read_tx and Head switch consistency."
     },
     "TestCommittedChunkReadOnCappedPool": {
       "status": "mapped",
@@ -219,7 +212,7 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "One-byte chunks in fixture; staging deferred to #87."
+      "rationale": "One-byte chunks in the read fixture; write-core checkpoints an overlapping one-byte write."
     },
     "TestCommittedSparseOneByteGapReadsBack": {
       "status": "mapped",
@@ -270,29 +263,28 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "One REPEATABLE READ READ ONLY transaction; concurrent checkpoint race continues in #87."
+      "rationale": "Head resolution and chunk reads use one REPEATABLE READ READ ONLY transaction."
     },
     "TestStaleSparseGapDoesNotOverwriteCommittedDisjointWrite": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "multi-manager active-layer/checkpoint protocol deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"],
+      "differential_scenarios": []
     },
     "TestSparseGapPreservedWithoutCommittedOverlap": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87)."
+      "differential_scenarios": ["write-core"]
     },
     "TestStaleSparseGapPartialOverlapLeavesReadableLatestSnapshot": {
       "status": "mapped",
       "blood_tests": [
-        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+        "storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF",
+        "snapshotcommit.overlapping cuts rebase only the surviving portions of an implicit zero gap"
       ],
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "Read side covered; commit rebase deferred to #87."
+      "rationale": "Rebase splits stale implicit zeros and the reopened Snapshot preserves committed bytes."
     },
     "TestPartialRead": {
       "status": "mapped",
@@ -367,22 +359,22 @@
     "TestSizeOfWithHeadIgnoresActiveSnapshotLayerAndRestoresAfterDeleteHead": {
       "status": "mapped",
       "blood_tests": [
-        "storage.pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows"
+        "storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"
       ],
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "Pinned size ignores newer layers; active layer deferred to #87."
+      "rationale": "Pinned size hides staged bytes and clearing the Head restores them."
     },
     "TestHeadLookupDatabaseErrorsSurfaceOnReadsAndWrites": {
       "status": "mapped",
       "blood_tests": [
-        "storage.cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable"
+        "storage.failed Head probes surface on reads and writes without staging bytes"
       ],
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "PostgreSQL error/cancel propagation on reads; write errors deferred to #87."
+      "rationale": "A blocked Head lookup fails both requests and leaves the Active Snapshot Layer unchanged."
     },
     "TestHeadReadOnlyMode": {
       "status": "mapped",
@@ -396,130 +388,111 @@
       "rationale": "Head-pinned writes EROFS; Head set out of band via SQL."
     },
     "TestWriteReadActiveSnapshotLayer": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "differential_scenarios": ["write-core"]
     },
     "TestCheckpointingNewActiveSnapshotLayer": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"],
+      "differential_scenarios": ["go-to-blood", "blood-to-go"]
     },
     "TestReadFromActiveSnapshotLayer": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "differential_scenarios": ["write-core"]
     },
     "TestStorageManagerPersistence": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.WAL Checkpoint persists the Candidate and reuses the same generation after restart"],
+      "differential_scenarios": ["write-core", "go-to-blood", "blood-to-go"]
     },
     "TestExampleWorkflow": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "differential_scenarios": ["write-core", "duckdb-checkpoint"]
     },
     "TestWriteToSameOffsetTwice": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "differential_scenarios": ["write-core"]
     },
     "TestSnapshotLayersPerVersionTag": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"],
+      "differential_scenarios": ["go-to-blood", "blood-to-go"]
     },
     "TestWithinAndOverlappingWrites": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "differential_scenarios": ["write-core"]
     },
     "TestConcurrentWrites": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
+      "differential_scenarios": ["write-core"]
     },
     "TestConcurrentReadWrite": {
-      "status": "deferred",
-      "blood_tests": [],
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
       "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "rationale": "Concurrent writes are observed through the same file coordinator's read path."
     },
     "TestConcurrentCheckpoint": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
+      "differential_scenarios": []
     },
     "TestPostCheckpointLowThenHighOverwritePreservesCommittedData": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"],
+      "differential_scenarios": []
     },
     "TestPostCheckpointWritePastEOFAfterNonZeroOffsetActiveWrite": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"],
+      "differential_scenarios": []
     },
     "TestCheckpointWithEmptyChunkAfterNonEmptyWrite": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.stale implicit gaps preserve intervening commits and later writes extend committed EOF"],
+      "differential_scenarios": []
     },
     "TestConcurrentSizeOfWriteFileAndCheckpoint": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
+      "differential_scenarios": []
     },
     "TestCheckpointRejectsDuplicateTagWithinFile": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": []
     },
     "TestDifferentFilesCanReuseVersionTag": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
+      "differential_scenarios": []
     },
     "TestCheckpointObjectKeyIsSnapshotLayerScoped": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "differential_scenarios": ["write-core", "reservation-reuse"]
     },
     "TestGetVersionTagsNewestFirstSnapshotLayerOrder": {
-      "status": "deferred",
+      "status": "out_of_scope",
       "blood_tests": [],
       "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "rationale": "Tests the Go op history query. Handoffs verify persisted Snapshot Layer order directly."
     },
     "TestConcurrentCheckpointRejectsDuplicateTagAcrossManagers": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
+      "differential_scenarios": []
     },
     "TestConcurrentCheckpointAllowsSameTagAcrossFiles": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "active-layer/write/checkpoint behavior deferred to #87."
+      "status": "mapped",
+      "blood_tests": ["storage.concurrent writes are linearizable and duplicate Checkpoints serialize across Managers"],
+      "differential_scenarios": []
     },
     "TestFuseScenario": {
       "status": "mapped",
@@ -529,7 +502,7 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "Mounted read behavior; writes deferred to #87."
+      "rationale": "mount-core covers mounted reads and write-core covers active writes and reopens."
     },
     "TestCalculateVirtualFileSize": {
       "status": "mapped",
@@ -634,88 +607,91 @@
       "rationale": "Metadata-only op wiring retired (no Blood op command); metadata path covered by open_manager test."
     },
     "TestWALRemovalRetryAfterLostCommitReply": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+      "differential_scenarios": ["lost-replies"]
+    },
+    "TestWALRemovalRetryAfterManagerRestart": {
+      "status": "mapped",
+      "blood_tests": ["storage.WAL Checkpoint persists the Candidate and reuses the same generation after restart"],
+      "differential_scenarios": ["go-to-blood", "blood-to-go"]
+    },
+    "TestWALRemovalAfterCheckpointWithoutUnlink": {
+      "status": "mapped",
+      "blood_tests": ["storage.WAL Checkpoint persists the Candidate and reuses the same generation after restart"],
+      "differential_scenarios": ["go-to-blood", "blood-to-go"]
     },
     "TestFailedCheckpointRetryDropsReconciledActiveSnapshotLayer": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": ["lost-replies"],
+      "rationale": "The Writer carries confirmation alongside a later failure; the mount checks the reconciled Snapshot and WAL removal."
     },
     "TestCheckpointReplayReusesUploadAfterManagerRestart": {
-      "status": "deferred",
+      "status": "mapped",
       "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+      "differential_scenarios": ["reservation-reuse"]
     },
     "TestCheckpointRetryPreservesSnapshotCommitOrder": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/checkpoint_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.retry reuses its Reservation after an intervening Snapshot Commit"],
+      "differential_scenarios": ["reservation-reuse"]
     },
     "TestHeadMutationsSerializeWithSnapshotCommit": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/pin_serialization_test.go."
+      "status": "mapped",
+      "blood_tests": [
+        "snapshotcommit.upload observes a durable Reservation and the Snapshot Commit advisory lock",
+        "storage.WAL cancellation holds the PostgreSQL Head lock through the local mutation and rollback"
+      ],
+      "differential_scenarios": ["head-wal-serialization"]
     },
     "TestSnapshotCommitReservesAndCommitsInSeparateTransactions": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.upload observes a durable Reservation and the Snapshot Commit advisory lock"],
+      "differential_scenarios": ["lost-replies", "reservation-reuse"]
     },
     "TestSnapshotCommitRetryAfterInterveningCommitReusesReservation": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.retry reuses its Reservation after an intervening Snapshot Commit"],
+      "differential_scenarios": ["reservation-reuse"]
     },
     "TestReconcileConfirmsLostReplyCommit": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": ["lost-replies"]
     },
     "TestWALCheckpointRetryMatchesCandidate": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["storage.WAL Checkpoint persists the Candidate and reuses the same generation after restart"],
+      "differential_scenarios": ["lost-replies"]
     },
     "TestCheckpointWithNewTagCreatesSnapshotCommitAfterReconciliation": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": []
     },
     "TestCommitReportsCandidateConfirmationAfterReservationRetryFails": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": []
     },
     "TestCommitRejectsHeadPinnedFile": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": ["head-wal-serialization"]
     },
     "TestCommitRejectsDuplicateVersionTag": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": ["snapshotcommit.prior Candidate confirmation survives a later Snapshot Commit failure"],
+      "differential_scenarios": []
     },
     "TestCandidateDigestIdentifiesReservationReuse": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/snapshotcommit/snapshotcommit_test.go."
+      "status": "mapped",
+      "blood_tests": [
+        "snapshotcommit.Candidate digest preserves the Go persisted range encoding",
+        "storage.WAL Checkpoint persists the Candidate and reuses the same generation after restart"
+      ],
+      "differential_scenarios": ["reservation-reuse", "lost-replies"]
     },
     "TestIsWALFile": {
       "status": "mapped",
@@ -725,33 +701,30 @@
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "WAL filename classification covered; WAL operations deferred to #87."
+      "rationale": "WAL filename classification covers Go's legacy and suffixed names."
     },
     "TestGetDatabaseFilename": {
       "status": "mapped",
       "blood_tests": [
-        "model.valid mount filename rules preserve leading spaces"
+        "model.WAL database filename strips one .wal suffix"
       ],
       "differential_scenarios": [],
-      "rationale": "WAL filename trim covered; WAL operations deferred to #87."
+      "rationale": "Trims a single WAL suffix."
     },
     "TestWALManagerBasicOperations": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/wal/wal_test.go."
+      "status": "mapped",
+      "blood_tests": ["wal.WAL offset writes and removal retries preserve the first failing fingerprint"],
+      "differential_scenarios": ["write-core"]
     },
     "TestWALManagerRemove": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/wal/wal_test.go."
+      "status": "mapped",
+      "blood_tests": ["wal.WAL offset writes and removal retries preserve the first failing fingerprint"],
+      "differential_scenarios": ["write-core", "lost-replies"]
     },
     "TestWALManagerEdgeCases": {
-      "status": "deferred",
-      "blood_tests": [],
-      "differential_scenarios": [],
-      "rationale": "Deferred to write-and-checkpoint (#87) from internal/storage/wal/wal_test.go."
+      "status": "mapped",
+      "blood_tests": ["wal.WAL offset writes and removal retries preserve the first failing fingerprint"],
+      "differential_scenarios": ["head-wal-serialization", "mutation-saturation"]
     },
     "TestCloneSharesCommittedSnapshotLayersWithZeroCopy": {
       "status": "out_of_scope",

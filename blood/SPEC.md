@@ -7,8 +7,8 @@ was revised to the two-slice mount scope in [#85](https://github.com/vinimdocarm
 
 ## Verdict
 
-**GO to start `read-mount` only.** `write-and-checkpoint` requires reviewed read
-gate evidence and an explicit recorded user `go` (see [GATES.md](./GATES.md)).
+The maintainer approved `read-mount` and recorded the entry decisions for
+`write-and-checkpoint`. See [GATES.md](./GATES.md) for evidence and decisions.
 
 The integration spike supports attempting the mount port; it does not pass either
 slice gate. "Don't rewrite" remains a valid stop at either gate.
@@ -56,13 +56,11 @@ Parity covers **mounted behavior** and **persisted-format interoperability**:
   Reservation request keys.
 
 The `read-mount` oracle is pinned to Go commit
-`388430245322a23799eaab1acc2b7a6e2bd0e2f5` (`Align QuackFS with the storage glossary
-(#63)`), to be recorded in `tests/parity/oracle.lock`. Before implementing
-`write-and-checkpoint`, record its oracle and WAL protocol in [#87](https://github.com/vinimdocarmo/quackfs/issues/87).
-Go [#66](https://github.com/vinimdocarmo/quackfs/pull/66) added `wal_generations`
-and restart-safe WAL Checkpoints after the read pin. The write contract below
-describes the pinned baseline pending that decision. Keep the read pin fixed unless
-explicitly changed; if the write oracle differs, record both pins.
+`388430245322a23799eaab1acc2b7a6e2bd0e2f5`. The `write-and-checkpoint` oracle is
+`0d3875af14af9d274f106fdd95d4d27dbd61f09b`, including [#66](https://github.com/vinimdocarmo/quackfs/pull/66)
+and its restart-safe `wal_generations` protocol. Both pins are in
+`tests/parity/oracle.lock`; each slice uses the schema from its own pin.
+See the [write entry decision](https://github.com/vinimdocarmo/quackfs/issues/87#issuecomment-8100639210).
 
 Out of comparison: logs, raw timestamps, generated UUIDs, concurrency interleavings,
 performance. Full comparison and normalization rules are in
@@ -167,6 +165,7 @@ DomainError =
   | Canceled
   | Conflict(detail)
   | Invalid(detail)
+  | Unsupported
   | Backend(kind: Postgres | ObjectStore | Io, detail)
   | Unavailable(detail)            // "object storage is not configured for this process"
 
@@ -321,7 +320,13 @@ Clone target validation is outside the mount contract.
     Layer Reference, then for data commits rebase gap chunks, insert chunks and
     delete the Reservation. Commit. Explicit chunks are unchanged; subtract
     committed ranges only from stale implicit zero gap chunks.
-  - `Reconcile(databaseFileID)` under the file advisory lock returns the confirmed
+   - A WAL Snapshot Commit records `wal_generations` in the same transaction:
+     Database File ID, optional WAL SHA-256, Candidate SHA-256, Snapshot Layer ID,
+     and Version Tag ID. A retry or a new Manager uses matching evidence to
+     recognize the committed generation. Compare fingerprints when both are
+     known, otherwise compare Candidate digests. The WAL manager deletes the
+     record after unlink succeeds.
+   - `Reconcile(databaseFileID)` under the file advisory lock returns the confirmed
     commit only if the committed Snapshot Layer ID matches the uncertain one; clears
     the uncertain entry either way.
   - A commit error in the Reservation phase returns the error without recording an
@@ -382,8 +387,12 @@ Clone target validation is outside the mount contract.
 - `WALManager` owns per-WAL-file coordinators/gates and owned per-WAL state
   (`failedRemovals` fingerprints, metadata), retained until Manager close.
 - `wal.DatabaseWAL` service contract:
-  `checkpoint_wal(dbFilename)`, `check_wal_writable(dbFilename)`,
-  `with_writable_wal(dbFilename, body)`; implemented in `wiring` over `storage`.
+  `checkpoint_wal(dbFilename, fingerprint)`, `clear_wal_generation(dbFilename)`,
+  `check_wal_writable(dbFilename)` and a synchronous WAL mutation under the WAL Head
+  lock; implemented in `wiring` over `storage`. Blood 0.0.23 does not support a
+  block parameter in the service declaration. The service passes a closed Create
+  or Write request, and `wiring` invokes the local mutation in the
+  `storage.Manager.with_writable_wal` block.
 - Operations and gating:
   - `GetFileSize`, `GetModTime`, `Exists`, `Read`, `Sync` take that WAL's gate
     (filesystem reads/sync).
@@ -391,7 +400,7 @@ Clone target validation is outside the mount contract.
     body (WAL gate held; no Database File gate).
   - `Remove`: takes WAL gate, checks writable, then calls `CheckpointWAL` (which takes
     the Database File gate in the fixed order WAL gate → Database File gate), then
-    removes the local file; fingerprints first-failure contents; retry allowed only if
+     removes the local file and clears the durable generation; fingerprints first-failure contents; retry allowed only if
     contents match baseline, otherwise exact errors (`cannot retry removal of WAL File
     %s: contents changed after failed removal`, unknown-contents variant).
   - `ListWALFiles` is a plain directory scan with no WAL gate.
@@ -448,10 +457,13 @@ Clone target validation is outside the mount contract.
 - **Admission and deferred replies:** a fixed set of C receivers drives
   `fuse_session_receive_buf` / `fuse_session_process_buf`. A callback copies request
   data into a bounded slot, registers its interrupt latch, publishes the descriptor,
-  and returns. Neither waiting for a worker nor waiting for a free slot may block a
-  receiver: interrupts arrive on the same session. Handle no-reply/control operations
-  without using a data slot. The spike rejected new requests at capacity with `EAGAIN`
-  before any backend work; the read policy is pending in [Read parity decisions](#read-parity-decisions).
+   and returns. Neither waiting for a worker nor waiting for a free slot may block a
+   receiver: interrupts arrive on the same session. Handle no-reply/control operations
+   without using a data slot. At capacity, reject before enqueue or backend work with
+   `EAGAIN`, including Database File writes, WAL mutations and Checkpoints. The write
+   acceptance case verifies no partial effects and a successful retry.
+   Negotiate a maximum 128 KiB write like the Go mount so an identical DuckDB write
+   sequence captures identical Candidate chunk boundaries.
 - Blood `main` owns one long-lived PostgreSQL pool and HTTP Reactor plus the mount
   services. Use a bounded set of plain scoped worker `fork`s (default 16, configurable,
   no more than the slot capacity). Workers borrow the shared pool and inherit
@@ -661,10 +673,9 @@ correctness/migration proof.
 
 ### Read parity decisions
 
-These are proposed exceptions for `read-mount`; **none is approved yet**. Record
-maintainer approval in #85 or #86 and link it from the gate log and the exact
-scenario-level allowlist entry before accepting a diff. The allowlist starts empty.
-Do not extend these exceptions to the write slice.
+The [read gate decision](https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568)
+approved these scenario-level exceptions for `read-mount`. They do not carry over to
+the write slice, which has its own admission requirement and an empty allowlist.
 
 | Scenario | Go oracle | Proposed Blood behavior and comparison |
 | --- | --- | --- |

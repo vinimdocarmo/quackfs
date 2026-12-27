@@ -149,11 +149,11 @@ def psql(env: Env, db: str, sql: str | None = None, file: Path | None = None, ch
     return cp
 
 
-def create_db(env: Env, db: str):
+def create_db(env: Env, db: str, schema: str = "schema.sql"):
     cp = psql(env, "postgres", sql=f'CREATE DATABASE "{db}";', check=False)
     if cp.returncode != 0:
         die(f"create database {db} failed: {cp.stderr}")
-    psql(env, db, file=FIXTURES / "schema.sql")
+    psql(env, db, file=FIXTURES / schema)
 
 
 def drop_db(env: Env, db: str):
@@ -775,17 +775,16 @@ def diff_json(a, b, path=""):
 def load_allowlist(manifest: dict) -> list[dict]:
     entries = []
     allow_dir = SCRIPT_DIR / "allowlist"
-    if allow_dir.exists():
-        for p in sorted(allow_dir.glob("*.json")):
-            try:
-                data = json.loads(p.read_text())
-            except Exception as exc:
-                die(f"invalid allowlist file {p.name}: {exc}")
-            if isinstance(data, dict):
-                data = [data]
-            for e in data:
-                e["_file"] = p.name
-                entries.append(e)
+    for filename in manifest.get("allowlist", []):
+        try:
+            data = json.loads((allow_dir / filename).read_text())
+        except Exception as exc:
+            die(f"invalid allowlist file {filename}: {exc}")
+        if isinstance(data, dict):
+            data = [data]
+        for e in data:
+            e["_file"] = filename
+            entries.append(e)
     return entries
 
 
@@ -834,10 +833,17 @@ def main():
     if not manifests:
         die("no slice manifests found under tests/parity/slices")
 
-    manifest = json.loads(manifests[0].read_text())
     blood_bin = Path(args.blood_bin)
     if not blood_bin.exists():
         die(f"Blood binary not found: {blood_bin} (run make build-blood)")
+    passed = True
+    for path in manifests:
+        manifest = json.loads(path.read_text())
+        passed = run_slice(manifest, blood_bin.resolve(), args.keep_state) and passed
+    raise SystemExit(0 if passed else 1)
+
+
+def run_slice(manifest, blood_bin, keep_state):
     slice_id = manifest["id"]
     timestamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     artifact_dir = REPO_ROOT / ".parity-artifacts" / f"{slice_id}-{timestamp}"
@@ -847,6 +853,12 @@ def main():
     (artifact_dir / "slice-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     env = Env()
+    go_bin = build_go_oracle(env, artifact_dir, manifest)
+    binaries = {"go": go_bin, "blood": blood_bin}
+    if slice_id == "write-and-checkpoint":
+        import write_slice
+        return write_slice.run(env, binaries, manifest, artifact_dir, keep_state)
+
     fixture_manifest = verify_fixture_manifest()
     real_bytes = generate_real_duckdb(env, fixture_manifest, artifact_dir / "generated")
     objects = {}
@@ -854,9 +866,6 @@ def main():
         objects[f"snapshot_layers/{f.name}"] = f.read_bytes()
     objects["snapshot_layers/88888888-8888-8888-8888-888888888888"] = real_bytes["real_v1.duckdb"]
     objects["snapshot_layers/99999999-9999-9999-9999-999999999999"] = real_bytes["real_v2.duckdb"]
-
-    go_bin = build_go_oracle(env, artifact_dir, manifest)
-    binaries = {"go": go_bin, "blood": blood_bin.resolve()}
 
     suffix = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{os.getpid()}"
     state = {}
@@ -886,11 +895,8 @@ def main():
                     die(f"unknown scenario {sid}")
             observations[impl] = impl_obs
             (artifact_dir / f"observations-{impl}.json").write_text(json.dumps(impl_obs, indent=2, sort_keys=True) + "\n")
-            if not args.keep_state:
-                drop_db(env, db)
-                delete_bucket(env, bucket)
     finally:
-        if not args.keep_state:
+        if not keep_state:
             for impl, st in state.items():
                 try:
                     drop_db(env, st["db"])
@@ -948,7 +954,7 @@ def main():
     if unallowed:
         print(f"  UNALLOWLISTED diffs: {len(unallowed)} (gate fails until explicitly allowed with decision link)")
     print(f"  allowlist entries: {len(allowlist)}; passed={summary['passed']}")
-    raise SystemExit(0 if summary["passed"] else 1)
+    return summary["passed"]
 
 
 if __name__ == "__main__":
