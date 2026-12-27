@@ -12,8 +12,8 @@ Package {
         Dep {
             name: "bfuser"
             source: .Git {
-                url: "file:///opt/quackfs-bfuser-baseline.git"
-                rev: "b5dc836105b64090d45bfe0178c4832e454807e5"
+                url: "https://github.com/vinimdocarmo/bfuser.git"
+                tag: "v0.0.1"
             }
             caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
             allow_ffi: true

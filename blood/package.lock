@@ -2,10 +2,11 @@ Lock {
   deps: [
     LockedDep {
       name: "bfuser"
-      url: "file:///opt/quackfs-bfuser-baseline.git"
-      version: "0.1.0"
-      commit: "b5dc836105b64090d45bfe0178c4832e454807e5"
-      hash: "blake3:c0aa4b4d92dc13d8781ac166f0456eda661f940a43423fa9cb681cd9e87e915d"
+      url: "https://github.com/vinimdocarmo/bfuser.git"
+      version: "0.0.1"
+      ref: "refs/tags/v0.0.1"
+      commit: "ba8f272dd9bcd1893154f88b79515ca374d79eab"
+      hash: "blake3:52ee208756078cede900680030f48a2a7e0c3f5d34f02b87285ff450cddb461c"
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
       allow_ffi: true
     }

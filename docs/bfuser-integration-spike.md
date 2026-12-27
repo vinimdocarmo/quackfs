@@ -7,26 +7,23 @@ DuckDB 1.2.1. The QuackFS adapter also recovered the exact failed entry/create
 lookup reference through the public `Connection` interface. The libfuse3
 adapter remains the CLI default; `QUACKFS_FUSE_BACKEND=bfuser` selects the spike.
 
-## Pins and worktrees
+## Pins
 
-`$S` below is the scratch directory
-`/private/var/folders/cj/df4ptzn97d7254n_hqkhqwm80000gn/T/opencode`.
-
-| Repository | Revision and location |
+| Repository | Revision |
 |---|---|
-| QuackFS | `origin/blood` confirmed at `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`; no bfuser adapter at that revision. `spike/quackfs-bfuser-adapter` in `$S/quackfs-bfuser-adapter`, implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, finalized proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
-| bfuser | `origin/main` confirmed at `b5dc836105b64090d45bfe0178c4832e454807e5`; `spike/quackfs-bfuser-seams` in `$S/quackfs-bfuser-seams` is still at that exact revision. No library commits or remote pushes. |
-| Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509` in `/Users/viniciusdocarmo/dev/fuser`. |
+| QuackFS | Blood baseline `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`, adapter implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, and proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
+| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The dependency now pins [`v0.0.1`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.1), which resolves to `ba8f272dd9bcd1893154f88b79515ca374d79eab` and leaves the library code unchanged. |
+| Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509`. |
 | Go oracles | Unchanged `tests/parity/oracle.lock`: read `388430245322a23799eaab1acc2b7a6e2bd0e2f5`; write `0d3875af14af9d274f106fdd95d4d27dbd61f09b`. |
 
 Blood 0.0.23 on Linux arm64, in a fresh QuackFS devcontainer instantiated from
 the cached QuackFS image. The container has its own PostgreSQL and `/dev/fuse`;
-parity used scratch LocalStack `quackfs-bfuser-spike-s3` on the isolated
-`quackfs-bfuser-spike` network. The dependency is a rev-pinned `file://` mirror
-mounted into the container; `.Clock` and `.Scheduler` are granted on the `Dep`
-along with `.Env`, `.Fs`, `.Process`, `.Stdio`, and `allow_ffi: true`.
-Anonymous fetching of the private repository was not exercised; this is a
-packaging constraint, independent of the FUSE contract.
+parity used disposable LocalStack state. The original run used a commit-pinned
+local Git mirror. The manifest now uses the canonical HTTPS tag, with
+`allow_ffi: true` and grants for `.Clock`, `.Env`, `.Fs`, `.Process`,
+`.Scheduler`, and `.Stdio`. The
+[bfuser release checks](https://github.com/vinimdocarmo/bfuser/actions/runs/52179845543)
+verified anonymous GitHub fetch and real mounts on x86-64 and arm64.
 
 ## Results on exact, unmodified bfuser
 
@@ -67,45 +64,28 @@ result would be an additive Blood extension, not a prerequisite here.
   reuse, mutation saturation, Head/WAL serialization, and both handoffs. The
   existing harness normalization and allowlists were unchanged.
 - Native send and early-interrupt proof:
-  `blood/apps/quackfs/bfuser_mount_tests.blood`; `$S/quackfs-bfuser-proof-final.log`
-  shows the three intentional kernel write failures and the passing test.
-- Live WAL cleanup shielding: `.parity-artifacts/bfuser-wal-shield.py` and
-  `$S/quackfs-bfuser-wal-shield.log`. Rerun after building:
-  `devcontainer exec --workspace-folder . --config "$cfg" env QUACKFS_FUSE_BACKEND=bfuser python3 .parity-artifacts/bfuser-wal-shield.py`.
-- `$S/quackfs-bfuser-make-parity.log`: `make parity`, exit 0.
-  `$S/quackfs-bfuser-make-test.log`: `make test` with FUSE enabled, exit 0.
-  `$S/quackfs-bfuser-test-blood.log`: `make test-blood`, **51/51**.
-  `blood check`, `blood lint` (0 findings) and native build passed.
+  `blood/apps/quackfs/bfuser_mount_tests.blood` passed with three intentional
+  kernel write failures.
+- Tagged-dependency rerun: fresh `blood pkg fetch` and frozen lock verification
+  passed. `make test` passed with FUSE enabled and `make test-blood` passed
+  **51/51**. The unchanged parity gates passed again with `v0.0.1`: **18** read
+  acceptance assertions and **8** write-and-checkpoint outcomes. The rerun
+  wrote summaries under `.parity-artifacts/read-mount-20261227-222136/` and
+  `.parity-artifacts/write-and-checkpoint-20261227-222145/`.
 
-From the spike worktree, using its retained devcontainer:
+From a [running QuackFS devcontainer](../README.md#terminal-or-coding-agent)
+with PostgreSQL, LocalStack, DuckDB, and `/dev/fuse`:
 
 ```sh
-cfg="$(cd .. && pwd -P)/quackfs-bfuser-config/devcontainer.json"
-devcontainer exec --workspace-folder . --config "$cfg" bash -lc '
-  (cd blood && blood test apps/quackfs/bfuser_mount_tests.blood --engine native --show-output) &&
+devcontainer exec --workspace-folder . bash -lc '
+  (cd blood && blood pkg fetch && blood --frozen pkg lock &&
+   blood test apps/quackfs/bfuser_mount_tests.blood --engine native --show-output) &&
   QUACKFS_FUSE_BACKEND=bfuser PYTHONUNBUFFERED=1 make parity
 '
 ```
 
-The setup, if needed again, is in `$S/quackfs-bfuser-config/devcontainer.json`
-and `$S/quackfs-bfuser-devcontainer.log`. The exact startup and dependency lock
-commands were:
-
-```sh
-git clone --bare --no-hardlinks --single-branch --branch main \
-  /Users/viniciusdocarmo/dev/bfuser "$S/quackfs-bfuser-baseline.git"
-docker network create quackfs-bfuser-spike
-docker run -d --name quackfs-bfuser-spike-s3 --network quackfs-bfuser-spike \
-  -e SERVICES=s3 -e DEFAULT_REGION=us-east-1 localstack/localstack:4.14.0
-TMPDIR="$(mktemp -d "$S/qfs-devcontainer.XXXXXX")" \
-  devcontainer up --workspace-folder . --config "$cfg" \
-  --mount "type=bind,source=$S/quackfs-bfuser-baseline.git,target=/opt/quackfs-bfuser-baseline.git"
-devcontainer exec --workspace-folder . --config "$cfg" bash -lc 'cd blood && blood pkg lock'
-```
-
-The worktree's Git metadata is outside the container. To preseed the Go oracle
-cache from the host, run the following for each of the two pinned Go revisions
-above; the parity driver builds the binaries from these archives if needed:
+If a linked worktree's Git metadata is outside the container, preseed the
+Go oracle cache from the host for each pinned Go revision above:
 
 ```sh
 dest=".parity-artifacts/.oracle-cache/$sha/src"
