@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
+import faulthandler
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import time
 import urllib.request
 import urllib.parse
 import urllib.error
+from contextlib import contextmanager
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -40,23 +42,39 @@ def run(cmd, *, env=None, cwd=None, timeout=120, check=False, capture=True):
     merged = os.environ.copy()
     if env:
         merged.update(env)
+    proc = subprocess.Popen(
+        cmd,
+        env=merged,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        cp = subprocess.run(
-            cmd,
-            env=merged,
-            cwd=str(cwd) if cwd else None,
-            stdout=subprocess.PIPE if capture else None,
-            stderr=subprocess.PIPE if capture else None,
-            timeout=timeout,
-            check=check,
-            text=True,
-        )
-        return cp
+        stdout, stderr = proc.communicate(timeout=timeout)
+        cp = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     except subprocess.TimeoutExpired as exc:
-        cp = subprocess.CompletedProcess(cmd, 124, exc.stdout or "", (exc.stderr or "") + "\nTIMEOUT")
-        if check:
-            die(f"command timed out: {' '.join(map(str, cmd))}")
-        return cp
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        cp = subprocess.CompletedProcess(
+            cmd, 124, exc.stdout or stdout or "", (exc.stderr or stderr or "") + "\nTIMEOUT"
+        )
+    if check and cp.returncode != 0:
+        die(f"command failed: {' '.join(map(str, cmd))}\n{cp.stderr}")
+    return cp
+
+
+@contextmanager
+def scenario_guard(seconds=90):
+    faulthandler.dump_traceback_later(seconds, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 def sha256_file(path: Path) -> str:
@@ -75,6 +93,7 @@ def normalize_log(text: str) -> str:
 
 class Env:
     def __init__(self):
+        self.configure_psql_path()
         self.pg_host = os.environ.get("POSTGRES_HOST", "localhost")
         self.pg_port = os.environ.get("POSTGRES_PORT", "5432")
         self.pg_user = os.environ.get("POSTGRES_USER", "postgres")
@@ -86,6 +105,18 @@ class Env:
         self.aws_session_token = os.environ.get("AWS_SESSION_TOKEN", "test")
         self.duckdb = os.environ.get("DUCKDB", "duckdb")
         self.cc = os.environ.get("CC", "cc")
+
+    @staticmethod
+    def configure_psql_path():
+        found = shutil.which("psql")
+        if not found or not os.path.realpath(found).endswith("pg_wrapper"):
+            return
+        candidates = sorted(Path("/usr/lib/postgresql").glob("*/bin/psql"))
+        if candidates:
+            bindir = str(candidates[-1].parent)
+            path = os.environ.get("PATH", "")
+            if bindir not in path.split(os.pathsep):
+                os.environ["PATH"] = bindir + os.pathsep + path
 
     @staticmethod
     def detect_localstack() -> str:
@@ -872,6 +903,7 @@ def run_slice(manifest, blood_bin, keep_state):
     observations = {}
     try:
         for impl, binary in binaries.items():
+            print(f"parity slice={slice_id} impl={impl} start", flush=True)
             db = f"quackfs_parity_{suffix.replace('-', '_')}_{impl}"
             bucket = f"quackfs-parity-{suffix}-{impl}"
             state[impl] = {"db": db, "bucket": bucket}
@@ -882,19 +914,21 @@ def run_slice(manifest, blood_bin, keep_state):
                 if not scenario.get("enabled", True):
                     continue
                 typ = scenario.get("type", "equivalence")
-                if sid == "mount-core":
-                    impl_obs[sid] = mount_core_scenario(env, binary, artifact_dir, db, bucket, impl)
-                elif sid == "strict-range-200":
-                    impl_obs[sid] = strict_range_scenario(env, binary, artifact_dir, db, impl, objects)
-                elif sid == "signal-shutdown":
-                    impl_obs[sid] = signal_scenario(env, binary, artifact_dir, db, bucket, impl)
-                elif typ == "blood-acceptance":
-                    # Executed separately by acceptance.py; parity records the manifest requirement.
-                    continue
-                else:
-                    die(f"unknown scenario {sid}")
+                with scenario_guard():
+                    if sid == "mount-core":
+                        impl_obs[sid] = mount_core_scenario(env, binary, artifact_dir, db, bucket, impl)
+                    elif sid == "strict-range-200":
+                        impl_obs[sid] = strict_range_scenario(env, binary, artifact_dir, db, impl, objects)
+                    elif sid == "signal-shutdown":
+                        impl_obs[sid] = signal_scenario(env, binary, artifact_dir, db, bucket, impl)
+                    elif typ == "blood-acceptance":
+                        # Executed separately by acceptance.py; parity records the manifest requirement.
+                        continue
+                    else:
+                        die(f"unknown scenario {sid}")
             observations[impl] = impl_obs
             (artifact_dir / f"observations-{impl}.json").write_text(json.dumps(impl_obs, indent=2, sort_keys=True) + "\n")
+            print(f"parity slice={slice_id} impl={impl} done", flush=True)
     finally:
         if not keep_state:
             for impl, st in state.items():

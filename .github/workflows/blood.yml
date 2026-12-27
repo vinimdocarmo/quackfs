@@ -146,5 +146,7 @@ jobs:
 
       - name: Differential parity (both mount slices)
         run: make parity
+        timeout-minutes: 12
         env:
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
+          PYTHONUNBUFFERED: "1"

@@ -500,22 +500,28 @@ def run(env, binaries, manifest, artifact, keep_state):
     for scenario in manifest["scenarios"]:
         name = scenario["id"]
         try:
-            observed = {}
-            participants = binaries if scenario["type"] == "equivalence" else {"blood": binaries["blood"]}
-            for impl, binary in participants.items():
-                with dataset(env, manifest["schema"], keep_state) as (db, bucket):
-                    observed[impl] = scenarios[name](env, binary, artifact, f"{name}-{impl}", db, bucket)
-                (artifact / f"{name}-{impl}.json").write_text(json.dumps(observed[impl], indent=2) + "\n")
-            diffs = parity.diff_json(observed["go"], observed["blood"], name) if "go" in observed else []
-            results[name] = {"passed": not diffs, "diffs": diffs}
+            with parity.scenario_guard():
+                observed = {}
+                participants = binaries if scenario["type"] == "equivalence" else {"blood": binaries["blood"]}
+                for impl, binary in participants.items():
+                    print(f"parity scenario={name} impl={impl} start", flush=True)
+                    with dataset(env, manifest["schema"], keep_state) as (db, bucket):
+                        observed[impl] = scenarios[name](env, binary, artifact, f"{name}-{impl}", db, bucket)
+                    (artifact / f"{name}-{impl}.json").write_text(json.dumps(observed[impl], indent=2) + "\n")
+                    print(f"parity scenario={name} impl={impl} done", flush=True)
+                diffs = parity.diff_json(observed["go"], observed["blood"], name) if "go" in observed else []
+                results[name] = {"passed": not diffs, "diffs": diffs}
         except Exception as error:
             results[name] = {"passed": False, "error": str(error), "traceback": traceback.format_exc()}
     for scenario in manifest["handoff_scenarios"]:
         name = scenario["id"]
+        print(f"parity handoff={name} start", flush=True)
         try:
-            with dataset(env, manifest["schema"], keep_state) as (db, bucket):
-                obs = handoff(env, (binaries[scenario["first"]], binaries[scenario["second"]]), artifact, name, db, bucket)
-            results[name] = {"passed": True, "observations": obs}
+            with parity.scenario_guard():
+                with dataset(env, manifest["schema"], keep_state) as (db, bucket):
+                    obs = handoff(env, (binaries[scenario["first"]], binaries[scenario["second"]]), artifact, name, db, bucket)
+                results[name] = {"passed": True, "observations": obs}
+                print(f"parity handoff={name} done", flush=True)
         except Exception as error:
             results[name] = {"passed": False, "error": str(error), "traceback": traceback.format_exc()}
     summary = {"slice": manifest["id"], "allowlist_entries": len(parity.load_allowlist(manifest)), "scenarios": results,
