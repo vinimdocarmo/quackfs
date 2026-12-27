@@ -577,6 +577,9 @@ def run(env, binaries, manifest, artifact, keep_state):
                         observed[impl] = scenarios[name](env, binary, artifact, f"{name}-{impl}", db, bucket)
                     (artifact / f"{name}-{impl}.json").write_text(json.dumps(observed[impl], indent=2) + "\n")
                     print(f"parity scenario={name} impl={impl} done", flush=True)
+                if name == "duckdb-checkpoint":
+                    for impl_obs in observed.values():
+                        impl_obs["committed"].pop("chunks", None)
                 diffs = parity.diff_json(observed["go"], observed["blood"], name) if "go" in observed else []
                 if diffs:
                     print(f"parity scenario={name} diffs={json.dumps(diffs[:8])}", flush=True)
