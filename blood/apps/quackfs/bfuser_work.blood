@@ -1,0 +1,269 @@
+namespace quackfs.bfmount
+
+priv linear enum Work {
+    Lookup(bfuser.session.Reply<bfuser.filesystem.EntryReply>),
+    Getattr(bfuser.session.Reply<bfuser.filesystem.AttrReply>),
+    Setattr(bfuser.session.Reply<bfuser.filesystem.AttrReply>, Option<u64>),
+    Open(bfuser.session.Reply<bfuser.filesystem.OpenReply>),
+    Read(bfuser.session.Reply<bfuser.filesystem.DataReply>, u64, u64),
+    Write(bfuser.session.Reply<bfuser.filesystem.WriteReply>, u64, Vec<u8>),
+    Readdir(bfuser.session.Reply<bfuser.filesystem.DirectoryReply>, bfuser.filesystem.DirectoryPosition),
+    Create(bfuser.session.Reply<bfuser.filesystem.CreateReply>, u64),
+    Unlink(bfuser.session.Reply<()>),
+    Fsync(bfuser.session.Reply<()>),
+}
+
+priv linear struct Job {
+    id: u64,
+    ino: bfuser.values.INodeNo,
+    name: str,
+    work: Work,
+}
+
+priv fn fail_work(move work: Work, error: bfuser.errno.Errno) {
+    let _ = match move work {
+        .Lookup(reply) => reply.error(error),
+        .Getattr(reply) => reply.error(error),
+        .Setattr(reply, _) => reply.error(error),
+        .Open(reply) => reply.error(error),
+        .Read(reply, _, _) => reply.error(error),
+        .Write(reply, _, _) => reply.error(error),
+        .Readdir(reply, _) => reply.error(error),
+        .Create(reply, _) => reply.error(error),
+        .Unlink(reply) => reply.error(error),
+        .Fsync(reply) => reply.error(error),
+    }
+}
+
+priv fn submit(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    queue: std.sync.Sink<Job>,
+    move job: Job,
+) {
+    let id = job.id
+    let admitted: Result<(), bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut data =>
+        try State.admit(mut data, id)
+    })
+    if admitted is .Err(error) {
+        let Job { work, .. } = move job
+        fail_work(move work, error)
+        return
+    }
+    let rejected = match queue.try_send(move job) {
+        .Ok(()) => return,
+        .Err(.Full { item }) => move item,
+        .Err(.Closed { item }) => move item,
+    }
+    let Job { work, .. } = move rejected
+    std.sync.Shared.with_mutex(state, { mut data => State.abandon_admission(mut data, id) })
+    fail_work(move work, bfuser.errno.Errno.EINTR)
+}
+
+priv fn respond<T: bfuser.session.ReplyPayload>(
+    move reply: bfuser.session.Reply<T>,
+    move result: Result<T, bfuser.errno.Errno>,
+) -> bool {
+    match move result {
+        .Ok(value) => reply.complete(move value),
+        .Err(error) => reply.error(error),
+    }
+}
+
+priv fn positive_time(ns: u64) -> bfuser.filesystem.CacheTime {
+    bfuser.filesystem.CacheTime {
+        seconds: ns / 1_000_000_000,
+        nanoseconds: std.time.Nano((ns % 1_000_000_000).to_u32()),
+    }
+}
+
+priv fn timestamp(ns: i64) -> bfuser.values.Timestamp {
+    let seconds = ns / 1_000_000_000
+    let remainder = ns % 1_000_000_000
+    if remainder < 0 {
+        return bfuser.values.Timestamp { seconds: seconds - 1, nanoseconds: std.time.Nano((remainder + 1_000_000_000).to_u32()) }
+    }
+    bfuser.values.Timestamp { seconds, nanoseconds: std.time.Nano(remainder.to_u32()) }
+}
+
+priv fn file_attr(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    ino: bfuser.values.INodeNo,
+    info: fuse3.AttrInfo,
+) -> bfuser.values.FileAttr {
+    let (uid, gid) = std.sync.Shared.with_mutex(state, { data => (data.uid, data.gid) })
+    bfuser.values.FileAttr {
+        ino, uid, gid,
+        size: info.size,
+        blocks: 0,
+        atime: timestamp(info.atime_ns),
+        mtime: timestamp(info.mtime_ns),
+        ctime: timestamp(info.ctime_ns),
+        crtime: bfuser.values.Timestamp.EPOCH,
+        kind: if info.kind == 0 { .Directory } else { .RegularFile },
+        perm: bfuser.flags.Mode.permissions_of(info.mode.to_u32()),
+        nlink: std.num.max(info.nlink, 1u64).to_u32(),
+        rdev: 0,
+        blksize: 0,
+        flags: 0,
+    }
+}
+
+priv fn to_entry(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    id: u64,
+    name: str,
+    info: fuse3.LookupInfo,
+) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
+    let ino = std.sync.Shared.with_mutex(state, { mut data => State.reserve_lookup(mut data, id, name) })
+    if ino == 0 {
+        fail bfuser.errno.Errno.ENOSPC
+    }
+    bfuser.filesystem.EntryReply {
+        attr: file_attr(state, bfuser.values.INodeNo { value: ino }, info.attr),
+        generation: bfuser.values.Generation { value: 0 },
+        entry_ttl: positive_time(info.entry_timeout_ns),
+        attr_ttl: positive_time(info.attr.valid_ns),
+    }
+}
+
+priv fn directory_reply(
+    mut data: State,
+    names: Vec<str>,
+    cookie: u64,
+) -> bfuser.filesystem.DirectoryReply {
+    let entries: Vec<bfuser.filesystem.DirectoryEntry> = []
+    let start = std.num.min(cookie, names.len())
+    for i in start..names.len() {
+        let ino = State.intern(mut data, names[i])
+        entries.push(bfuser.filesystem.DirectoryEntry {
+            ino: bfuser.values.INodeNo { value: if ino == 0 { 1 } else { ino } },
+            kind: .RegularFile,
+            name: std.bytes.of_str(names[i]),
+            next_cookie: bfuser.filesystem.DirectoryCookie { value: i + 1 },
+        })
+    }
+    bfuser.filesystem.DirectoryReply { entries: move entries }
+}
+
+priv fn read_directory(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    id: u64,
+    pos: bfuser.filesystem.DirectoryPosition,
+) -> bfuser.filesystem.DirectoryReply needs { fuse3.Backend, std.tasks.Tasks } fails { bfuser.errno.Errno } {
+    let names = fuse3.Backend.read_dir() catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+    if std.tasks.scope_cancelled() || interrupted(state, id) {
+        fail bfuser.errno.Errno.EINTR
+    }
+    if names.len() > MAX_DIR_NAMES {
+        fail bfuser.errno.Errno.EIO
+    }
+    let result: Result<bfuser.filesystem.DirectoryReply, bfuser.errno.Errno> = std.sync.Shared.with_mutex(state, { mut data =>
+        if !data.dirs.contains(pos.handle.value) {
+            .Err(bfuser.errno.Errno.EBADF)
+        } else {
+            let listing = directory_reply(mut data, names, pos.cookie.value)
+            data.dirs.insert(pos.handle.value, .Some(names.clone()))
+            .Ok(move listing)
+        }
+    })
+    result?
+}
+
+priv fn run_job(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    move job: Job,
+) -> bool needs { fuse3.Backend, std.tasks.Tasks } {
+    let Job { id, ino, name, work } = move job
+    match move work {
+        .Lookup(reply) => respond(move reply, try {
+            let info = fuse3.Backend.lookup(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            to_entry(state, id, name, info)?
+        }),
+        .Getattr(reply) => respond(move reply, try {
+            let info = if ino == ROOT {
+                fuse3.Backend.root_attr() catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            } else {
+                fuse3.Backend.getattr(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            }
+            bfuser.filesystem.AttrReply { attr: file_attr(state, ino, info), ttl: positive_time(info.valid_ns) }
+        }),
+        .Setattr(reply, size) => respond(move reply, try {
+            let info = fuse3.Backend.setattr(name, size.is_some(), size ?? 0) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            bfuser.filesystem.AttrReply { attr: file_attr(state, ino, info), ttl: positive_time(info.valid_ns) }
+        }),
+        .Open(reply) => respond(move reply, try {
+            let _ = fuse3.Backend.open(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            bfuser.filesystem.OpenReply.ordinary(
+                bfuser.values.FileHandle { value: ino.value }, bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
+            )?
+        }),
+        .Read(reply, offset, size) => respond(move reply, try {
+            let bytes = fuse3.Backend.read(name, offset, size) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            if std.tasks.scope_cancelled() || interrupted(state, id) { fail bfuser.errno.Errno.EINTR }
+            let bytes = if bytes.len() <= size { move bytes } else { bytes.slice(0, size) }
+            bfuser.filesystem.DataReply.Bytes(move bytes)
+        }),
+        .Write(reply, offset, bytes) => respond(move reply, try {
+            let count = fuse3.Backend.write(name, bytes.view_of(), offset) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            bfuser.filesystem.WriteReply { count: count.to_u32() }
+        }),
+        .Readdir(reply, pos) => respond(move reply, try read_directory(state, id, pos)),
+        .Create(reply, mode) => respond(move reply, try {
+            let info = fuse3.Backend.create(name, mode) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            let entry = to_entry(state, id, name, info.lookup)?
+            let handle = bfuser.values.FileHandle { value: entry.attr.ino.value }
+            bfuser.filesystem.CreateReply.ordinary(move entry, handle, bfuser.flags.FopenFlags.FOPEN_DIRECT_IO)?
+        }),
+        .Unlink(reply) => respond(move reply, try {
+            fuse3.Backend.unlink(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+        }),
+        .Fsync(reply) => respond(move reply, try {
+            fuse3.Backend.fsync(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+        }),
+    }
+}
+
+/// The token stays in the scope that created it; receive tasks publish a latch only.
+priv fn watch(
+    state: std.sync.Shared<std.sync.Mutex<State>>, id: u64,
+    token: std.tasks.CancelToken, done: std.sync.Atomic<u32>,
+) needs { std.tasks.Tasks } {
+    while done.load(std.sync.Ordering.Acquire) == 0 {
+        if interrupted(state, id) {
+            token.cancel()
+            return
+        }
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn handle_job(
+    state: std.sync.Shared<std.sync.Mutex<State>>, move job: Job,
+) needs { fuse3.Backend, std.tasks.Tasks } {
+    let id = job.id
+    if interrupted(state, id) {
+        let Job { work, .. } = move job
+        fail_work(move work, bfuser.errno.Errno.EINTR)
+        return
+    }
+    let done = std.sync.Atomic.new<u32>(0)
+    scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let watcher = fork { watch(state, id, token, done) }
+        if !run_job(state, move job) {
+            std.sync.Shared.with_mutex(state, { mut data => State.abandon_admission(mut data, id) })
+        }
+        done.store(1, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok<()>(move watcher)
+    }
+}
+
+priv fn worker_loop(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    queue: std.sync.Channel<Job>,
+) needs { fuse3.Backend, std.tasks.Tasks } {
+    loop {
+        let job = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
+        handle_job(state, move job)
+    }
+}

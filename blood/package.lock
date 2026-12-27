@@ -1,6 +1,15 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bfuser"
+      url: "file:///opt/quackfs-bfuser-baseline.git"
+      version: "0.1.0"
+      commit: "b5dc836105b64090d45bfe0178c4832e454807e5"
+      hash: "blake3:c0aa4b4d92dc13d8781ac166f0456eda661f940a43423fa9cb681cd9e87e915d"
+      caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

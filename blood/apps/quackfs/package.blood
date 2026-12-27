@@ -9,5 +9,18 @@ Package {
         Dep { name: "fsx", caps: [.Clock] }
         Dep { name: "wiring", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "fuse3", allow_ffi: true }
+        Dep {
+            name: "bfuser"
+            source: .Git {
+                url: "file:///opt/quackfs-bfuser-baseline.git"
+                rev: "b5dc836105b64090d45bfe0178c4832e454807e5"
+            }
+            caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
     ]
+    ffi: Ffi {
+        symbols: ["qfs_bf_signals_install", "qfs_bf_signals_stop", "qfs_bf_signals_restore"]
+        linux: Link { c_sources: ["bfuser_signals.c"] }
+    }
 }

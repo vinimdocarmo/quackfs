@@ -1,0 +1,159 @@
+namespace quackfs.bfmount
+
+priv fn by_inode(
+    state: std.sync.Shared<std.sync.Mutex<State>>, queue: std.sync.Sink<Job>,
+    req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, move work: Work,
+) {
+    let name: Option<str> = if ino == ROOT {
+        .Some("")
+    } else {
+        find_name(state, ino)
+    }
+    let .Some(name) = name else {
+        fail_work(move work, bfuser.errno.Errno.ENOENT)
+        return
+    }
+    submit(state, queue, Job { id: req.id.value, ino, name: move name, work: move work })
+}
+
+priv fn by_name(
+    state: std.sync.Shared<std.sync.Mutex<State>>, queue: std.sync.Sink<Job>,
+    req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move work: Work,
+) {
+    if parent != ROOT {
+        fail_work(move work, bfuser.errno.Errno.ENOENT)
+        return
+    }
+    let decoded = std.text.from_utf8_slice(name) catch {
+        std.Malformed { .. } => {
+            fail_work(move work, bfuser.errno.Errno.ENOENT)
+            return
+        },
+    }
+    submit(state, queue, Job { id: req.id.value, ino: parent, name: move decoded, work: move work })
+}
+
+priv fn close_filesystem(move state: std.sync.Shared<std.sync.Mutex<State>>, move queue: std.sync.Sink<Job>) {
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Sink.release(move queue)
+}
+
+pub layer FilesystemLive(
+    move state: std.sync.Shared<std.sync.Mutex<State>>,
+    move queue: std.sync.Sink<Job>,
+): bfuser.session.SyncFilesystem {
+    defer close_filesystem(move state, move queue)
+
+    fn init(_req: bfuser.filesystem.RequestContext, mut config: bfuser.filesystem.KernelConfig) fails { bfuser.filesystem.InitError } {
+        let _ = config.set_max_write(128 * 1024)
+    }
+
+    fn destroy() {
+        request_stop(state)
+        queue.close()
+    }
+
+    fn interrupt(_req: bfuser.filesystem.RequestContext, target: bfuser.values.RequestId) fails { bfuser.errno.Errno } {
+        let found = std.sync.Shared.with_mutex(state, { mut data => State.interrupt(mut data, target.value) })
+        if !found { fail bfuser.errno.Errno.EAGAIN }
+    }
+
+    fn forget(_req: bfuser.filesystem.RequestContext, node: bfuser.filesystem.Forget) {
+        std.sync.Shared.with_mutex(state, { mut data => State.forget(mut data, node.ino.value, node.lookups) })
+    }
+
+    fn lookup(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: bfuser.session.Reply<bfuser.filesystem.EntryReply>) {
+        by_name(state, queue, req, parent, name, Work.Lookup(move reply))
+    }
+
+    fn getattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, move reply: bfuser.session.Reply<bfuser.filesystem.AttrReply>) {
+        by_inode(state, queue, req, ino, Work.Getattr(move reply))
+    }
+
+    fn setattr(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _handle: Option<bfuser.values.FileHandle>, changes: bfuser.values.SetAttr, _kill_suid_gid: bool, move reply: bfuser.session.Reply<bfuser.filesystem.AttrReply>) {
+        if ino == ROOT {
+            by_inode(state, queue, req, ino, Work.Getattr(move reply))
+        } else {
+            by_inode(state, queue, req, ino, Work.Setattr(move reply, changes.size))
+        }
+    }
+
+    fn open(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool, move reply: bfuser.session.Reply<bfuser.filesystem.OpenReply>) {
+        if ino == ROOT {
+            let _ = reply.error(bfuser.errno.Errno.EISDIR)
+            return
+        }
+        by_inode(state, queue, req, ino, Work.Open(move reply))
+    }
+
+    fn read(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, size: u32, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, move reply: bfuser.session.Reply<bfuser.filesystem.DataReply>) {
+        by_inode(state, queue, req, file.ino, Work.Read(move reply, file.offset, size.to_u64()))
+    }
+
+    fn write(req: bfuser.filesystem.RequestContext, file: bfuser.filesystem.FilePosition, bytes: [u8], _write_flags: bfuser.flags.WriteFlags, _flags: bfuser.flags.OpenFlags, _lock_owner: Option<bfuser.values.LockOwner>, move reply: bfuser.session.Reply<bfuser.filesystem.WriteReply>) {
+        by_inode(state, queue, req, file.ino, Work.Write(move reply, file.offset, bytes.to_vec()))
+    }
+
+    fn opendir(_req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _flags: bfuser.flags.OpenFlags, move reply: bfuser.session.Reply<bfuser.filesystem.OpenReply>) {
+        if ino != ROOT {
+            let _ = reply.error(bfuser.errno.Errno.ENOTDIR)
+            return
+        }
+        let handle = std.sync.Shared.with_mutex(state, { mut data =>
+            if data.dirs.len() == MAX_DIRS || data.next_dir == std.u64.MAX {
+                0u64
+            } else {
+                let handle = data.next_dir
+                data.next_dir += 1
+                data.dirs.insert(handle, .None)
+                handle
+            }
+        })
+        if handle == 0 {
+            let _ = reply.error(bfuser.errno.Errno.ENOMEM)
+            return
+        }
+        let _ = respond(move reply, try bfuser.filesystem.OpenReply.ordinary(
+            bfuser.values.FileHandle { value: handle }, bfuser.flags.FopenFlags.empty(),
+        ))
+    }
+
+    fn readdir(req: bfuser.filesystem.RequestContext, pos: bfuser.filesystem.DirectoryPosition, _size: u32, move reply: bfuser.session.Reply<bfuser.filesystem.DirectoryReply>) {
+        if pos.ino != ROOT {
+            let _ = reply.error(bfuser.errno.Errno.ENOTDIR)
+            return
+        }
+        if pos.cookie.value > 0 {
+            let cached: Option<bfuser.filesystem.DirectoryReply> = std.sync.Shared.with_mutex(state, { mut data =>
+                let previous = data.dirs.get_cloned(pos.handle.value)
+                if previous is .Some(.Some(names)) {
+                    .Some(directory_reply(mut data, names, pos.cookie.value))
+                } else {
+                    .None
+                }
+            })
+            if cached is .Some(listing) {
+                let _ = reply.complete(move listing)
+                return
+            }
+        }
+        by_inode(state, queue, req, pos.ino, Work.Readdir(move reply, pos))
+    }
+
+    fn releasedir(_req: bfuser.filesystem.RequestContext, _ino: bfuser.values.INodeNo, handle: bfuser.values.FileHandle, _flags: bfuser.flags.OpenFlags, move reply: bfuser.session.Reply<()>) {
+        std.sync.Shared.with_mutex(state, { mut data => let _ = data.dirs.remove(handle.value) })
+        let _ = reply.complete(())
+    }
+
+    fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool, move reply: bfuser.session.Reply<bfuser.filesystem.CreateReply>) {
+        by_name(state, queue, req, creation.parent, name, Work.Create(move reply, creation.mode.bits.to_u64()))
+    }
+
+    fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: bfuser.session.Reply<()>) {
+        by_name(state, queue, req, parent, name, Work.Unlink(move reply))
+    }
+
+    fn fsync(req: bfuser.filesystem.RequestContext, ino: bfuser.values.INodeNo, _handle: bfuser.values.FileHandle, _datasync: bool, move reply: bfuser.session.Reply<()>) {
+        by_inode(state, queue, req, ino, Work.Fsync(move reply))
+    }
+}

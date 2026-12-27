@@ -1,0 +1,145 @@
+namespace quackfs.bfmount
+
+pub shareable extern service Signals {
+    fn install() -> i32 = "qfs_bf_signals_install"
+    fn stopping() -> i32 = "qfs_bf_signals_stop"
+    fn restore() -> () = "qfs_bf_signals_restore"
+}
+
+priv fn close_connection(
+    move connection: std.sync.Shared<std.sync.Mutex<bfuser.linux.LinuxConnection>>,
+    move state: std.sync.Shared<std.sync.Mutex<State>>,
+) needs { bfuser.linux.Kernel } {
+    std.sync.Shared.release_mutex_with(move connection, { move owned => owned.close() })
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// One shared device descriptor, just like bfuser's default Linux transport.
+/// The application observes the actual write result before resolving an admitted request.
+pub layer ConnectionLive(
+    move connection: std.sync.Shared<std.sync.Mutex<bfuser.linux.LinuxConnection>>,
+    move state: std.sync.Shared<std.sync.Mutex<State>>,
+): bfuser.session.Connection needs { bfuser.linux.Kernel } {
+    defer close_connection(move connection, move state)
+
+    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+        let reader = std.sync.Shared.with_mutex(connection, { owned => owned.share() })
+        defer reader.close()
+        match reader.read_request()? {
+            .Request(frame) => .Request(move frame),
+            .EndOfStream => .EndOfStream,
+            .Disconnected => .Disconnected,
+        }
+    }
+
+    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+        let reader = std.sync.Shared.with_mutex(connection, { owned => owned.share() })
+        defer reader.close()
+        match reader.read_request_timeout(timeout_ns)? {
+            .Some(.Request(frame)) => .Incoming(.Request(move frame)),
+            .Some(.EndOfStream) => .Incoming(.EndOfStream),
+            .Some(.Disconnected) => .Incoming(.Disconnected),
+            .None => .Timeout,
+        }
+    }
+
+    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+        let pending = std.sync.Shared.with_mutex(state, { mut data =>
+            State.begin_send(mut data, frame.unique.value)
+        })
+        let writer = std.sync.Shared.with_mutex(connection, { owned => owned.share() })
+        defer writer.close()
+        let result: Result<(), bfuser.errno.Errno> = try {
+            let written = writer.write_frame(frame)?
+            if written != frame.total_len.to_u64() { fail bfuser.errno.Errno.EIO }
+        }
+        if pending is .Some(request) {
+            std.sync.Shared.with_mutex(state, { mut data =>
+                State.end_send(mut data, request, result.is_ok() && frame.error == 0)
+            })
+        }
+        result?
+    }
+}
+
+priv fn supervise(
+    control: bfuser.session.SessionControl,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    queue: std.sync.Channel<Job>,
+) needs { Signals, std.tasks.Tasks } {
+    while control.is_ready() && Signals.stopping() == 0 {
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => break }
+    }
+    request_stop(state)
+    queue.close()
+    // Keep serving while admitted requests finish and their replies are sent.
+    while control.is_ready() {
+        let drained = std.sync.Shared.with_mutex(state, { data => State.admitted(data) == 0 })
+        if drained { break }
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => break }
+    }
+}
+
+priv fn run_mounted(
+    move mounted: bfuser.linux.Mounted, options: bfuser.protocol.InitOptions,
+    capacity: u64, readers: u64, workers: u64,
+) -> i32 needs {
+    fuse3.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
+    bfuser.linux.Kernel, bfuser.linux.ProcessIdentity, bfuser.linux.MountHelperHost,
+} {
+    let bfuser.linux.Mounted { connection, owner } = move mounted
+    defer connection.close()
+    let state = std.sync.Shared.new_mutex(State.new(capacity, bfuser.linux.Kernel.getuid(), bfuser.linux.Kernel.getgid()))
+    defer std.sync.Shared.release_mutex(move state)
+    let queue = std.sync.Channel.new<Job>(capacity)
+    defer queue.close_drain { move job =>
+        let Job { work, .. } = move job
+        fail_work(move work, bfuser.errno.Errno.EIO)
+    }
+
+    let outcome = scope {
+        let pool = fork {
+            let indices: Vec<u64> = []
+            for i in 0..workers { indices.push(i) }
+            std.tasks.par_for(indices.view_of(), { _ => worker_loop(state, queue) })
+        }
+        let session = bfuser.session.Session.new_with_owner(1, bfuser.linux.ProcessIdentity.effective_uid())
+        let result: Result<bfuser.session.BackgroundResult<()>, bfuser.session.SessionFailure> = try {
+            let wire = std.sync.Shared.new_mutex(connection.share())
+            provide { FilesystemLive(state.share(), queue.sink()), ConnectionLive(move wire, state.share()) } {
+                session.with_background_workers(options, readers, { control => supervise(control, state, queue) })?
+            }
+        }
+        request_stop(state)
+        queue.close()
+        std.tasks.Task.join_ok(move pool)
+        move result
+    }
+    let unmount = try owner.unmount(connection)
+    if outcome is .Ok(background) && background.outcome.is_ok() && unmount.is_ok() {
+        return 0
+    }
+    std.sys.Stdio.eprintln("INFO bfuser session or unmount failed")
+    1
+}
+
+pub fn serve(mountpoint: str, capacity: u64, readers: u64, workers: u64) -> i32 needs {
+    fuse3.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
+    bfuser.linux.Kernel, bfuser.linux.ProcessIdentity, bfuser.linux.MountHelperHost,
+} {
+    if Signals.install() != 0 { return 1 }
+    defer Signals.restore()
+    let config = bfuser.linux.Config.default()
+    config.mount_options.push(.FsName("quackfs"))
+    let options = bfuser.linux.init_options(config) catch { e => {
+        std.sys.Stdio.eprintln("INFO bfuser INIT options: errno ${e.code()}")
+        return 1
+    },
+    }
+    let mounted = bfuser.linux.mount(mountpoint, config) catch { e => {
+        std.sys.Stdio.eprintln("INFO bfuser mount: errno ${e.code()}")
+        return 1
+    },
+    }
+    run_mounted(move mounted, options, capacity, readers, std.num.min(workers, capacity))
+}

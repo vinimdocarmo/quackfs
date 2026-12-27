@@ -1,0 +1,162 @@
+namespace quackfs.bfmount
+
+priv fn close_proof(move creates: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move creates)
+}
+
+priv layer ProofBackend(move creates: std.sync.Shared<std.sync.Mutex<u64>>): fuse3.Backend {
+    defer close_proof(move creates)
+
+    fn lookup(name: str) -> fuse3.LookupInfo fails { fuse3.Errno } {
+        let _ = name
+        fuse3.LookupInfo { attr: fuse3.AttrInfo {} }
+    }
+
+    fn create(_name: str, _mode: u64) -> fuse3.CreateInfo fails { fuse3.Errno } {
+        std.sync.Shared.with_mutex(creates, { mut count => count += 1 })
+        fuse3.CreateInfo { lookup: fuse3.LookupInfo { attr: fuse3.AttrInfo {} } }
+    }
+
+    fn root_attr() -> fuse3.AttrInfo fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn getattr(_name: str) -> fuse3.AttrInfo fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn setattr(_name: str, _size: bool, _value: u64) -> fuse3.AttrInfo fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn open(_name: str) -> bool fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn read(_name: str, _offset: u64, _size: u64) -> Vec<u8> fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn write(_name: str, _data: [u8], _offset: u64) -> u64 fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn read_dir() -> Vec<str> fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn unlink(_name: str) -> () fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn fsync(_name: str) -> () fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+}
+
+priv fn proof_frame(opcode: u32, unique: u64, node: u64, payload: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le((40 + payload.len()).to_u32())
+    bytes.push_u32_le(opcode)
+    bytes.push_u64_le(unique)
+    bytes.push_u64_le(node)
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(42)
+    bytes.push_u32_le(0)
+    bytes.push_bytes(payload)
+    bytes.into_vec()
+}
+
+priv fn proof_flush(
+    session: bfuser.session.Session, state: std.sync.Shared<std.sync.Mutex<State>>, fd: i32,
+) -> bfuser.session.FlushReport needs { bfuser.linux.Kernel, std.sys.Stdio } {
+    let wire = std.sync.Shared.new_mutex(bfuser.linux.LinuxConnection.from_external_fd(fd))
+    provide { ConnectionLive(move wire, state.share()) } {
+        session.flush_replies()
+    }
+}
+
+priv fn count_lookups(state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { data =>
+        if data.inodes.get_view(2) is .Some(node) { node.lookups } else { 0u64 }
+    })
+}
+
+test "bfuser Connection rolls back only the failed lookup or create reply" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks,
+        bfuser.linux.NativeMountSyscalls, bfuser.linux.NativeWritevSys,
+        bfuser.linux.MountSyscalls.Native, bfuser.linux.Kernel.Libc,
+    } {
+        let state = std.sync.Shared.new_mutex(State.new(2, 0, 0))
+        defer std.sync.Shared.release_mutex(move state)
+        let queue = std.sync.Channel.new<Job>(2)
+        defer queue.close_drain { move job =>
+            let Job { work, .. } = move job
+            fail_work(move work, bfuser.errno.Errno.EIO)
+        }
+        let creates = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move creates)
+        let session = bfuser.session.Session.new_with_owner(1, 0)
+        defer session.release()
+        provide { FilesystemLive(state.share(), queue.sink()), ProofBackend(creates.share()) } {
+            let init = proof_frame(26, 1, 0, [7, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            assert session.handshake_frame(init.view_of(), bfuser.protocol.InitOptions {
+                acl: .Owner, default_permissions: false,
+            })? == .Ready
+            assert proof_flush(session, state, bfuser.linux.Kernel.open("/dev/null", 1, 0)?).sent == 1
+
+            let name = std.bytes.Bytes.new()
+            name.push_str("same.duckdb")
+            name.push_byte(0)
+            for id in 2u64..4u64 {
+                let frame = proof_frame(1, id, 1, name.view_of())
+                let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
+                assert session.dispatch(move request, 0) == .Dispatched
+                assert run_job(state, queue.recv()?)
+                assert count_lookups(state) == id - 1
+                if id == 2 {
+                    assert proof_flush(session, state, bfuser.linux.Kernel.open("/dev/null", 1, 0)?).sent == 1
+                } else {
+                    // This is a real writev(2) EBADF, not a failed enqueue or failing callback.
+                    assert proof_flush(session, state, -1).failed == 1
+                }
+                assert count_lookups(state) == 1
+            }
+
+            let create = std.bytes.Bytes.new()
+            create.push_u32_le(0x42)
+            create.push_u32_le(0o644)
+            create.push_u32_le(0)
+            create.push_u32_le(0)
+            create.push_bytes(name.view_of())
+            let frame = proof_frame(35, 4, 1, create.view_of())
+            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
+            assert session.dispatch(move request, 0) == .Dispatched
+            assert run_job(state, queue.recv()?)
+            assert std.sync.Shared.with_mutex(creates, { count => count }) == 1
+            assert count_lookups(state) == 2
+            assert proof_flush(session, state, -1).failed == 1
+            assert count_lookups(state) == 1
+            assert std.sync.Shared.with_mutex(creates, { count => count }) == 1
+            // Neither failure caused an extra reply. The earlier reference remains forgettable.
+            assert proof_flush(session, state, -1).failed == 0
+            let forget = proof_frame(2, 5, 2, [1, 0, 0, 0, 0, 0, 0, 0])
+            let request = bfuser.protocol.parse_request(forget.view_of(), bfuser.flags.InitFlags.empty())?
+            assert session.dispatch(move request, 0) == .NoReply
+            assert count_lookups(state) == 0
+            assert !find_name(state, bfuser.values.INodeNo { value: 2 }).is_some()
+
+            let frame = proof_frame(36, 7, 0, [6, 0, 0, 0, 0, 0, 0, 0])
+            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
+            assert session.dispatch(move request, 0) == .InterruptHeld
+            let frame = proof_frame(35, 6, 1, create.view_of())
+            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
+            assert session.dispatch(move request, 0) == .Dispatched
+            assert session.poll_interrupts(bfuser.session.INTERRUPT_AGAIN_FIRST_NS) == 1
+            handle_job(state, queue.recv()?)
+            let memory = bfuser.session.MemoryConnection.new()
+            defer memory.release()
+            provide { bfuser.session.Connection.Memory(memory.state()) } {
+                assert session.flush_replies().sent == 1
+            }
+            let replies = memory.sent_frames()
+            assert replies.len() == 1
+            assert replies[0].unique.value == 6
+            assert replies[0].error == -bfuser.errno.Errno.EINTR.code()
+            assert std.sync.Shared.with_mutex(creates, { count => count }) == 1
+
+            // Control: the stock Connection fails the same write but has no app bookkeeping.
+            let frame = proof_frame(1, 8, 1, name.view_of())
+            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
+            assert session.dispatch(move request, 0) == .Dispatched
+            assert run_job(state, queue.recv()?)
+            let wire = bfuser.linux.LinuxTransport.new(bfuser.linux.LinuxConnection.from_external_fd(-1))
+            defer wire.close()
+            provide { bfuser.session.Connection.Linux(wire.state()) } {
+                assert session.flush_replies().failed == 1
+                assert session.flush_replies().failed == 0
+            }
+            let leaks_without_observer = std.sync.Shared.with_mutex(state, { data =>
+                let ino = data.names.lookup("same.duckdb") ?? 0
+                if data.inodes.get_view(ino) is .Some(node) { node.lookups } else { 0u64 }
+            })
+            assert leaks_without_observer == 1
+        }
+    }
+}
