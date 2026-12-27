@@ -12,17 +12,15 @@ adapter remains the CLI default; `QUACKFS_FUSE_BACKEND=bfuser` selects the spike
 | Repository | Revision |
 |---|---|
 | QuackFS | Blood baseline `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`, adapter implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, and proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
-| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The dependency now pins [`v0.0.1`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.1), which resolves to `ba8f272dd9bcd1893154f88b79515ca374d79eab` and leaves the library code unchanged. |
+| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.2`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.2) at `5fc0eced65edaf053433aca2fd261a46ca7833b9`, using Blood 0.0.25. |
 | Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509`. |
 | Go oracles | Unchanged `tests/parity/oracle.lock`: read `388430245322a23799eaab1acc2b7a6e2bd0e2f5`; write `0d3875af14af9d274f106fdd95d4d27dbd61f09b`. |
 
-Blood 0.0.23 on Linux arm64, in a fresh QuackFS devcontainer instantiated from
-the cached QuackFS image. The container has its own PostgreSQL and `/dev/fuse`;
-parity used disposable LocalStack state. The original run used a commit-pinned
-local Git mirror. The manifest now uses the canonical HTTPS tag, with
-`allow_ffi: true` and grants for `.Clock`, `.Env`, `.Fs`, `.Process`,
-`.Scheduler`, and `.Stdio`. The
-[bfuser release checks](https://github.com/vinimdocarmo/bfuser/actions/runs/52179845543)
+The original run used a commit-pinned local Git mirror in a Linux arm64
+devcontainer with PostgreSQL, `/dev/fuse`, and disposable LocalStack state.
+The manifest now uses the canonical HTTPS tag with `allow_ffi: true` and
+grants for `.Clock`, `.Env`, `.Fs`, `.Process`, `.Scheduler`, and `.Stdio`.
+The [bfuser v0.0.2 release checks](https://github.com/vinimdocarmo/bfuser/actions/runs/52182391878)
 verified anonymous GitHub fetch and real mounts on x86-64 and arm64.
 
 ## Results on exact, unmodified bfuser

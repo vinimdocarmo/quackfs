@@ -9,7 +9,7 @@ on:
       - blood
 
 env:
-  BLOOD_VERSION: "0.0.23"
+  BLOOD_VERSION: "0.0.25"
   BLOOD_CC: /usr/bin/clang-16
   BLOOD_TOOLCHAIN_AUTO: "1"
   BLOOD_JOBS: "1"
@@ -71,7 +71,7 @@ jobs:
         with:
           go-version: '1.24'
 
-      - name: Install Linux toolchain (Clang 16, TSan runtime, libfuse3, DuckDB, Blood 0.0.23)
+      - name: Install Linux toolchain (Clang 16, TSan runtime, libfuse3, DuckDB, Blood)
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -123,7 +123,7 @@ jobs:
           path: |
             ~/.cache/blood
             .parity-artifacts/.oracle-cache
-          key: blood-0.0.23-${{ hashFiles('tests/parity/oracle.lock', 'blood/package.lock', 'tests/parity/fixtures/read-mount/manifest.json') }}
+          key: blood-${{ env.BLOOD_VERSION }}-${{ hashFiles('tests/parity/oracle.lock', 'blood/package.lock', 'tests/parity/fixtures/read-mount/manifest.json') }}
 
       - name: Fetch Blood package provenance and dependencies
         run: cd blood && BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CC=/usr/bin/clang-16 BLOOD_JOBS=1 blood pkg fetch
@@ -148,6 +148,14 @@ jobs:
         run: make parity
         timeout-minutes: 12
         env:
+          LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
+          PYTHONUNBUFFERED: "1"
+
+      - name: Differential parity (bfuser)
+        run: make parity
+        timeout-minutes: 12
+        env:
+          QUACKFS_FUSE_BACKEND: bfuser
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
           PYTHONUNBUFFERED: "1"
 

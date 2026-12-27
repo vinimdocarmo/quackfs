@@ -86,6 +86,7 @@ priv fn map_client_error(e: http.ClientError) -> Error {
             http.RequestError.InvalidUrl { .. }
             | http.RequestError.InvalidHeader { .. }
             | http.RequestError.Insecure
+            | http.RequestError.PrivateAddress { .. }
             | http.RequestError.Downgrade { .. }
             | http.RequestError.BadRedirect { .. }
             | http.RequestError.TooManyRedirects { .. } => Error { kind: Kind.Transport { detail: detail.clone(), retryable: false } },
