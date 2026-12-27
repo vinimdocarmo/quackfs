@@ -1,4 +1,5 @@
 #include <signal.h>
+#include <stddef.h>
 
 static volatile sig_atomic_t stopping;
 static const int signals[] = { SIGINT, SIGTERM };
