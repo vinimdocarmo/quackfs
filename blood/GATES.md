@@ -38,7 +38,7 @@ A triggered stop halts the rewrite at that slice, records the reason, leaves the
 | Slice | Manifest | Gate evidence | User decision |
 | --- | --- | --- | --- |
 | `read-mount` ([#86](https://github.com/vinimdocarmo/quackfs/issues/86)) | `tests/parity/slices/read-mount.json` | **PASS** — `.parity-artifacts/read-mount-20261226-183820/`; CI: [Blood run 51990158017](https://github.com/vinimdocarmo/quackfs/actions/runs/51990158017) (success, commit `8a26277`); allowlist: 3 approved entries, no stale/unallowlisted diffs | **go** — vinimdocarmo, 2026-12-26 ([decision](https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568)) |
-| `write-and-checkpoint` ([#87](https://github.com/vinimdocarmo/quackfs/issues/87)) | `tests/parity/slices/write-and-checkpoint.json` | **Local checks passed** — see the evidence record below | Maintainer decision pending |
+| `write-and-checkpoint` ([#87](https://github.com/vinimdocarmo/quackfs/issues/87)) | `tests/parity/slices/write-and-checkpoint.json` | **Local checks passed** — see the evidence record below | **go** — vinimdocarmo, 2026-12-27 ([decision](https://github.com/vinimdocarmo/quackfs/issues/87#issuecomment-8114744660)) |
 
 ### Preparation ([#85](https://github.com/vinimdocarmo/quackfs/issues/85))
 
@@ -163,8 +163,8 @@ A triggered stop halts the rewrite at that slice, records the reason, leaves the
   | Full parity, write results | `write-and-checkpoint-20261226-193004/` | `288302b5a6289c5331f570c3d4fb5dce6ee93fe88dd270a216298c6f5ce63cad` |
   | Full parity, read results | `read-mount-20261226-192956/` | `ebd880676425dca13e473343232311757783ea2c8cb57ea0338bd5415822c446` |
 
-- **User decision:** Pending. The updated GitHub workflow has not run on the
-  local commits.
+- **User decision:** **go** by vinimdocarmo on **2026-12-27** —
+  [decision comment](https://github.com/vinimdocarmo/quackfs/issues/87#issuecomment-8114744660).
 
 Copy the template below for each gate run.
 
