@@ -38,7 +38,7 @@ A triggered stop halts the rewrite at that slice, records the reason, leaves the
 | Slice | Manifest | Gate evidence | User decision |
 | --- | --- | --- | --- |
 | `read-mount` ([#86](https://github.com/vinimdocarmo/quackfs/issues/86)) | `tests/parity/slices/read-mount.json` | **PASS** — `.parity-artifacts/read-mount-20261226-183820/`; CI: [Blood run 51990158017](https://github.com/vinimdocarmo/quackfs/actions/runs/51990158017) (success, commit `8a26277`); allowlist: 3 approved entries, no stale/unallowlisted diffs | **go** — vinimdocarmo, 2026-12-26 ([decision](https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568)) |
-| `write-and-checkpoint` ([#87](https://github.com/vinimdocarmo/quackfs/issues/87)) | `tests/parity/slices/write-and-checkpoint.json` (to be created in slice) | Not started; read gate is `go`, awaiting #87 write entry decisions (Go oracle/WAL protocol including #66, write saturation policy) | Read gate go recorded 2026-12-26; write gate pending |
+| `write-and-checkpoint` ([#87](https://github.com/vinimdocarmo/quackfs/issues/87)) | `tests/parity/slices/write-and-checkpoint.json` | **Local checks passed** — see the evidence record below | Maintainer decision pending |
 
 ### Preparation ([#85](https://github.com/vinimdocarmo/quackfs/issues/85))
 
@@ -95,6 +95,76 @@ A triggered stop halts the rewrite at that slice, records the reason, leaves the
 - **Evidence:** `.parity-artifacts/read-mount-20261226-183820/` (gitignored local artifact directory) containing `parity-summary.json` (SHA-256 `61e4b3cef1b31fdb785d5ac24ade203290dbe5e8b083f6c229c002f9f7f473ef`), `acceptance.json` (SHA-256 `63b102539b4ca8cde18a96a268f05688b65c1b7fcdb25bc8219127b5199cb185`), `observations-go.json`, `observations-blood.json`, `ci-run.json`, `gate2-check-blood.log`, `gate2-test-blood.log`, `gate2-test-blood-tsan.log`, `gate2-parity.log`, `blood-binary.sha256`, `slice-manifest.json`, per-mount logs, and `SHA256SUMS` covering all included logs/observations/CI metadata. CI run: https://github.com/vinimdocarmo/quackfs/actions/runs/51990158017.
 - **Acceptance walkthrough:** real DuckDB queries through the mount: `real.duckdb` pinned `rv1` → rows `1,100;2,200`; out-of-band Head switch without remount → `rv2` rows `1,100;2,200;3,300`, including through an already-open direct-I/O fd. `sparse.duckdb` pinned v1 = `V1HD` + 12 zero bytes + `V1TL` (20 bytes) and switches to v2 = `V2HD` + 12 zero bytes + `V2TL` + 2 zero bytes + `V2EX` (26 bytes). `unpinned.duckdb` = `AA` + `CCCCCC` + `BBBB` + 2 zero bytes + `DD` (16 bytes). `onebyte.duckdb` = `A\0B\0C` (5 bytes) with one-byte reads/windows. Sparse window, one-byte chunk, overlapping-layer, legacy-name, missing/invalid/WAL-name ENOENT, poll/ENOSYS, Head-pinned `EROFS`, setattr no-op, and unmount checks all matched Go exactly. Interrupt/lease-cleanup/withheld-reply/saturation walkthrough results are recorded under cancellation/interrupt acceptance above.
 - **User decision:** **go** by vinimdocarmo on **2026-12-26** — [decision comment](https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568). `write-and-checkpoint` (#87) requires its own entry decisions before implementation (write oracle/WAL protocol including #66, and write saturation policy).
+
+### `write-and-checkpoint` — local checks passed
+
+- **Verified code:** `5fecbcddb7f16b0f1dbe14e6a7038f079ce72731`. The same
+  run's parity harness, manifest and ledger are committed in `68f89c4`.
+- **Entry decision:** [#87 decision](https://github.com/vinimdocarmo/quackfs/issues/87#issuecomment-8100639210).
+  Write oracle `0d3875af14af9d274f106fdd95d4d27dbd61f09b`, including #66.
+  Read oracle remains `388430245322a23799eaab1acc2b7a6e2bd0e2f5`.
+  Both test schema files were checked byte for byte against their pinned Go
+  revisions. Blood applies no schema changes.
+- **Environment:** `quackfs-blood` Linux arm64 Dev Container, Blood 0.0.23,
+  Clang 16 with matching compiler-rt, FUSE, PostgreSQL and LocalStack. Ran on
+  2026-12-26 UTC.
+- **Checks:**
+  - `env -u TEST_FUSE_SKIP make test` passed, including
+    `TestStorageCheckpointOnDuckDBCheckpoint` and `TestFuseScenario`.
+  - `make check-blood` passed with zero lint findings; `make test-blood` passed 50/50.
+  - `TSAN_OPTIONS=halt_on_error=1 make test-blood-tsan` ran all 50 tests natively
+    and passed. Five repeats of
+    `blood test --release --tsan packages/snapshotcommit packages/storage packages/wal packages/fsx packages/wiring`
+    passed 20/20 each, with `BLOOD_JOBS=1`, `POSTGRES_DB=quackfs_test`
+    and `TSAN_OPTIONS=halt_on_error=1`.
+  - `make parity SLICE=write-and-checkpoint` and `make parity` both passed.
+    All eight write scenarios passed on both runs. The read rerun passed its
+    18 acceptance assertions with the three previously approved exceptions.
+- **Acceptance walkthrough:**
+  - Real DuckDB created, wrote, checkpointed and reopened `.duckdb`, `duckdb`
+    and `tmp` files. Go and Blood returned rows `1,100` and `2,200` with equal
+    mounted bytes, persisted chunk ranges and S3 object bytes. Each handoff
+    reopened the other mount's existing DuckDB bytes, added a row and
+    checkpointed. Both directions also removed a retained WAL File using
+    the previous mount's persisted generation without publishing again.
+  - PostgreSQL reply drops covered a landed Reservation and a landed Snapshot
+    Commit separately. A failed unlink retained the WAL File. Changed WAL bytes
+    prevented a same-process retry; restoring them let the retry confirm and
+    unlink. A separate commit rollback after upload proved that restart reused
+    the same Reservation and existing object. Native tests checked that earlier
+    Candidate confirmation survives a subsequent Snapshot Commit failure, and
+    that a later named Checkpoint can create its tag without reuploading.
+  - A mounted WAL write waited on the Go-compatible Head lock and returned
+    `EROFS` after the Head was set, leaving the WAL bytes unchanged. The native
+    cancellation test observed the Head lock still held during a canceled
+    mutation; the lock was released and the pool remained usable after rollback.
+  - With both admission slots occupied, a Database File write, WAL write,
+    create, fsync and WAL-unlink Checkpoint syscall returned `EAGAIN` without
+    PostgreSQL traffic or changes to Database File bytes, WAL bytes, metadata
+    or S3. After the stalls ended, retries succeeded and produced one
+    Snapshot Commit.
+- **Ledger:** All 124 distinct test names at the write pin are recorded in
+  `tests/parity/ledger.json`: 91 mapped, 32 out of scope, one retired Go cleanup
+  test. The 122 test names at the read pin remain covered.
+- **Implementation notes:** Blood 0.0.23 does not accept a block parameter on
+  `DatabaseWAL`. Wiring translates a typed Create or Write to the synchronous
+  `WithWritableWAL` block under the PostgreSQL lock. The FUSE mount negotiates
+  Go's 128 KiB write limit to preserve captured chunk boundaries. Coordinator
+  state is keyed by the immutable mount filename in the pinned schema.
+- **Allowlist:** zero write entries and zero write diffs. The read allowlist
+  remains scoped to `read-mount`.
+- **Evidence:** Relative to the worktree root. SHA-256 values below are for
+  each directory's `SHA256SUMS`.
+
+  | Run | Directory under `.parity-artifacts/` | SHA-256 |
+  | --- | --- | --- |
+  | Go, Blood, TSan and stress logs | `write-and-checkpoint-20261226-checks/` | `9a748200cf3a4af6f577326a85029869b6f7fd7f53eb6f27d77e7881a4a38505` |
+  | Write-only parity | `write-and-checkpoint-20261226-192933/` | `9d812b9f78638a17b0c10920c26c1eaecf9b98019ad4aeaa8dfbf3ffaab4a453` |
+  | Full parity, write results | `write-and-checkpoint-20261226-193004/` | `288302b5a6289c5331f570c3d4fb5dce6ee93fe88dd270a216298c6f5ce63cad` |
+  | Full parity, read results | `read-mount-20261226-192956/` | `ebd880676425dca13e473343232311757783ea2c8cb57ea0338bd5415822c446` |
+
+- **User decision:** Pending. The updated GitHub workflow has not run on the
+  local commits.
 
 Copy the template below for each gate run.
 
