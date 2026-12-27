@@ -82,12 +82,13 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             clang-16 lld-16 libclang-rt-16-dev
-          curl -fsSL -o /tmp/duckdb.zip \
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o /tmp/duckdb.zip \
             https://github.com/duckdb/duckdb/releases/download/v1.2.1/duckdb_cli-linux-amd64.zip
           sudo unzip -o /tmp/duckdb.zip -d /usr/local/bin
           tmp="$(mktemp -d)"
           chmod 700 "$tmp"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
           TMPDIR="$tmp" sh /tmp/blood-install.sh --version "${BLOOD_VERSION}" --root /opt/blood
           rm -rf "$tmp" /tmp/blood-install.sh
           echo "/opt/blood/bin" >> "$GITHUB_PATH"
