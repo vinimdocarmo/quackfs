@@ -363,48 +363,99 @@ def handoff(env, binaries, artifact, label, db, bucket):
     return {"before": before, "after": after, "rows": result["lines"], "mounted_read": visible}
 
 
+class PSQLSession:
+    def __init__(self, env, db):
+        child_env = {**os.environ, **env.pg_env(db)}
+        self.proc = subprocess.Popen(
+            ["psql", "-h", env.pg_host, "-p", env.pg_port, "-U", env.pg_user, "-d", db,
+             "-XqAt", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+            env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, bufsize=0,
+        )
+        self._buffer = bytearray()
+
+    def send(self, sql):
+        self.proc.stdin.write(sql.encode())
+        self.proc.stdin.flush()
+
+    def read_line(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline >= 0:
+                line = bytes(self._buffer[:newline])
+                del self._buffer[:newline + 1]
+                return line.decode()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("psql session timed out")
+            readable, _, _ = select.select([self.proc.stdout], [], [], remaining)
+            if not readable:
+                raise TimeoutError("psql session timed out")
+            chunk = os.read(self.proc.stdout.fileno(), 4096)
+            if not chunk:
+                error = self.proc.stderr.read().decode(errors="replace")
+                raise RuntimeError(f"psql session ended unexpectedly: {error}")
+            self._buffer.extend(chunk)
+
+    def query_one(self, sql, timeout=5.0):
+        self.send(sql.rstrip() + "\n")
+        return self.read_line(timeout).strip()
+
+    def expect(self, marker, timeout=5.0):
+        line = self.read_line(timeout)
+        assert line.strip() == marker, f"expected {marker!r}, got {line!r}"
+
+    def wait_for_waiters(self, count, event, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.05, deadline - time.monotonic())
+            sql = f"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event = '{event}';"
+            if int(self.query_one(sql, timeout=min(remaining, 2.0))) >= count:
+                return
+            time.sleep(0.03)
+        raise AssertionError(f"expected {count} PostgreSQL {event} waiters")
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                stream.close()
+            except (AttributeError, OSError):
+                pass
+
+
 @contextmanager
-def locked_sql(env, db, locks):
-    child_env = {**os.environ, **env.pg_env(db)}
-    with subprocess.Popen(
-        ["psql", "-h", env.pg_host, "-p", env.pg_port, "-U", env.pg_user, "-d", db,
-         "-XqAt", "-v", "ON_ERROR_STOP=1", "-f", "-"],
-        env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    ) as connection:
+def locked_transaction(session, locks):
+    session.send(f"BEGIN;\n{locks}\nSELECT 'ready';\n")
+    session.expect("ready")
+    try:
+        yield session
+    except Exception:
         try:
-            connection.stdin.write(f"BEGIN;\n{locks}\nSELECT 'ready';\n")
-            connection.stdin.flush()
-            deadline = time.monotonic() + 5
-            while select.select([connection.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                line = connection.stdout.readline()
-                if line.strip() == "ready":
-                    break
-                assert line and time.monotonic() < deadline, "lock transaction did not start"
-            else:
-                raise AssertionError("lock transaction did not start")
-            yield connection.stdin
-            connection.stdin.write("COMMIT;\n")
-            connection.stdin.close()
-            assert connection.wait(timeout=5) == 0
-        finally:
-            if connection.poll() is None:
-                connection.kill()
-                connection.wait(timeout=5)
-
-
-def wait_for_lock_waiters(env, db, count, event):
-    deadline = time.monotonic() + 5
-    sql = f"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event = '{event}'"
-    while time.monotonic() < deadline:
-        if int(query(env, db, sql)) >= count:
-            return
-        time.sleep(0.03)
-    raise AssertionError(f"expected {count} PostgreSQL {event} waiters")
+            session.send("ROLLBACK;\nSELECT 'rolled-back';\n")
+            session.expect("rolled-back")
+        except Exception:
+            pass
+        raise
+    else:
+        session.send("COMMIT;\nSELECT 'committed';\n")
+        session.expect("committed")
 
 
 def mutation_saturation(env, binary, artifact, label, db, bucket):
     protocol = proxy.PGProxy(env.pg_host, int(env.pg_port), b"")
     port = protocol.start()
+    session = PSQLSession(env, db)
     try:
         with mounted(env, binary, artifact, label, db, bucket, extra_env={
             "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": port,
@@ -418,27 +469,30 @@ def mutation_saturation(env, binary, artifact, label, db, bucket):
             before = canonical_state(env, db, bucket, raw=True)
             with (mnt / "slow-a.duckdb").open("rb", buffering=0) as slow_a, \
                  (mnt / "slow-b.duckdb").open("rb", buffering=0) as slow_b, \
-                 (mnt / TEST_FILE).open("rb+", buffering=0) as target, \
-                 (mnt / WAL_FILE).open("rb+", buffering=0) as wal, \
                  ThreadPoolExecutor(max_workers=2) as workers:
-                with locked_sql(env, db, "LOCK TABLE chunks IN ACCESS EXCLUSIVE MODE;"):
+                with locked_transaction(session, "LOCK TABLE chunks IN ACCESS EXCLUSIVE MODE;") as holder:
                     blocked = [workers.submit(os.pread, file.fileno(), 4, 0) for file in (slow_a, slow_b)]
-                    wait_for_lock_waiters(env, db, 2, "relation")
+                    holder.wait_for_waiters(2, "relation")
                     traffic_before = protocol.frontend_bytes
-                    rejected = {
-                        "database_write": outcome(lambda: os.pwrite(target.fileno(), b"D", 0)),
-                        "wal_write": outcome(lambda: os.pwrite(wal.fileno(), b"X", 0)),
-                        "wal_create": outcome(lambda: (mnt / "new.duckdb.wal").touch(exist_ok=False)),
-                        "wal_fsync": outcome(lambda: os.fsync(wal.fileno())),
-                        "checkpoint": outcome((mnt / WAL_FILE).unlink),
-                    }
-                    assert all(code == errno.EAGAIN for code in rejected.values()), rejected
-                    assert protocol.frontend_bytes == traffic_before, "rejected request reached PostgreSQL"
-                    assert (mount.wal_dir / WAL_FILE).read_bytes() == b"WAL!\0?"
-                    assert not (mount.wal_dir / "new.duckdb.wal").exists()
+                    with (mnt / TEST_FILE).open("rb+", buffering=0) as target, \
+                         (mnt / WAL_FILE).open("rb+", buffering=0) as wal:
+                        rejected = {
+                            "database_write": outcome(lambda: os.pwrite(target.fileno(), b"D", 0)),
+                            "wal_write": outcome(lambda: os.pwrite(wal.fileno(), b"X", 0)),
+                            "wal_create": outcome(lambda: (mnt / "new.duckdb.wal").touch(exist_ok=False)),
+                            "wal_fsync": outcome(lambda: os.fsync(wal.fileno())),
+                            "checkpoint": outcome((mnt / WAL_FILE).unlink),
+                        }
+                        assert all(code == errno.EAGAIN for code in rejected.values()), rejected
+                        assert protocol.frontend_bytes == traffic_before, "rejected request reached PostgreSQL"
+                        assert (mount.wal_dir / WAL_FILE).read_bytes() == b"WAL!\0?"
+                        assert not (mount.wal_dir / "new.duckdb.wal").exists()
                 assert [result.result(timeout=5) for result in blocked] == [b"\0\0AC", b"\0\0AC"]
+            with (mnt / TEST_FILE).open("rb", buffering=0) as target:
                 assert os.pread(target.fileno(), 4, 0) == b"\0\0AC"
-                assert canonical_state(env, db, bucket, raw=True) == before
+            assert canonical_state(env, db, bucket, raw=True) == before
+            with (mnt / TEST_FILE).open("rb+", buffering=0) as target, \
+                 (mnt / WAL_FILE).open("rb+", buffering=0) as wal:
                 assert os.pwrite(target.fileno(), b"D", 0) == 1
                 assert os.pwrite(wal.fileno(), b"X", 0) == 1
                 (mnt / "new.duckdb.wal").touch(exist_ok=False)
@@ -449,6 +503,7 @@ def mutation_saturation(env, binary, artifact, label, db, bucket):
             after = canonical_state(env, db, bucket, raw=True)
             assert len(after["layers"]) == len(before["layers"]) + 1 and not after["generations"], after
     finally:
+        session.close()
         protocol.stop()
     return {"rejected": rejected, "no_backend_traffic": True, "before": before, "after": after}
 
@@ -458,33 +513,38 @@ def head_wal_serialization(env, binary, artifact, label, db, bucket):
         mnt = mount.mountpoint
         make_raw_candidate(mount)
         (mnt / WAL_FILE).unlink()
-        with (mnt / WAL_FILE).open("xb+", buffering=0) as wal, ThreadPoolExecutor(max_workers=1) as workers:
-            assert wal.write(b"before") == 6
-            # Same transaction lock order as Go SetHead: WAL-name, then Database File ID.
-            with locked_sql(env, db, f"""
-                DO $$ BEGIN
-                    PERFORM pg_advisory_xact_lock({0x57414c}, hashtext('{TEST_FILE}'));
-                    PERFORM pg_advisory_xact_lock(id) FROM database_files WHERE name = '{TEST_FILE}';
-                END $$;
-            """) as holder:
-                pending = workers.submit(outcome, lambda: os.pwrite(wal.fileno(), b"after!", 0))
-                wait_for_lock_waiters(env, db, 1, "advisory")
+        session = PSQLSession(env, db)
+        try:
+            with (mnt / WAL_FILE).open("xb+", buffering=0) as wal, ThreadPoolExecutor(max_workers=1) as workers:
+                assert wal.write(b"before") == 6
+                # Same transaction lock order as Go SetHead: WAL-name, then Database File ID.
+                with locked_transaction(session, f"""
+                    DO $$ BEGIN
+                        PERFORM pg_advisory_xact_lock({0x57414c}, hashtext('{TEST_FILE}'));
+                        PERFORM pg_advisory_xact_lock(id) FROM database_files WHERE name = '{TEST_FILE}';
+                    END $$;
+                """) as holder:
+                    pending = workers.submit(outcome, lambda: os.pwrite(wal.fileno(), b"after!", 0))
+                    holder.wait_for_waiters(1, "advisory")
+                    assert (mount.wal_dir / WAL_FILE).read_bytes() == b"before"
+                    holder.send("""INSERT INTO heads(database_file_id, version_tag_id)
+                                   SELECT database_file_id, version_tag_id
+                                   FROM layer_references JOIN snapshot_layers
+                                   ON id = snapshot_layer_id;\n""")
+                assert pending.result(timeout=5) == errno.EROFS
                 assert (mount.wal_dir / WAL_FILE).read_bytes() == b"before"
-                holder.write("""INSERT INTO heads(database_file_id, version_tag_id)
-                                SELECT database_file_id, version_tag_id
-                                FROM layer_references JOIN snapshot_layers
-                                ON id = snapshot_layer_id;\n""")
-            assert pending.result(timeout=5) == errno.EROFS
-            assert (mount.wal_dir / WAL_FILE).read_bytes() == b"before"
-            assert WAL_FILE not in os.listdir(mnt)
-            assert outcome(lambda: os.pread(wal.fileno(), 6, 0)) == errno.ENOENT
-            assert outcome(lambda: os.ftruncate(wal.fileno(), 1)) == errno.EROFS
-            parity.psql(env, db, sql="DELETE FROM heads")
-            assert os.pwrite(wal.fileno(), b"after!", 0) == 6
-            assert (mount.wal_dir / WAL_FILE).read_bytes() == b"after!"
-        (mnt / WAL_FILE).unlink()
-        state = canonical_state(env, db, bucket)
-        expected_raw_state(state)
+                assert WAL_FILE not in os.listdir(mnt)
+                assert outcome(lambda: os.pread(wal.fileno(), 6, 0)) == errno.ENOENT
+                assert outcome(lambda: os.ftruncate(wal.fileno(), 1)) == errno.EROFS
+                session.send("DELETE FROM heads;\nSELECT 'heads-cleared';\n")
+                session.expect("heads-cleared")
+                assert os.pwrite(wal.fileno(), b"after!", 0) == 6
+                assert (mount.wal_dir / WAL_FILE).read_bytes() == b"after!"
+            (mnt / WAL_FILE).unlink()
+            state = canonical_state(env, db, bucket)
+            expected_raw_state(state)
+        finally:
+            session.close()
     return {"waited_for_head": True, "pinned_write": errno.EROFS, "retry_bytes": "after!", "committed": state}
 
 
