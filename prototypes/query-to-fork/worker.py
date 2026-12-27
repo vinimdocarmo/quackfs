@@ -1,6 +1,5 @@
 import http.client
 import json
-import re
 import socket
 import sys
 import uuid
@@ -87,6 +86,8 @@ class Database:
         columns = [column[0] for column in result.description]
         rows = []
         size = len(json.dumps(columns))
+        if size > 65536:
+            return dict(message="Statement succeeded. Column names exceed the preview limit.")
         batch = result.fetchmany(101)
         for row in batch[:100]:
             cells = [str(value) if value is not None else None for value in row]
@@ -102,7 +103,7 @@ class Database:
             return dict(message="No new version")
 
         if self.pending is None:
-            self.pending = Publication(str(uuid.uuid4()),
+            self.pending = Publication("publish-" + str(uuid.uuid4()),
                                        {entry["tag"] for entry in self.history()}, self.has_wal())
         pending = self.pending
         try:
@@ -114,7 +115,11 @@ class Database:
 
             if pending.phase == "wal":
                 new_tags = [entry["tag"] for entry in history if entry["tag"] not in pending.before]
-                if self.has_wal() or len(new_tags) > 1 or (new_tags and not pending.had_wal):
+                if self.has_wal():
+                    pending.phase = "duckdb"
+                    return dict(message="Version not confirmed")
+                if new_tags and (not pending.had_wal or len(new_tags) != 1
+                                 or new_tags[0].startswith("publish-")):
                     return dict(message="Version not confirmed")
                 if new_tags:
                     return self.confirm(new_tags[0], "WAL Checkpoint")
@@ -122,9 +127,13 @@ class Database:
 
             if any(entry["tag"] == pending.tag for entry in history):
                 return self.confirm(pending.tag, "Named Checkpoint")
-            history = mount("checkpoint", self.name, tag=pending.tag, dropReply=drop_reply)
-            if any(entry["tag"] == pending.tag for entry in history):
+            receipt = mount("checkpoint", self.name, tag=pending.tag, dropReply=drop_reply)
+            if receipt["tag"] == pending.tag:
                 return self.confirm(pending.tag, "Named Checkpoint")
+            if not receipt["tag"] and {entry["tag"] for entry in history} == pending.before:
+                self.dirty = False
+                self.pending = None
+                return dict(message="No new version")
         except (RuntimeError, OSError, http.client.HTTPException, duckdb.Error) as err:
             print(f"Publication {pending.tag} for {self.name} not confirmed: {err}", file=sys.stderr)
         return dict(message="Version not confirmed")
@@ -142,6 +151,7 @@ def open_database(name, source=None):
 
 
 databases = {}
+publication_receipts = {}
 revisions = count()
 for name in ("sales.duckdb", "bulk.duckdb"):
     database = open_database(name)
@@ -156,7 +166,7 @@ for name in ("sales.duckdb", "bulk.duckdb"):
     databases[name] = database
 
 
-def snapshot(**extra):
+def workspace_state(**extra):
     return dict(revision=next(revisions), databases=[db.view() for db in databases.values()], **extra)
 
 
@@ -187,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/app.js":
             return self.send((ASSETS / "app.js").read_bytes(), "text/javascript; charset=utf-8")
         if path == "/state":
-            return self.send_json(snapshot())
+            return self.send_json(workspace_state())
         return self.send_error(404)
 
     def do_POST(self):
@@ -202,20 +212,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/query":
                 result = database.query(request["sql"])
             elif self.path == "/publish":
-                result = database.publish(request.get("dropReply", False))
+                receipt_key = (database.name, uuid.UUID(request["id"]))
+                result = publication_receipts.get(receipt_key)
+                if result is None:
+                    result = database.publish(request.get("dropReply", False))
+                    if not database.pending:
+                        publication_receipts[receipt_key] = result
             elif self.path == "/fork":
                 target = request["target"]
-                if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.duckdb", target):
-                    raise ValueError("Use a new name ending in .duckdb with letters, numbers, hyphens, or underscores.")
                 tag = request["tag"]
-                if not any(entry["tag"] == tag for entry in database.history()):
-                    raise ValueError("Select a confirmed Version Tag.")
                 mount("fork", database.name, tag=tag, target=target)
                 databases[target] = open_database(target, dict(file=database.name, tag=tag))
                 result = dict(target=target)
             else:
                 return self.send_error(404)
-            return self.send_json(snapshot(result=result))
+            return self.send_json(workspace_state(result=result))
         except (duckdb.Error, ValueError, KeyError, RuntimeError, OSError, http.client.HTTPException) as err:
             return self.send_json(dict(error=str(err)), 400)
 

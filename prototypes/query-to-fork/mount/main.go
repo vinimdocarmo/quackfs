@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"bazil.org/fuse"
@@ -55,7 +56,11 @@ func hasTag(history []version, tag string) bool {
 	return false
 }
 
-func mountOperations(manager *storage.Manager) http.Handler {
+type checkpointReceipt struct {
+	Tag string `json:"tag"`
+}
+
+func mountOperations(manager *storage.Manager, walManager *wal.WALManager) http.Handler {
 	mux := http.NewServeMux()
 	operation := func(path string, call func(context.Context, request) (any, error)) {
 		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +76,7 @@ func mountOperations(manager *storage.Manager) http.Handler {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
-			if path == "/checkpoint" && req.DropReply {
+			if receipt, ok := result.(checkpointReceipt); ok && receipt.Tag != "" && req.DropReply {
 				conn, _, err := http.NewResponseController(w).Hijack()
 				if err == nil {
 					conn.Close()
@@ -86,30 +91,38 @@ func mountOperations(manager *storage.Manager) http.Handler {
 		return versions(ctx, manager, req.File)
 	})
 	operation("/fork", func(ctx context.Context, req request) (any, error) {
-		if req.Tag == "" {
-			return nil, errors.New("Fork requires a confirmed Version Tag")
-		}
 		return true, manager.Clone(ctx, req.File, req.Target, req.Tag)
 	})
 	operation("/checkpoint", func(ctx context.Context, req request) (any, error) {
-		if _, err := uuid.Parse(req.Tag); err != nil {
-			return nil, errors.New("Checkpoint requires a request UUID")
+		id, named := strings.CutPrefix(req.Tag, "publish-")
+		if _, err := uuid.Parse(id); !named || err != nil {
+			return nil, errors.New("Named Checkpoint requires a publish- prefixed request UUID")
 		}
 		history, err := versions(ctx, manager, req.File)
 		if err != nil {
 			return nil, err
 		}
 		if !hasTag(history, req.Tag) {
+			hasWAL, err := walManager.Exists(req.File + ".wal")
+			if err != nil {
+				return nil, err
+			}
+			if hasWAL {
+				return nil, errors.New("Named Checkpoint requires a Database File without a WAL File")
+			}
 			checkpointErr := manager.Checkpoint(ctx, req.File, req.Tag)
 			history, err = versions(ctx, manager, req.File)
 			if err != nil {
 				return nil, err
 			}
 			if !hasTag(history, req.Tag) {
-				return nil, fmt.Errorf("Version not confirmed: %v", checkpointErr)
+				if checkpointErr != nil {
+					return nil, fmt.Errorf("Version not confirmed: %w", checkpointErr)
+				}
+				return checkpointReceipt{}, nil
 			}
 		}
-		return history, nil
+		return checkpointReceipt{Tag: req.Tag}, nil
 	})
 	return mux
 }
@@ -135,10 +148,10 @@ func main() {
 	if err != nil {
 		log.Fatal("Listen for mount operations", "error", err)
 	}
-	server := http.Server{Handler: mountOperations(manager), ReadHeaderTimeout: 5 * time.Second}
+	walManager := wal.NewWALManager(filepath.Join(root, "wal"), manager, log)
+	server := http.Server{Handler: mountOperations(manager, walManager), ReadHeaderTimeout: 5 * time.Second}
 	defer server.Close()
 	go server.Serve(listener)
-	walManager := wal.NewWALManager(filepath.Join(root, "wal"), manager, log)
 	if err := fs.Serve(conn, fsx.NewFS(manager, walManager, log)); err != nil {
 		log.Fatal("Serve FUSE", "error", err)
 	}

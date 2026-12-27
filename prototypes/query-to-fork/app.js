@@ -100,7 +100,8 @@ function render() {
   byId("run").disabled = !!request || database.pending;
   byId("run").textContent = `Run SQL on ${target}`;
   byId("publish").disabled = !!request;
-  byId("publish").textContent = database.pending ? "Retry Publish version" : "Publish version";
+  const retrying = database.pending || (state.publicationId && !publishing);
+  byId("publish").textContent = retrying ? "Retry Publish version" : "Publish version";
   byId("sql-status").textContent = publishing ? "Publishing…" :
     state.message || (database.pending ? "Version not confirmed" :
       database.dirty ? "Changes committed to the working database." : "");
@@ -108,7 +109,7 @@ function render() {
   const workingVersion = byId("working-version");
   workingVersion.replaceChildren();
   if (latest) workingVersion.append("Latest confirmed version ", text("code", latest.tag));
-  if (database.dirty) workingVersion.append(". Working changes still need publication confirmation.");
+  if (database.dirty && !database.pending) workingVersion.append(". Working changes still need publication confirmation.");
   const historyFile = byId("history-file");
   historyFile.replaceChildren(text("strong", target));
   if (publishing) historyFile.append(" · Publishing…");
@@ -165,6 +166,9 @@ async function operate(action, args) {
     const result = await request(`/${action}`, { file, ...args });
     state.message = result.message;
     if (action === "query") state.result = result;
+    if (action === "publish" && result.message !== "Version not confirmed") {
+      state.publicationId = null;
+    }
     if (result.method) state.message += ` · ${result.method}`;
   } catch (error) {
     state.message = action === "publish" ? "Version not confirmed" : error.message;
@@ -183,10 +187,12 @@ byId("database").onchange = (event) => {
 sql.oninput = () => { editor(target).draft = sql.value; };
 byId("run").onclick = () => operate("query", { sql: sql.value });
 byId("publish").onclick = () => {
+  const state = editor(target);
+  state.publicationId ??= crypto.randomUUID();
   const drop = byId("drop-reply");
   const dropReply = !byId("drop-option").hidden && drop.checked;
   drop.checked = false;
-  return operate("publish", { dropReply });
+  return operate("publish", { id: state.publicationId, dropReply });
 };
 byId("sample").onclick = () => {
   const sample = target === "bulk.duckdb"
@@ -219,7 +225,7 @@ byId("fork-form").onsubmit = async (event) => {
   cancel.disabled = true;
   byId("fork-error").textContent = "Creating fork…";
   try {
-    const result = await request("/fork", { ...forkSource, target: byId("fork-name").value.trim() });
+    const result = await request("/fork", { ...forkSource, target: byId("fork-name").value });
     target = result.target;
     showingHistory = false;
     dialog.close();
