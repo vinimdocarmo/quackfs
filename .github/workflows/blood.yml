@@ -157,3 +157,4 @@ jobs:
         with:
           name: parity-artifacts
           path: .parity-artifacts
+          include-hidden-files: true

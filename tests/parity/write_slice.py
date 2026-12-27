@@ -461,6 +461,7 @@ def mutation_saturation(env, binary, artifact, label, db, bucket):
     protocol = proxy.PGProxy(env.pg_host, int(env.pg_port), b"")
     port = protocol.start()
     session = PSQLSession(env, db)
+    observer = PSQLSession(env, db)
     try:
         with mounted(env, binary, artifact, label, db, bucket, extra_env={
             "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": port,
@@ -474,26 +475,25 @@ def mutation_saturation(env, binary, artifact, label, db, bucket):
             before = canonical_state(env, db, bucket, raw=True)
             with (mnt / "slow-a.duckdb").open("rb", buffering=0) as slow_a, \
                  (mnt / "slow-b.duckdb").open("rb", buffering=0) as slow_b, \
+                 (mnt / TEST_FILE).open("rb+", buffering=0) as target, \
+                 (mnt / WAL_FILE).open("rb+", buffering=0) as wal, \
                  ThreadPoolExecutor(max_workers=2) as workers:
-                with locked_transaction(session, "LOCK TABLE chunks IN ACCESS EXCLUSIVE MODE;") as holder:
+                with locked_transaction(session, "LOCK TABLE chunks IN ACCESS EXCLUSIVE MODE;"):
                     blocked = [workers.submit(os.pread, file.fileno(), 4, 0) for file in (slow_a, slow_b)]
-                    holder.wait_for_waiters(2, "relation")
+                    observer.wait_for_waiters(2, "relation")
                     traffic_before = protocol.frontend_bytes
-                    with (mnt / TEST_FILE).open("rb+", buffering=0) as target, \
-                         (mnt / WAL_FILE).open("rb+", buffering=0) as wal:
-                        rejected = {
-                            "database_write": outcome(lambda: os.pwrite(target.fileno(), b"D", 0)),
-                            "wal_write": outcome(lambda: os.pwrite(wal.fileno(), b"X", 0)),
-                            "wal_create": outcome(lambda: (mnt / "new.duckdb.wal").touch(exist_ok=False)),
-                            "wal_fsync": outcome(lambda: os.fsync(wal.fileno())),
-                            "checkpoint": outcome((mnt / WAL_FILE).unlink),
-                        }
-                        assert all(code == errno.EAGAIN for code in rejected.values()), rejected
-                        assert protocol.frontend_bytes == traffic_before, "rejected request reached PostgreSQL"
-                        assert (mount.wal_dir / WAL_FILE).read_bytes() == b"WAL!\0?"
-                        assert not (mount.wal_dir / "new.duckdb.wal").exists()
+                    rejected = {
+                        "database_write": outcome(lambda: os.pwrite(target.fileno(), b"D", 0)),
+                        "wal_write": outcome(lambda: os.pwrite(wal.fileno(), b"X", 0)),
+                        "wal_create": outcome(lambda: (mnt / "new.duckdb.wal").touch(exist_ok=False)),
+                        "wal_fsync": outcome(lambda: os.fsync(wal.fileno())),
+                        "checkpoint": outcome((mnt / WAL_FILE).unlink),
+                    }
+                    assert all(code == errno.EAGAIN for code in rejected.values()), rejected
+                    assert protocol.frontend_bytes == traffic_before, "rejected request reached PostgreSQL"
+                    assert (mount.wal_dir / WAL_FILE).read_bytes() == b"WAL!\0?"
+                    assert not (mount.wal_dir / "new.duckdb.wal").exists()
                 assert [result.result(timeout=5) for result in blocked] == [b"\0\0AC", b"\0\0AC"]
-            with (mnt / TEST_FILE).open("rb", buffering=0) as target:
                 assert os.pread(target.fileno(), 4, 0) == b"\0\0AC"
             assert canonical_state(env, db, bucket, raw=True) == before
             with (mnt / TEST_FILE).open("rb+", buffering=0) as target, \
@@ -509,6 +509,7 @@ def mutation_saturation(env, binary, artifact, label, db, bucket):
             assert len(after["layers"]) == len(before["layers"]) + 1 and not after["generations"], after
     finally:
         session.close()
+        observer.close()
         protocol.stop()
     return {"rejected": rejected, "no_backend_traffic": True, "before": before, "after": after}
 
@@ -519,6 +520,7 @@ def head_wal_serialization(env, binary, artifact, label, db, bucket):
         make_raw_candidate(mount)
         (mnt / WAL_FILE).unlink()
         session = PSQLSession(env, db)
+        observer = PSQLSession(env, db)
         try:
             with (mnt / WAL_FILE).open("xb+", buffering=0) as wal, ThreadPoolExecutor(max_workers=1) as workers:
                 assert wal.write(b"before") == 6
@@ -528,11 +530,11 @@ def head_wal_serialization(env, binary, artifact, label, db, bucket):
                         PERFORM pg_advisory_xact_lock({0x57414c}, hashtext('{TEST_FILE}'));
                         PERFORM pg_advisory_xact_lock(id) FROM database_files WHERE name = '{TEST_FILE}';
                     END $$;
-                """) as holder:
+                """):
                     pending = workers.submit(outcome, lambda: os.pwrite(wal.fileno(), b"after!", 0))
-                    holder.wait_for_waiters(1, "advisory")
+                    observer.wait_for_waiters(1, "advisory")
                     assert (mount.wal_dir / WAL_FILE).read_bytes() == b"before"
-                    holder.send("""INSERT INTO heads(database_file_id, version_tag_id)
+                    session.send("""INSERT INTO heads(database_file_id, version_tag_id)
                                    SELECT database_file_id, version_tag_id
                                    FROM layer_references JOIN snapshot_layers
                                    ON id = snapshot_layer_id;\n""")
@@ -550,6 +552,7 @@ def head_wal_serialization(env, binary, artifact, label, db, bucket):
             expected_raw_state(state)
         finally:
             session.close()
+            observer.close()
     return {"waited_for_head": True, "pinned_write": errno.EROFS, "retry_bytes": "after!", "committed": state}
 
 
@@ -575,6 +578,8 @@ def run(env, binaries, manifest, artifact, keep_state):
                     (artifact / f"{name}-{impl}.json").write_text(json.dumps(observed[impl], indent=2) + "\n")
                     print(f"parity scenario={name} impl={impl} done", flush=True)
                 diffs = parity.diff_json(observed["go"], observed["blood"], name) if "go" in observed else []
+                if diffs:
+                    print(f"parity scenario={name} diffs={json.dumps(diffs[:8])}", flush=True)
                 results[name] = {"passed": not diffs, "diffs": diffs}
         except Exception as error:
             results[name] = {"passed": False, "error": str(error), "traceback": traceback.format_exc()}
