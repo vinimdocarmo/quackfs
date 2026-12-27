@@ -128,7 +128,8 @@ test "bfuser Connection rolls back only the failed lookup or create reply" {
             let frame = proof_frame(35, 6, 1, create.view_of())
             let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
             assert session.dispatch(move request, 0) == .Dispatched
-            assert session.poll_interrupts(bfuser.session.INTERRUPT_AGAIN_FIRST_NS) == 1
+            // Session dispatch hands off the held interrupt when the callback returns.
+            assert interrupted(state, 6)
             handle_job(state, queue.recv()?)
             let memory = bfuser.session.MemoryConnection.new()
             defer memory.release()
