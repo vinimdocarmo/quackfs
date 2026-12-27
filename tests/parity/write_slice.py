@@ -414,7 +414,12 @@ class PSQLSession:
             if int(self.query_one(sql, timeout=min(remaining, 2.0))) >= count:
                 return
             time.sleep(0.03)
-        raise AssertionError(f"expected {count} PostgreSQL {event} waiters")
+        observed = self.query_one(
+            "SELECT coalesce(string_agg(pid::text || ':' || state || ':' || coalesce(wait_event_type,'') || '/' || coalesce(wait_event,''), ', '), '')"
+            " FROM pg_stat_activity WHERE datname=current_database() AND pid <> pg_backend_pid();",
+            timeout=2.0,
+        )
+        raise AssertionError(f"expected {count} PostgreSQL {event} waiters; observed {observed}")
 
     def close(self):
         if self.proc.poll() is None:
@@ -573,6 +578,7 @@ def run(env, binaries, manifest, artifact, keep_state):
                 results[name] = {"passed": not diffs, "diffs": diffs}
         except Exception as error:
             results[name] = {"passed": False, "error": str(error), "traceback": traceback.format_exc()}
+            print(f"parity scenario={name} error={error}\n{results[name]['traceback']}", flush=True)
     for scenario in manifest["handoff_scenarios"]:
         name = scenario["id"]
         print(f"parity handoff={name} start", flush=True)
@@ -584,6 +590,7 @@ def run(env, binaries, manifest, artifact, keep_state):
                 print(f"parity handoff={name} done", flush=True)
         except Exception as error:
             results[name] = {"passed": False, "error": str(error), "traceback": traceback.format_exc()}
+            print(f"parity handoff={name} error={error}\n{results[name]['traceback']}", flush=True)
     summary = {"slice": manifest["id"], "allowlist_entries": len(parity.load_allowlist(manifest)), "scenarios": results,
                "passed": all(result["passed"] for result in results.values())}
     path = artifact / "parity-summary.json"

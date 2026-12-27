@@ -150,3 +150,10 @@ jobs:
         env:
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
           PYTHONUNBUFFERED: "1"
+
+      - name: Upload parity artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-artifacts
+          path: .parity-artifacts
