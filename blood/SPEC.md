@@ -5,6 +5,11 @@ was revised to the two-slice mount scope in [#85](https://github.com/vinimdocarm
 **Map:** [Rewrite QuackFS in Blood](https://github.com/vinimdocarmo/quackfs/issues/67).
 **Branch:** this spec lives on the `blood` branch only. `main` stays the Go implementation.
 
+The original FUSE integration described below used libfuse3. The Blood
+executable now uses bfuser v0.0.2 with Blood 0.0.25; see
+[the integration proof](../docs/bfuser-integration-spike.md). The mount slices
+and their acceptance criteria still apply.
+
 ## Verdict
 
 The maintainer approved `read-mount` and recorded the entry decisions for

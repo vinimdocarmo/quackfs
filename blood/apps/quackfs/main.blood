@@ -1,4 +1,4 @@
-/// QuackFS mount executable: Go-compatible flags/banner/lifecycle over wiring + fuse3.
+/// QuackFS mount executable: Go-compatible flags/banner/lifecycle over wiring and bfuser.
 namespace quackfs;
 
 const BANNER: str = "\n  __\n>(o )___\n (  ._> /\n  '---'\nDifferential Storage System for DuckDB\n\t\n";
@@ -127,8 +127,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let slots: u64 = env_u64("QUACKFS_SLOTS", 16u64)
     let workers: u64 = env_u64("QUACKFS_WORKERS", 16u64)
     let readers: u64 = env_u64("QUACKFS_READERS", 2u64)
-    let capacity: i64 = if slots > 64u64 { 64i64 } else { slots.to_i64() }
-    let readers_i: i64 = if readers > 8u64 { 8i64 } else { readers.to_i64() }
+    let capacity = std.num.min(slots, 64u64)
+    let reader_count = std.num.min(readers, 8u64)
 
     provide { std.mem.Arena } {
         provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -149,26 +149,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 wiring.DatabaseWALLive(mgr), wiring.WalLive(wal_path),
             } {
                 let fs: fsx.Fs = fsx.Fs.new()
-                provide { fuse3.Shim, quackfs.BackendLive(move fs) } {
-                    let cm: std.ffi.CStr = match try std.ffi.CStr.from_str(mountpoint) {
-                        Result.Ok(c) => move c,
-                        Result.Err(_) => return log_fatal("Failed to mount FUSE: invalid mountpoint"),
-                    }
+                provide {
+                    quackfs.BackendLive(move fs), quackfs.bfmount.Signals, std.os.Libc,
+                    bfuser.linux.NativeMountSyscalls, bfuser.linux.NativeWritevSys,
+                    bfuser.linux.NativeProcessIdentity, bfuser.mount_helper.Native,
+                    bfuser.linux.MountSyscalls.Native, bfuser.linux.Kernel.Libc,
+                    bfuser.linux.MountHelperHost.Live, bfuser.linux.ProcessIdentity.Native,
+                } {
                     std.sys.Stdio.eprintln("INFO FUSE filesystem mounted mountpoint=$mountpoint")
                     std.sys.Stdio.eprintln("INFO Storing WAL File in path=$wal_path")
-                    let rc: i32 = if std.sys.Env.var("QUACKFS_FUSE_BACKEND") == .Some("bfuser") {
-                        provide {
-                            quackfs.bfmount.Signals, std.os.Libc, bfuser.linux.NativeMountSyscalls,
-                            bfuser.linux.NativeWritevSys, bfuser.linux.NativeProcessIdentity,
-                            bfuser.mount_helper.Native, bfuser.linux.MountSyscalls.Native,
-                            bfuser.linux.Kernel.Libc, bfuser.linux.MountHelperHost.Live,
-                            bfuser.linux.ProcessIdentity.Native,
-                        } {
-                            quackfs.bfmount.serve(mountpoint, capacity.to_u64(), readers_i.to_u64(), workers)
-                        }
-                    } else {
-                        fuse3.serve(cm, capacity, readers_i, workers, c"")
-                    }
+                    let rc = quackfs.bfmount.serve(mountpoint, capacity, reader_count, workers)
                     if rc != 0i32 {
                         return log_fatal("Failed to serve FUSE FS")
                     }

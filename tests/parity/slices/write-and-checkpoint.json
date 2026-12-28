@@ -4,7 +4,7 @@
   "oracle": "write-and-checkpoint",
   "schema": "schema-write-and-checkpoint.sql",
   "entry_decision": "https://github.com/vinimdocarmo/quackfs/issues/87#issuecomment-8100639210",
-  "required_blood_tests": ["qpg", "metadata", "snapshotcommit", "storage", "wal", "fsx", "fuse3", "wiring"],
+  "required_blood_tests": ["qpg", "metadata", "snapshotcommit", "storage", "wal", "fsx", "quackfs", "wiring"],
   "scenarios": [
     {"id": "write-core", "type": "equivalence"},
     {"id": "duckdb-checkpoint", "type": "equivalence"},

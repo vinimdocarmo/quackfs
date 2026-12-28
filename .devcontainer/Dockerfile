@@ -58,8 +58,8 @@ RUN apt-get update \
     && apt-get -y install build-essential cmake cppcheck valgrind clang lldb llvm gdb wget \
     # Install tools and shells not in common script
     && apt-get install -yq vim vim-doc xtail software-properties-common libsecret-1-dev \
-    # Install libs which is need for this project
-    && apt-get install -y fuse3 libfuse3-dev pkg-config python3-pip \
+    # Install fusermount3 for unprivileged mount and unmount.
+    && apt-get install -y fuse3 python3-pip \
     # Clean up
     && apt-get autoremove -y && apt-get clean -y
 

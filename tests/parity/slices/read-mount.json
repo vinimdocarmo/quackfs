@@ -12,7 +12,6 @@
     "storage",
     "fsx",
     "wiring",
-    "fuse3",
     "quackfs"
   ],
   "scenarios": [

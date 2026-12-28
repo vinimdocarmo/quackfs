@@ -8,7 +8,6 @@ Package {
         Dep { name: "model" }
         Dep { name: "fsx", caps: [.Clock] }
         Dep { name: "wiring", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "fuse3", allow_ffi: true }
         Dep {
             name: "bfuser"
             source: .Git {

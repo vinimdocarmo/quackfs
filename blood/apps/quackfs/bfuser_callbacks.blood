@@ -74,7 +74,7 @@ pub layer FilesystemLive(
         if ino == ROOT {
             by_inode(state, queue, req, ino, Work.Getattr(move reply))
         } else {
-            by_inode(state, queue, req, ino, Work.Setattr(move reply, changes.size))
+            by_inode(state, queue, req, ino, Work.Setattr(move reply, changes.size.is_some()))
         }
     }
 
@@ -146,7 +146,7 @@ pub layer FilesystemLive(
     }
 
     fn create(req: bfuser.filesystem.RequestContext, creation: bfuser.filesystem.Creation, name: [u8], _flags: bfuser.flags.OpenFlags, _kill_suid_gid: bool, move reply: bfuser.session.Reply<bfuser.filesystem.CreateReply>) {
-        by_name(state, queue, req, creation.parent, name, Work.Create(move reply, creation.mode.bits.to_u64()))
+        by_name(state, queue, req, creation.parent, name, Work.Create(move reply))
     }
 
     fn unlink(req: bfuser.filesystem.RequestContext, parent: bfuser.values.INodeNo, name: [u8], move reply: bfuser.session.Reply<()>) {

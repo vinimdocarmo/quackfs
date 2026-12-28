@@ -4,28 +4,39 @@ priv fn close_proof(move creates: std.sync.Shared<std.sync.Mutex<u64>>) {
     std.sync.Shared.release_mutex(move creates)
 }
 
-priv layer ProofBackend(move creates: std.sync.Shared<std.sync.Mutex<u64>>): fuse3.Backend {
+priv fn proof_entry() -> fsx.LookupResult {
+    fsx.LookupResult {
+        kind: .DbFile,
+        attr: fsx.Attr {
+            kind: .DbFile, mode: fsx.FILE_MODE, size: 0,
+            atime: std.time.Timestamp { ns: 1 }, mtime: std.time.Timestamp { ns: 2 },
+            ctime: std.time.Timestamp { ns: 3 }, valid_ns: 0, nlink: 1,
+        },
+        entry_timeout_ns: fsx.DB_ENTRY_TIMEOUT_NS,
+    }
+}
+
+priv layer ProofBackend(move creates: std.sync.Shared<std.sync.Mutex<u64>>): quackfs.Backend {
     defer close_proof(move creates)
 
-    fn lookup(name: str) -> fuse3.LookupInfo fails { fuse3.Errno } {
-        let _ = name
-        fuse3.LookupInfo { attr: fuse3.AttrInfo {} }
+    fn lookup(_name: str) -> fsx.LookupResult fails { bfuser.errno.Errno } {
+        proof_entry()
     }
 
-    fn create(_name: str, _mode: u64) -> fuse3.CreateInfo fails { fuse3.Errno } {
+    fn create(_name: str) -> fsx.LookupResult fails { bfuser.errno.Errno } {
         std.sync.Shared.with_mutex(creates, { mut count => count += 1 })
-        fuse3.CreateInfo { lookup: fuse3.LookupInfo { attr: fuse3.AttrInfo {} } }
+        proof_entry()
     }
 
-    fn root_attr() -> fuse3.AttrInfo fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn getattr(_name: str) -> fuse3.AttrInfo fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn setattr(_name: str, _size: bool, _value: u64) -> fuse3.AttrInfo fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn open(_name: str) -> bool fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn read(_name: str, _offset: u64, _size: u64) -> Vec<u8> fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn write(_name: str, _data: [u8], _offset: u64) -> u64 fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn read_dir() -> Vec<str> fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn unlink(_name: str) -> () fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
-    fn fsync(_name: str) -> () fails { fuse3.Errno } { fail fuse3.errno(fuse3.ENOSYS) }
+    fn root_attr() -> fsx.Attr { proof_entry().attr }
+    fn getattr(_name: str) -> fsx.Attr fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn setattr(_name: str, _size: bool) -> fsx.Attr fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn open(_name: str) -> () fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn read(_name: str, _offset: u64, _size: u64) -> Vec<u8> fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn write(_name: str, _data: [u8], _offset: u64) -> u64 fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn read_dir() -> Vec<str> fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn unlink(_name: str) -> () fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
+    fn fsync(_name: str) -> () fails { bfuser.errno.Errno } { fail bfuser.errno.Errno.ENOSYS }
 }
 
 priv fn proof_frame(opcode: u32, unique: u64, node: u64, payload: [u8]) -> Vec<u8> {

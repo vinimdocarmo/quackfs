@@ -4,8 +4,9 @@
 normal Blood CLI ran the existing read-mount and write-and-checkpoint gates
 against exact bfuser `main`, with real FUSE, PostgreSQL, LocalStack S3, and
 DuckDB 1.2.1. The QuackFS adapter also recovered the exact failed entry/create
-lookup reference through the public `Connection` interface. The libfuse3
-adapter remains the CLI default; `QUACKFS_FUSE_BACKEND=bfuser` selects the spike.
+lookup reference through the public `Connection` interface. bfuser is now
+the only FUSE backend for the Blood executable. `fusermount3` remains available
+as a helper for unprivileged mounts and external unmounts.
 
 ## Pins
 
@@ -78,7 +79,7 @@ with PostgreSQL, LocalStack, DuckDB, and `/dev/fuse`:
 devcontainer exec --workspace-folder . bash -lc '
   (cd blood && blood pkg fetch && blood --frozen pkg lock &&
    blood test apps/quackfs/bfuser_mount_tests.blood --engine native --show-output) &&
-  QUACKFS_FUSE_BACKEND=bfuser PYTHONUNBUFFERED=1 make parity
+  PYTHONUNBUFFERED=1 make parity
 '
 ```
 

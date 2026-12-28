@@ -71,12 +71,12 @@ jobs:
         with:
           go-version: '1.24'
 
-      - name: Install Linux toolchain (Clang 16, TSan runtime, libfuse3, DuckDB, Blood)
+      - name: Install Linux toolchain (Clang 16, TSan runtime, fusermount3, DuckDB, Blood)
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl gnupg postgresql-client fuse3 libfuse3-dev pkg-config unzip python3
+            ca-certificates curl gnupg postgresql-client fuse3 unzip python3
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg
           echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-16 main" | sudo tee /etc/apt/sources.list.d/llvm-16.list
           sudo apt-get update
@@ -148,14 +148,6 @@ jobs:
         run: make parity
         timeout-minutes: 12
         env:
-          LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
-          PYTHONUNBUFFERED: "1"
-
-      - name: Differential parity (bfuser)
-        run: make parity
-        timeout-minutes: 12
-        env:
-          QUACKFS_FUSE_BACKEND: bfuser
           LOCALSTACK_CONTAINER: ${{ job.services.localstack.id }}
           PYTHONUNBUFFERED: "1"
 

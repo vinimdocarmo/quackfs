@@ -84,7 +84,7 @@ priv fn run_mounted(
     move mounted: bfuser.linux.Mounted, options: bfuser.protocol.InitOptions,
     capacity: u64, readers: u64, workers: u64,
 ) -> i32 needs {
-    fuse3.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
+    quackfs.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
     bfuser.linux.Kernel, bfuser.linux.ProcessIdentity, bfuser.linux.MountHelperHost,
 } {
     let bfuser.linux.Mounted { connection, owner } = move mounted
@@ -124,7 +124,7 @@ priv fn run_mounted(
 }
 
 pub fn serve(mountpoint: str, capacity: u64, readers: u64, workers: u64) -> i32 needs {
-    fuse3.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
+    quackfs.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
     bfuser.linux.Kernel, bfuser.linux.ProcessIdentity, bfuser.linux.MountHelperHost,
 } {
     if Signals.install() != 0 { return 1 }

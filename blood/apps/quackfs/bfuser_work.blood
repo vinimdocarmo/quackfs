@@ -3,12 +3,12 @@ namespace quackfs.bfmount
 priv linear enum Work {
     Lookup(bfuser.session.Reply<bfuser.filesystem.EntryReply>),
     Getattr(bfuser.session.Reply<bfuser.filesystem.AttrReply>),
-    Setattr(bfuser.session.Reply<bfuser.filesystem.AttrReply>, Option<u64>),
+    Setattr(bfuser.session.Reply<bfuser.filesystem.AttrReply>, bool),
     Open(bfuser.session.Reply<bfuser.filesystem.OpenReply>),
     Read(bfuser.session.Reply<bfuser.filesystem.DataReply>, u64, u64),
     Write(bfuser.session.Reply<bfuser.filesystem.WriteReply>, u64, Vec<u8>),
     Readdir(bfuser.session.Reply<bfuser.filesystem.DirectoryReply>, bfuser.filesystem.DirectoryPosition),
-    Create(bfuser.session.Reply<bfuser.filesystem.CreateReply>, u64),
+    Create(bfuser.session.Reply<bfuser.filesystem.CreateReply>),
     Unlink(bfuser.session.Reply<()>),
     Fsync(bfuser.session.Reply<()>),
 }
@@ -29,7 +29,7 @@ priv fn fail_work(move work: Work, error: bfuser.errno.Errno) {
         .Read(reply, _, _) => reply.error(error),
         .Write(reply, _, _) => reply.error(error),
         .Readdir(reply, _) => reply.error(error),
-        .Create(reply, _) => reply.error(error),
+        .Create(reply) => reply.error(error),
         .Unlink(reply) => reply.error(error),
         .Fsync(reply) => reply.error(error),
     }
@@ -88,18 +88,18 @@ priv fn timestamp(ns: i64) -> bfuser.values.Timestamp {
 priv fn file_attr(
     state: std.sync.Shared<std.sync.Mutex<State>>,
     ino: bfuser.values.INodeNo,
-    info: fuse3.AttrInfo,
+    info: fsx.Attr,
 ) -> bfuser.values.FileAttr {
     let (uid, gid) = std.sync.Shared.with_mutex(state, { data => (data.uid, data.gid) })
     bfuser.values.FileAttr {
         ino, uid, gid,
         size: info.size,
         blocks: 0,
-        atime: timestamp(info.atime_ns),
-        mtime: timestamp(info.mtime_ns),
-        ctime: timestamp(info.ctime_ns),
+        atime: timestamp(info.atime.ns),
+        mtime: timestamp(info.mtime.ns),
+        ctime: timestamp(info.ctime.ns),
         crtime: bfuser.values.Timestamp.EPOCH,
-        kind: if info.kind == 0 { .Directory } else { .RegularFile },
+        kind: if info.kind is .Dir { .Directory } else { .RegularFile },
         perm: bfuser.flags.Mode.permissions_of(info.mode.to_u32()),
         nlink: std.num.max(info.nlink, 1u64).to_u32(),
         rdev: 0,
@@ -112,7 +112,7 @@ priv fn to_entry(
     state: std.sync.Shared<std.sync.Mutex<State>>,
     id: u64,
     name: str,
-    info: fuse3.LookupInfo,
+    info: fsx.LookupResult,
 ) -> bfuser.filesystem.EntryReply fails { bfuser.errno.Errno } {
     let ino = std.sync.Shared.with_mutex(state, { mut data => State.reserve_lookup(mut data, id, name) })
     if ino == 0 {
@@ -149,8 +149,8 @@ priv fn read_directory(
     state: std.sync.Shared<std.sync.Mutex<State>>,
     id: u64,
     pos: bfuser.filesystem.DirectoryPosition,
-) -> bfuser.filesystem.DirectoryReply needs { fuse3.Backend, std.tasks.Tasks } fails { bfuser.errno.Errno } {
-    let names = fuse3.Backend.read_dir() catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+) -> bfuser.filesystem.DirectoryReply needs { quackfs.Backend, std.tasks.Tasks } fails { bfuser.errno.Errno } {
+    let names = quackfs.Backend.read_dir()?
     if std.tasks.scope_cancelled() || interrupted(state, id) {
         fail bfuser.errno.Errno.EINTR
     }
@@ -172,54 +172,50 @@ priv fn read_directory(
 priv fn run_job(
     state: std.sync.Shared<std.sync.Mutex<State>>,
     move job: Job,
-) -> bool needs { fuse3.Backend, std.tasks.Tasks } {
+) -> bool needs { quackfs.Backend, std.tasks.Tasks } {
     let Job { id, ino, name, work } = move job
     match move work {
         .Lookup(reply) => respond(move reply, try {
-            let info = fuse3.Backend.lookup(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            let info = quackfs.Backend.lookup(name)?
             to_entry(state, id, name, info)?
         }),
         .Getattr(reply) => respond(move reply, try {
             let info = if ino == ROOT {
-                fuse3.Backend.root_attr() catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+                quackfs.Backend.root_attr()
             } else {
-                fuse3.Backend.getattr(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+                quackfs.Backend.getattr(name)?
             }
             bfuser.filesystem.AttrReply { attr: file_attr(state, ino, info), ttl: positive_time(info.valid_ns) }
         }),
-        .Setattr(reply, size) => respond(move reply, try {
-            let info = fuse3.Backend.setattr(name, size.is_some(), size ?? 0) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+        .Setattr(reply, has_size) => respond(move reply, try {
+            let info = quackfs.Backend.setattr(name, has_size)?
             bfuser.filesystem.AttrReply { attr: file_attr(state, ino, info), ttl: positive_time(info.valid_ns) }
         }),
         .Open(reply) => respond(move reply, try {
-            let _ = fuse3.Backend.open(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            quackfs.Backend.open(name)?
             bfuser.filesystem.OpenReply.ordinary(
                 bfuser.values.FileHandle { value: ino.value }, bfuser.flags.FopenFlags.FOPEN_DIRECT_IO,
             )?
         }),
         .Read(reply, offset, size) => respond(move reply, try {
-            let bytes = fuse3.Backend.read(name, offset, size) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            let bytes = quackfs.Backend.read(name, offset, size)?
             if std.tasks.scope_cancelled() || interrupted(state, id) { fail bfuser.errno.Errno.EINTR }
             let bytes = if bytes.len() <= size { move bytes } else { bytes.slice(0, size) }
             bfuser.filesystem.DataReply.Bytes(move bytes)
         }),
         .Write(reply, offset, bytes) => respond(move reply, try {
-            let count = fuse3.Backend.write(name, bytes.view_of(), offset) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
+            let count = quackfs.Backend.write(name, bytes.view_of(), offset)?
             bfuser.filesystem.WriteReply { count: count.to_u32() }
         }),
         .Readdir(reply, pos) => respond(move reply, try read_directory(state, id, pos)),
-        .Create(reply, mode) => respond(move reply, try {
-            let info = fuse3.Backend.create(name, mode) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
-            let entry = to_entry(state, id, name, info.lookup)?
+        .Create(reply) => respond(move reply, try {
+            let info = quackfs.Backend.create(name)?
+            let entry = to_entry(state, id, name, info)?
             let handle = bfuser.values.FileHandle { value: entry.attr.ino.value }
             bfuser.filesystem.CreateReply.ordinary(move entry, handle, bfuser.flags.FopenFlags.FOPEN_DIRECT_IO)?
         }),
-        .Unlink(reply) => respond(move reply, try {
-            fuse3.Backend.unlink(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
-        }),
-        .Fsync(reply) => respond(move reply, try {
-            fuse3.Backend.fsync(name) catch { e => fail bfuser.errno.Errno.from_i32(e.code) }
-        }),
+        .Unlink(reply) => respond(move reply, try quackfs.Backend.unlink(name)),
+        .Fsync(reply) => respond(move reply, try quackfs.Backend.fsync(name)),
     }
 }
 
@@ -239,7 +235,7 @@ priv fn watch(
 
 priv fn handle_job(
     state: std.sync.Shared<std.sync.Mutex<State>>, move job: Job,
-) needs { fuse3.Backend, std.tasks.Tasks } {
+) needs { quackfs.Backend, std.tasks.Tasks } {
     let id = job.id
     if interrupted(state, id) {
         let Job { work, .. } = move job
@@ -261,7 +257,7 @@ priv fn handle_job(
 priv fn worker_loop(
     state: std.sync.Shared<std.sync.Mutex<State>>,
     queue: std.sync.Channel<Job>,
-) needs { fuse3.Backend, std.tasks.Tasks } {
+) needs { quackfs.Backend, std.tasks.Tasks } {
     loop {
         let job = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
         handle_job(state, move job)
