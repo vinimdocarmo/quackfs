@@ -13,7 +13,7 @@ as a helper for unprivileged mounts and external unmounts.
 | Repository | Revision |
 |---|---|
 | QuackFS | Blood baseline `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`, adapter implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, and proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
-| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.2`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.2) at `5fc0eced65edaf053433aca2fd261a46ca7833b9`, using Blood 0.0.25. |
+| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.3`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.3) at `54a37d22f6f1dd67c8ba3426fae0a95a33da74fb`, using Blood 0.0.25. |
 | Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509`. |
 | Go oracles | Unchanged `tests/parity/oracle.lock`: read `388430245322a23799eaab1acc2b7a6e2bd0e2f5`; write `0d3875af14af9d274f106fdd95d4d27dbd61f09b`. |
 
@@ -21,7 +21,7 @@ The original run used a commit-pinned local Git mirror in a Linux arm64
 devcontainer with PostgreSQL, `/dev/fuse`, and disposable LocalStack state.
 The manifest now uses the canonical HTTPS tag with `allow_ffi: true` and
 grants for `.Clock`, `.Env`, `.Fs`, `.Process`, `.Scheduler`, and `.Stdio`.
-The [bfuser v0.0.2 release checks](https://github.com/vinimdocarmo/bfuser/actions/runs/52182391878)
+The [bfuser v0.0.3 release checks](https://github.com/vinimdocarmo/bfuser/actions/runs/52304112707)
 verified anonymous GitHub fetch and real mounts on x86-64 and arm64.
 
 ## Results on exact, unmodified bfuser
@@ -65,12 +65,13 @@ result would be an additive Blood extension, not a prerequisite here.
 - Native send and early-interrupt proof:
   `blood/apps/quackfs/bfuser_mount_tests.blood` passed with three intentional
   kernel write failures.
-- Tagged-dependency rerun: fresh `blood pkg fetch` and frozen lock verification
-  passed. `make test` passed with FUSE enabled and `make test-blood` passed
-  **51/51**. The unchanged parity gates passed again with `v0.0.1`: **18** read
-  acceptance assertions and **8** write-and-checkpoint outcomes. The rerun
-  wrote summaries under `.parity-artifacts/read-mount-20261227-222136/` and
-  `.parity-artifacts/write-and-checkpoint-20261227-222145/`.
+- Tagged-dependency rerun with `v0.0.3` and Blood 0.0.25: fresh `blood pkg fetch`
+  and frozen lock verification passed. `make test` passed with FUSE enabled,
+  and `make test-blood` passed **49/49** with and without ThreadSanitizer.
+  The unchanged parity gates passed: **18** read acceptance assertions and
+  **8** write-and-checkpoint outcomes. Summaries are under
+  `.parity-artifacts/read-mount-20261228-133817/` and
+  `.parity-artifacts/write-and-checkpoint-20261228-133826/`.
 
 From a [running QuackFS devcontainer](../README.md#terminal-or-coding-agent)
 with PostgreSQL, LocalStack, DuckDB, and `/dev/fuse`:

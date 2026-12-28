@@ -12,10 +12,11 @@ Package {
             name: "bfuser"
             source: .Git {
                 url: "https://github.com/vinimdocarmo/bfuser.git"
-                tag: "v0.0.2"
+                tag: "v0.0.3"
             }
             caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
             allow_ffi: true
+            allow_callbacks: ["bfuser_mount_helper_reap_entry"]
         }
     ]
     ffi: Ffi {
