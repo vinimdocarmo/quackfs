@@ -1,9 +1,87 @@
 namespace quackfs.bfmount
 
-pub shareable extern service Signals {
-    fn install() -> i32 = "qfs_bf_signals_install"
-    fn stopping() -> i32 = "qfs_bf_signals_stop"
-    fn restore() -> () = "qfs_bf_signals_restore"
+/// bfuser invokes this body synchronously on the caller's thread. The `@inline` wrapper keeps
+/// that closure in the inherited ambient (with the non-shareable `std.sys.Signals` service)
+/// instead of classifying it as a parallel task closure.
+@inline
+priv fn run_background_workers<T: ?Discard>(
+    move session: bfuser.session.Session,
+    options: bfuser.protocol.InitOptions,
+    workers: u64,
+    body: |bfuser.session.SessionControl| -> T from { body },
+) -> bfuser.session.BackgroundResult<T> needs {
+    bfuser.session.Connection, bfuser.session.SyncFilesystem, std.sys.Stdio, std.tasks.Tasks,
+} fails { bfuser.session.SessionFailure } {
+    bfuser.session.Session.with_background_workers(move session, options, workers, { control =>
+        body(control)
+    })?
+}
+
+priv fn handler_is_ignored(sig: std.sys.Signal) -> bool needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let number: i32 = sig.number()
+    if std.os.linux() {
+        let cur = std.os.LinuxSigaction {
+            handler: 0u64,
+            mask: [0u64; 16],
+            flags: 0i32,
+            pad: 0i32,
+            restorer: 0u64,
+        }
+        let queried: Result<i32, std.os.Errno> = try {
+            .Ok(std.sys.ProcSys.linux_sigaction(number, Option.None, mut cur)?)
+        } catch { e => .Err(move e) }
+        match queried {
+            .Ok(_) => cur.handler == std.os.SIG_IGN,
+            .Err(std.os.Errno { code }) => fail std.sys.io_of(code, "sigaction"),
+        }
+    } else if std.os.target() is .MacOs {
+        let cur = std.os.DarwinSigaction {
+            handler: 0u64,
+            mask: 0u32,
+            flags: 0i32,
+        }
+        let queried: Result<i32, std.os.Errno> = try {
+            .Ok(std.sys.ProcSys.darwin_sigaction(number, Option.None, mut cur)?)
+        } catch { e => .Err(move e) }
+        match queried {
+            .Ok(_) => cur.handler == std.os.SIG_IGN,
+            .Err(std.os.Errno { code }) => fail std.sys.io_of(code, "sigaction"),
+        }
+    } else {
+        false
+    }
+}
+
+/// Open the process signal watcher for SIGINT/SIGTERM, preserving an inherited SIG_IGN.
+pub fn open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals, std.sys.ProcSys } fails { std.sys.IoError } {
+    let watched: Vec<std.sys.Signal> = []
+    if !(handler_is_ignored(std.sys.Signal.Int)?) {
+        watched.push(std.sys.Signal.Int)
+    }
+    if !(handler_is_ignored(std.sys.Signal.Term)?) {
+        watched.push(std.sys.Signal.Term)
+    }
+    std.sys.Signals.open(watched)?
+}
+
+priv fn stop_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    match std.sys.Signals.try_recv(watcher)? {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// `Signals.wait` yields the PoolTasks token via `enter_blocking` while waiting, wakes
+/// immediately on SIGINT/SIGTERM, and returns every 5 ms to check for an external unmount.
+priv fn wait_for_signal_or_timeout(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let received: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+        .Ok(std.sys.Signals.wait(watcher, Option.Some { value: 5_000_000u64 })?)
+    } catch { e => .Err(move e) }
+    match received {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(std.sys.IoError { .. }) => true,
+    }
 }
 
 priv fn close_connection(
@@ -66,9 +144,10 @@ priv fn supervise(
     control: bfuser.session.SessionControl,
     state: std.sync.Shared<std.sync.Mutex<State>>,
     queue: std.sync.Channel<Job>,
-) needs { Signals, std.tasks.Tasks } {
-    while control.is_ready() && Signals.stopping() == 0 {
-        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => break }
+    watcher: std.sys.SignalWatcher,
+) needs { std.sys.Signals, std.tasks.Tasks } {
+    while control.is_ready() {
+        if wait_for_signal_or_timeout(watcher) { break }
     }
     request_stop(state)
     queue.close()
@@ -83,8 +162,9 @@ priv fn supervise(
 priv fn run_mounted(
     move mounted: bfuser.linux.Mounted, options: bfuser.protocol.InitOptions,
     capacity: u64, readers: u64, workers: u64,
+    watcher: std.sys.SignalWatcher,
 ) -> i32 needs {
-    quackfs.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
+    quackfs.Backend, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio,
     bfuser.linux.Kernel, bfuser.linux.ProcessIdentity, bfuser.linux.MountHelperHost,
 } {
     let bfuser.linux.Mounted { connection, owner } = move mounted
@@ -107,7 +187,7 @@ priv fn run_mounted(
         let result: Result<bfuser.session.BackgroundResult<()>, bfuser.session.SessionFailure> = try {
             let wire = std.sync.Shared.new_mutex(connection.share())
             provide { FilesystemLive(state.share(), queue.sink()), ConnectionLive(move wire, state.share()) } {
-                session.with_background_workers(options, readers, { control => supervise(control, state, queue) })?
+                run_background_workers(session, options, readers, { control => supervise(control, state, queue, watcher) })?
             }
         }
         request_stop(state)
@@ -123,12 +203,17 @@ priv fn run_mounted(
     1
 }
 
-pub fn serve(mountpoint: str, capacity: u64, readers: u64, workers: u64) -> i32 needs {
-    quackfs.Backend, Signals, std.tasks.Tasks, std.sys.Stdio,
+pub fn serve(
+    mountpoint: str, capacity: u64, readers: u64, workers: u64,
+    watcher: std.sys.SignalWatcher,
+) -> i32 needs {
+    quackfs.Backend, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio,
     bfuser.linux.Kernel, bfuser.linux.ProcessIdentity, bfuser.linux.MountHelperHost,
 } {
-    if Signals.install() != 0 { return 1 }
-    defer Signals.restore()
+    let pending = stop_requested(watcher) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if pending { return 0 }
     let config = bfuser.linux.Config.default()
     config.mount_options.push(.FsName("quackfs"))
     let options = bfuser.linux.init_options(config) catch { e => {
@@ -141,5 +226,5 @@ pub fn serve(mountpoint: str, capacity: u64, readers: u64, workers: u64) -> i32 
         return 1
     },
     }
-    run_mounted(move mounted, options, capacity, readers, std.num.min(workers, capacity))
+    run_mounted(move mounted, options, capacity, readers, std.num.min(workers, capacity), watcher)
 }

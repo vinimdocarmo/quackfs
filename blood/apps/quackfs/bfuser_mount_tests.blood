@@ -68,6 +68,22 @@ priv fn count_lookups(state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 {
     })
 }
 
+test "signal stop request and 5ms wait observe injected termination signals" {
+    provide { std.sys.Signals.Test } {
+        let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+        let watcher: std.sys.SignalWatcher = std.sys.Signals.open(watched)?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        assert !stop_requested(watcher)?
+        assert !wait_for_signal_or_timeout(watcher)
+        std.sys.Signals.Test.inject(std.sys.Signal.Int)
+        assert stop_requested(watcher)?
+        assert !stop_requested(watcher)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        assert wait_for_signal_or_timeout(watcher)
+        assert !wait_for_signal_or_timeout(watcher)
+    }
+}
+
 test "bfuser Connection rolls back only the failed lookup or create reply" {
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks,

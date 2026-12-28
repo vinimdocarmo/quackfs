@@ -143,6 +143,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             std.sys.Stdio.eprintln("INFO Using PostgreSQL for metadata host=${runtime.postgres_host}")
             std.sys.Stdio.eprintln("INFO Using S3 for data storage endpoint=${runtime.s3_endpoint} bucket=${runtime.s3_bucket} region=${runtime.s3_region}")
 
+            let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = provide { std.sys.ProcSys } {
+                try {
+                    .Ok(quackfs.bfmount.open_signals()?)
+                } catch { e => .Err(move e) }
+            }
+            let watcher: std.sys.SignalWatcher = match opened {
+                .Ok(w) => move w,
+                .Err(_) => {
+                    s3.Client.close(move s3_client)
+                    return log_fatal("Failed to watch termination signals")
+                }
+            }
+            defer { std.sys.Signals.close(move watcher) ?? () }
+
             provide {
                 http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty,
                 wiring.ObjectStoreLive(move s3_client), wiring.StorageLive(mgr),
@@ -150,7 +164,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             } {
                 let fs: fsx.Fs = fsx.Fs.new()
                 provide {
-                    quackfs.BackendLive(move fs), quackfs.bfmount.Signals, std.os.Libc,
+                    quackfs.BackendLive(move fs), std.os.Libc,
                     bfuser.linux.NativeMountSyscalls, bfuser.linux.NativeWritevSys,
                     bfuser.linux.NativeProcessIdentity, bfuser.mount_helper.Native,
                     bfuser.linux.MountSyscalls.Native, bfuser.linux.Kernel.Libc,
@@ -158,7 +172,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 } {
                     std.sys.Stdio.eprintln("INFO FUSE filesystem mounted mountpoint=$mountpoint")
                     std.sys.Stdio.eprintln("INFO Storing WAL File in path=$wal_path")
-                    let rc = quackfs.bfmount.serve(mountpoint, capacity, reader_count, workers)
+                    let rc = quackfs.bfmount.serve(mountpoint, capacity, reader_count, workers, watcher)
                     if rc != 0i32 {
                         return log_fatal("Failed to serve FUSE FS")
                     }

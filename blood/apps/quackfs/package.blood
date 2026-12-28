@@ -19,8 +19,5 @@ Package {
             allow_callbacks: ["bfuser_mount_helper_reap_entry"]
         }
     ]
-    ffi: Ffi {
-        symbols: ["qfs_bf_signals_install", "qfs_bf_signals_stop", "qfs_bf_signals_restore"]
-        linux: Link { c_sources: ["bfuser_signals.c"] }
-    }
+    ffi: Ffi {}
 }
