@@ -94,9 +94,9 @@ performance. Full comparison and normalization rules are in
 
 - The Blood workspace lives in `blood/`; Go remains at the repository root, and the
   new mount parity harness goes in `tests/parity/`.
-- `blood/workspace.blood` pins `toolchain: "0.0.23"`, members `["apps/*", "packages/*"]`.
+- `blood/workspace.blood` pins `toolchain: "0.0.26"`, members `["apps/*", "packages/*"]`.
 - Authoritative environment: Linux Dev Container prepared on `blood` by #83/#85
-  (Blood v0.0.23 + `std-store`, Clang 16.0.6 with matching compiler-rt,
+  (Blood v0.0.26 + `std-store`, Clang 16.0.6 with matching compiler-rt,
   `libfuse3-dev` 3.9.0,
   `pkg-config`, git 2.50.1, PostgreSQL 12 with SCRAM-SHA-256, LocalStack 4.14.0).
   `BLOOD_CC=/usr/bin/clang-16`; `BLOOD_TOOLCHAIN_AUTO=1` for non-interactive runs.
@@ -781,7 +781,7 @@ See the mount scope update in [#79](https://github.com/vinimdocarmo/quackfs/issu
 - Keep `.github/workflows/ci.yml` for `main` unchanged. Add a `blood` workflow on
   pushes/PRs targeting `blood`, with the same Postgres/LocalStack services plus FUSE,
   Clang 16 and its matching `libclang-rt-16-dev` TSan runtime, `libfuse3-dev`,
-  `pkg-config`, and Blood v0.0.23. Keep lld off focal arm64 and verify the TSan
+  `pkg-config`, and Blood v0.0.26. Keep lld off focal arm64 and verify the TSan
   smoke test runs on the native CI runner. Run
   `make check-blood`, `make test-blood`, and `make parity` with Blood/Go oracle caches.
 - Parity driver records canonical dumps, diffs, and logs under gitignored
