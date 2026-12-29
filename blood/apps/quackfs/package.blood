@@ -8,11 +8,14 @@ Package {
         Dep { name: "model" }
         Dep { name: "fsx", caps: [.Clock] }
         Dep { name: "wiring", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep {
             name: "bfuser"
             source: .Git {
                 url: "https://github.com/vinimdocarmo/bfuser.git"
-                tag: "v0.0.3"
+                rev: "86063bfea9ca292837d455a4ba1a87ad48ec4048"
             }
             caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
             allow_ffi: true
