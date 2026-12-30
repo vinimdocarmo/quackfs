@@ -89,6 +89,8 @@ pub fn open_manager(config: RuntimeConfig) -> storage.Manager needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
 } fails { model.DomainError } {
     let opened: Result<qpg.Pool, model.DomainError> = try {
         .Ok(qpg.Pool.open(config.postgres)?)
@@ -158,6 +160,8 @@ pub layer StorageLive(mgr: storage.Manager): fsx.FileStore needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.tasks.Tasks,
 } {
     fn size_of(filename: str) -> u64 fails { model.DomainError } {
@@ -194,6 +198,8 @@ pub layer DatabaseWALLive(mgr: storage.Manager): wal.DatabaseWAL needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.sys.Fs,
     std.tasks.Tasks,
 } {

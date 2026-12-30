@@ -130,7 +130,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let capacity = std.num.min(slots, 64u64)
     let reader_count = std.num.min(readers, 8u64)
 
-    provide { std.mem.Arena } {
+    provide { std.mem.Arena, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Host, std.tasks.PoolTasks } {
             let mgr = match try wiring.open_manager(runtime) {
                 Result.Ok(m) => move m,

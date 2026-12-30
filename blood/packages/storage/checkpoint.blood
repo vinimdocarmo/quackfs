@@ -2,21 +2,21 @@ namespace storage;
 
 pub fn Manager.checkpoint(mgr: Manager, filename: str, tag: str) -> () needs {
     objectstore.ObjectStore, std.tasks.Tasks,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     mgr.commit_checkpoint(filename, tag, snapshotcommit.Checkpoint.Named)?
 }
 
 pub fn Manager.checkpoint_wal(mgr: Manager, filename: str, fingerprint: Option<[u8; 32]>) -> () needs {
     objectstore.ObjectStore, std.tasks.Tasks,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     mgr.commit_checkpoint(filename, snapshotcommit.uuid()?, snapshotcommit.Checkpoint.Wal(fingerprint))?
 }
 
 fn Manager.commit_checkpoint(mgr: Manager, filename: str, tag: str, move checkpoint: snapshotcommit.Checkpoint) -> () needs {
     objectstore.ObjectStore, std.tasks.Tasks,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     acquire_file(mgr, filename)?
     defer release_file(mgr, filename)
@@ -46,7 +46,7 @@ fn Manager.commit_checkpoint(mgr: Manager, filename: str, tag: str, move checkpo
 
 pub fn Manager.clear_wal_generation(mgr: Manager, filename: str) -> () needs {
     std.tasks.Tasks,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     acquire_file(mgr, filename)?
     defer release_file(mgr, filename)
@@ -62,7 +62,7 @@ pub fn Manager.clear_wal_generation(mgr: Manager, filename: str) -> () needs {
     })?
 }
 
-fn check_wal_head(mut tx: qpg.Tx, filename: str) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+fn check_wal_head(mut tx: qpg.Tx, filename: str) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let file_id = metadata.get_database_file_id_by_name(mut tx, filename) catch {
         model.DomainError.NotFound => return,
         e => fail e,
@@ -71,7 +71,7 @@ fn check_wal_head(mut tx: qpg.Tx, filename: str) -> () needs { std.sys.Net, std.
 }
 
 pub fn Manager.check_wal_writable(mgr: Manager, filename: str) -> () needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     qpg.Pool.read_tx<()>(mgr.pool, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
         try { .Ok(check_wal_head(mut tx, filename)?) } catch { e => .Err(move e) }
@@ -84,7 +84,7 @@ pub fn Manager.check_wal_writable(mgr: Manager, filename: str) -> () needs {
 pub fn Manager.with_writable_wal<T>(
     mgr: Manager, filename: str, body: || -> Result<T, model.DomainError> from { body },
 ) -> T needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     if std.tasks.scope_cancelled() {
         fail model.DomainError.Canceled

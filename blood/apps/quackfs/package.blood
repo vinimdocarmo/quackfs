@@ -11,11 +11,13 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep {
             name: "bfuser"
             source: .Git {
                 url: "https://github.com/vinimdocarmo/bfuser.git"
-                rev: "86063bfea9ca292837d455a4ba1a87ad48ec4048"
+                tag: "v0.0.4"
             }
             caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
             allow_ffi: true

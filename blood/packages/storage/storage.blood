@@ -62,7 +62,7 @@ pub fn Manager.new(move pool: qpg.Pool) -> Manager {
     }
 }
 
-pub fn Manager.close(move mgr: Manager) needs { std.sys.Net, std.sys.Poll } {
+pub fn Manager.close(move mgr: Manager) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Manager { pool, coordinators, states } = move mgr
     std.sync.Shared.release_mutex<std.Map<str, Coordinator>>(move coordinators)
     std.sync.Shared.release_mutex<std.Map<str, FileState>>(move states)
@@ -136,7 +136,7 @@ pub struct HeadInfo {
     pub tag: str,
 }
 
-priv fn resolve_head(mut tx: qpg.Tx, database_file_id: u64) -> HeadInfo needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+priv fn resolve_head(mut tx: qpg.Tx, database_file_id: u64) -> HeadInfo needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let head_res: Result<metadata.HeadVersionTag, model.DomainError> = try {
         .Ok(metadata.get_head_version_tag(mut tx, database_file_id)?)
     } catch { e => .Err(move e) }
@@ -173,7 +173,7 @@ priv fn wrap_object_error(e: model.DomainError) -> model.DomainError {
     model.backend_object_store("error retrieving data from object store: ${error_detail(e)}")
 }
 
-priv fn get_chunk_data(mut tx: qpg.Tx, chunk: model.Chunk) -> Vec<u8> needs { objectstore.ObjectStore, std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+priv fn get_chunk_data(mut tx: qpg.Tx, chunk: model.Chunk) -> Vec<u8> needs { objectstore.ObjectStore, std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let object_key: str = match try metadata.get_object_key(mut tx, chunk.snapshot_layer_id) {
         Result.Ok(k) => k,
         Result.Err(e) => {
@@ -208,6 +208,7 @@ fn read_file_in_tx(mut tx: qpg.Tx, state: FileState, filename: str, offset: u64,
     objectstore.ObjectStore,
     std.sys.Net,
     std.sys.Poll,
+    tls.Tls,
 } fails { model.DomainError } {
     let database_file_id: u64 = match try metadata.get_database_file_id_by_name(mut tx, filename) {
         Result.Ok(id) => id,
@@ -298,6 +299,8 @@ pub fn Manager.read_file(
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.tasks.Tasks,
 } fails { model.DomainError } {
     acquire_file(mgr, filename)?
@@ -311,7 +314,7 @@ pub fn Manager.read_file(
     })?
 }
 
-fn size_of_in_tx(mut tx: qpg.Tx, filename: str, active_size: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+fn size_of_in_tx(mut tx: qpg.Tx, filename: str, active_size: u64) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let database_file_id: u64 = match try metadata.get_database_file_id_by_name(mut tx, filename) {
         Result.Ok(id) => id,
         Result.Err(e) => {
@@ -339,6 +342,8 @@ pub fn Manager.size_of(
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.tasks.Tasks,
 } fails { model.DomainError } {
     acquire_file(mgr, filename)?
@@ -360,6 +365,8 @@ pub fn Manager.get_all_database_files(mgr: Manager) -> Vec<metadata.DatabaseFile
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
 } fails { model.DomainError } {
     qpg.Pool.read_tx<Vec<metadata.DatabaseFile>>(mgr.pool, |mut tx: qpg.Tx| -> Result<Vec<metadata.DatabaseFile>, model.DomainError> {
         try {
@@ -375,6 +382,8 @@ pub fn Manager.write_file(mgr: Manager, filename: str, data: [u8], offset: u64) 
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.tasks.Tasks,
 } fails { model.DomainError } {
     acquire_file(mgr, filename)?
@@ -409,7 +418,7 @@ pub fn Manager.write_file(mgr: Manager, filename: str, data: [u8], offset: u64) 
 }
 
 pub fn Manager.insert_database_file(mgr: Manager, name: str) -> u64 needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     let .Some(row) = mgr.pool.query_opt(metadata.SQL_INSERT_DATABASE_FILE, [qpg.param_text(name)])? else {
         fail model.backend_postgres("insert database_file returned no row")

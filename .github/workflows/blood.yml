@@ -9,7 +9,7 @@ on:
       - blood
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.27"
   BLOOD_CC: /usr/bin/clang-16
   BLOOD_TOOLCHAIN_AUTO: "1"
   BLOOD_JOBS: "1"

@@ -106,7 +106,7 @@ pub fn format_int8range(lo: u64, hi: u64) -> str {
     out
 }
 
-pub fn get_database_file_id_by_name(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn get_database_file_id_by_name(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let row = match tx.query_opt(SQL_GET_DATABASE_FILE_ID_BY_NAME, [qpg.param_text(name)])? {
         Option.Some(r) => r,
         Option.None => fail model.DomainError.NotFound,
@@ -114,7 +114,7 @@ pub fn get_database_file_id_by_name(mut tx: qpg.Tx, name: str) -> u64 needs { st
     row.u64(0u64)?
 }
 
-pub fn get_all_database_files(mut tx: qpg.Tx) -> Vec<DatabaseFile> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn get_all_database_files(mut tx: qpg.Tx) -> Vec<DatabaseFile> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let rows: Vec<qpg.Row> = tx.query_all(SQL_GET_ALL_DATABASE_FILES, [])?
     let out: Vec<DatabaseFile> = Vec.with_capacity<DatabaseFile>(rows.len())
     for row in rows {
@@ -123,7 +123,7 @@ pub fn get_all_database_files(mut tx: qpg.Tx) -> Vec<DatabaseFile> needs { std.s
     out
 }
 
-pub fn get_head_version_tag(mut tx: qpg.Tx, database_file_id: u64) -> HeadVersionTag needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn get_head_version_tag(mut tx: qpg.Tx, database_file_id: u64) -> HeadVersionTag needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let row = match tx.query_opt(SQL_GET_HEAD_VERSION_TAG, [qpg.param_int(database_file_id.to_i64())])? {
         Option.Some(r) => r,
         Option.None => fail model.DomainError.NotFound,
@@ -138,7 +138,7 @@ pub fn get_snapshot_layer_id_by_database_file_and_version_tag_id(
     mut tx: qpg.Tx,
     database_file_id: u64,
     version_tag_id: u64,
-) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let row = match tx.query_opt(
         SQL_GET_SNAPSHOT_LAYER_ID,
         [qpg.param_int(database_file_id.to_i64()), qpg.param_int(version_tag_id.to_i64())],
@@ -149,7 +149,7 @@ pub fn get_snapshot_layer_id_by_database_file_and_version_tag_id(
     row.u64(0u64)?
 }
 
-pub fn calc_size_of(mut tx: qpg.Tx, database_file_id: u64, up_to_snapshot_layer_id: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn calc_size_of(mut tx: qpg.Tx, database_file_id: u64, up_to_snapshot_layer_id: u64) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let row = tx.query_opt(
         SQL_CALC_DATABASE_FILE_SIZE,
         [
@@ -168,7 +168,7 @@ pub fn visible_chunks(
     database_file_id: u64,
     up_to_snapshot_layer_id: u64,
     offset_range: [u64; 2],
-) -> Vec<model.Chunk> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+) -> Vec<model.Chunk> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let range_text: str = format_int8range(offset_range[0], offset_range[1])
     let rows_res: Result<Vec<qpg.Row>, model.DomainError> = try {
         .Ok(tx.query_all(
@@ -207,7 +207,7 @@ pub fn visible_chunks(
     out
 }
 
-pub fn get_object_key(mut tx: qpg.Tx, snapshot_layer_id: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn get_object_key(mut tx: qpg.Tx, snapshot_layer_id: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let row = tx.query_opt(SQL_GET_OBJECT_KEY, [qpg.param_int(snapshot_layer_id.to_i64())])?
     match row {
         Option.None => "",
@@ -215,7 +215,7 @@ pub fn get_object_key(mut tx: qpg.Tx, snapshot_layer_id: u64) -> str needs { std
     }
 }
 
-pub fn insert_database_file(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn insert_database_file(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let row = match tx.query_opt(SQL_INSERT_DATABASE_FILE, [qpg.param_text(name)])? {
         Option.Some(r) => r,
         Option.None => fail model.backend_postgres("insert database_file returned no row"),

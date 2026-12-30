@@ -79,7 +79,7 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /et
     && rm -rf /var/lib/apt/lists/*
 
 # Install the pinned Blood toolchain (SHA-256 verified by the upstream installer).
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.27
 RUN set -eu; \
     tmp="$(mktemp -d)"; \
     chmod 700 "$tmp"; \

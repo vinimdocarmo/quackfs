@@ -35,7 +35,7 @@ test "LocalStack PUT, idempotent no-clobber, HEAD, inclusive/one-byte GET ranges
                 http.ClientReactorConfig.default()
             }
         }
-        provide { http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty } {
+        provide { http.DnsLookup, http.Client.Reactor(reac_cfg), std.sys.TlsRoots.Empty, tls.Unaudited } {
             let made: Result<Client, Error> = try { Result.Ok(Client.new(cfg)?) } catch { e => Result.Err(move e) }
             let client: Client = match move made {
                 Result.Ok(c) => c,

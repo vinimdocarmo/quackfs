@@ -46,7 +46,7 @@ fn named_candidate(file_id: u64, name: str, tag: str, data: [u8]) -> Candidate {
 }
 
 fn discard_test_file(pool: qpg.Pool, id: u64, tag_prefix: str) needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     let file = [qpg.param_int(id.to_i64())]
     let tags = [qpg.param_text("$tag_prefix%")]
@@ -62,7 +62,7 @@ fn discard_test_file(pool: qpg.Pool, id: u64, tag_prefix: str) needs {
 @tag("integration")
 @timeout(ms: 30000)
 test "prior Candidate confirmation survives a later Snapshot Commit failure" {
-    provide { std.sys.Host, objectstore.Memory } {
+    provide { std.sys.Host, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let pool = test_pool()?
         defer qpg.Pool.close(move pool)
         let prefix = "writer-${uuid()?}"
@@ -125,7 +125,7 @@ test "prior Candidate confirmation survives a later Snapshot Commit failure" {
 
 priv layer CheckUploadTransaction(observer: qpg.Pool, file_id: u64): objectstore.ObjectStore needs {
     objectstore.ObjectStore,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } {
     fn put_object(key: str, data: [u8]) -> () fails { model.DomainError } {
         let .Some(row) = observer.query_opt("""
@@ -147,7 +147,7 @@ SELECT pg_try_advisory_xact_lock($1::bigint),
 @tag("integration")
 @timeout(ms: 30000)
 test "upload observes a durable Reservation and the Snapshot Commit advisory lock" {
-    provide { std.sys.Host, objectstore.Memory } {
+    provide { std.sys.Host, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let pool = test_pool()?
         defer qpg.Pool.close(move pool)
         let observer = test_pool()?
@@ -177,7 +177,7 @@ test "upload observes a durable Reservation and the Snapshot Commit advisory loc
 @tag("integration")
 @timeout(ms: 30000)
 test "retry reuses its Reservation after an intervening Snapshot Commit" {
-    provide { std.sys.Host, objectstore.Memory } {
+    provide { std.sys.Host, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let pool = test_pool()?
         defer qpg.Pool.close(move pool)
         let prefix = "reuse-${uuid()?}"
