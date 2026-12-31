@@ -13,13 +13,13 @@ as a helper for unprivileged mounts and external unmounts.
 | Repository | Revision |
 |---|---|
 | QuackFS | Blood baseline `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`, adapter implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, and proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
-| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.4`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.4) at `45f43dac7efe6792ff70dfe455b253c3cce8de06`, using Blood 0.0.27. |
+| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.5`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.5) at `ed7a452314a9c0e96b58a47ab16e82e3b1c10ed3`, using Blood 0.0.27. |
 | Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509`. |
 | Go oracles | Unchanged `tests/parity/oracle.lock`: read `388430245322a23799eaab1acc2b7a6e2bd0e2f5`; write `0d3875af14af9d274f106fdd95d4d27dbd61f09b`. |
 
 The original run used a commit-pinned local Git mirror in a Linux arm64
 devcontainer with PostgreSQL, `/dev/fuse`, and disposable LocalStack state.
-The manifest now uses the canonical HTTPS tag `v0.0.4`, with `allow_ffi: true`,
+The manifest now uses the canonical HTTPS tag `v0.0.5`, with `allow_ffi: true`,
 `allow_callbacks: ["bfuser_mount_helper_reap_entry"]`, and grants for `.Clock`,
 `.Env`, `.Fs`, `.Process`, `.Scheduler`, and `.Stdio`.
 Blood 0.0.27 also requires direct dependencies on packages the QuackFS code names
@@ -27,10 +27,9 @@ directly, so `http` is declared by the app, `objectstore`, and `wiring`, the app
 also declares `s3` and `storage`, and `qpg`, `metadata`, `snapshotcommit`,
 `storage`, and `wiring` declare the `crypto` and `tls` capabilities they use.
 Root `Grant` entries declare `source: .Blood`.
-The [bfuser v0.0.4 release checks](https://github.com/vinimdocarmo/bfuser/actions/runs/52728837012)
-verified anonymous GitHub fetch and real mounts on x86-64 and arm64; the
-[fetched-consumer run](https://github.com/vinimdocarmo/bfuser/actions/runs/52729898020)
-verified independent tag and commit pins.
+The [bfuser v0.0.5 fetched-consumer run](https://github.com/vinimdocarmo/bfuser/actions/runs/52950620017)
+verified anonymous GitHub fetch, matching tag and commit locks, and real mounts
+on x86-64 and arm64.
 
 ## Results on exact, unmodified bfuser
 
