@@ -2,7 +2,7 @@
 
 **No bfuser change was required for the tested QuackFS mount contract.** The
 normal Blood CLI ran the existing read-mount and write-and-checkpoint gates
-against exact bfuser v0.0.4, with real FUSE, PostgreSQL, LocalStack S3, and
+against exact bfuser v0.0.6, with real FUSE, PostgreSQL, LocalStack S3, and
 DuckDB 1.2.1. The QuackFS adapter also recovered the exact failed entry/create
 lookup reference through the public `Connection` interface. bfuser is now
 the only FUSE backend for the Blood executable. `fusermount3` remains available
