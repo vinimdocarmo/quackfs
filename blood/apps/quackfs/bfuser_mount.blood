@@ -100,35 +100,35 @@ pub layer ConnectionLive(
 ): bfuser.session.Connection needs { bfuser.linux.Kernel } {
     defer close_connection(move connection, move state)
 
-    fn receive() -> bfuser.session.Incoming fails { bfuser.errno.Errno } {
+    fn receive_into(mut buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
         let reader = std.sync.Shared.with_mutex(connection, { owned => owned.share() })
         defer reader.close()
-        match reader.read_request()? {
-            .Request(frame) => .Request(move frame),
+        match reader.read_request_into(mut buffer)? {
+            .Request(length) => .Request(length),
             .EndOfStream => .EndOfStream,
             .Disconnected => .Disconnected,
         }
     }
 
-    fn receive_timeout(timeout_ns: u64) -> bfuser.session.ReceiveResult fails { bfuser.errno.Errno } {
+    fn receive_timeout_into(timeout_ns: u64, mut buffer: Vec<u8>) -> bfuser.session.ReceiveIntoResult fails { bfuser.errno.Errno } {
         let reader = std.sync.Shared.with_mutex(connection, { owned => owned.share() })
         defer reader.close()
-        match reader.read_request_timeout(timeout_ns)? {
-            .Some(.Request(frame)) => .Incoming(.Request(move frame)),
-            .Some(.EndOfStream) => .Incoming(.EndOfStream),
-            .Some(.Disconnected) => .Incoming(.Disconnected),
+        match reader.read_request_timeout_into(timeout_ns, mut buffer)? {
+            .Some(.Request(length)) => .Request(length),
+            .Some(.EndOfStream) => .EndOfStream,
+            .Some(.Disconnected) => .Disconnected,
             .None => .Timeout,
         }
     }
 
-    fn send(move frame: bfuser.protocol.ReplyFrame) fails { bfuser.errno.Errno } {
+    fn send_encoded(_route: u64, frame: bfuser.protocol.EncodedFrame) fails { bfuser.errno.Errno } {
         let pending = std.sync.Shared.with_mutex(state, { mut data =>
             State.begin_send(mut data, frame.unique.value)
         })
         let writer = std.sync.Shared.with_mutex(connection, { owned => owned.share() })
         defer writer.close()
         let result: Result<(), bfuser.errno.Errno> = try {
-            let written = writer.write_frame(frame)?
+            let written = writer.write_encoded_frame(frame)?
             if written != frame.total_len.to_u64() { fail bfuser.errno.Errno.EIO }
         }
         if pending is .Some(request) {

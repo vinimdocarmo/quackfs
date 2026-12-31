@@ -53,6 +53,13 @@ priv fn proof_frame(opcode: u32, unique: u64, node: u64, payload: [u8]) -> Vec<u
     bytes.into_vec()
 }
 
+priv fn proof_dispatch(
+    session: bfuser.session.Session, frame: [u8],
+) -> bfuser.session.DispatchResult needs { bfuser.session.SyncFilesystem } fails { bfuser.session.SessionFrameError } {
+    let scratch = bfuser.protocol.DecodeScratch.new()
+    bfuser.session.Session.dispatch_frame_zero_alloc(session, mut scratch, frame, 0u64)?
+}
+
 priv fn proof_flush(
     session: bfuser.session.Session, state: std.sync.Shared<std.sync.Mutex<State>>, fd: i32,
 ) -> bfuser.session.FlushReport needs { bfuser.linux.Kernel, std.sys.Stdio } {
@@ -113,8 +120,7 @@ test "bfuser Connection rolls back only the failed lookup or create reply" {
             name.push_byte(0)
             for id in 2u64..4u64 {
                 let frame = proof_frame(1, id, 1, name.view_of())
-                let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
-                assert session.dispatch(move request, 0) == .Dispatched
+                assert proof_dispatch(session, frame.view_of())? == .Dispatched
                 assert run_job(state, queue.recv()?)
                 assert count_lookups(state) == id - 1
                 if id == 2 {
@@ -133,8 +139,7 @@ test "bfuser Connection rolls back only the failed lookup or create reply" {
             create.push_u32_le(0)
             create.push_bytes(name.view_of())
             let frame = proof_frame(35, 4, 1, create.view_of())
-            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
-            assert session.dispatch(move request, 0) == .Dispatched
+            assert proof_dispatch(session, frame.view_of())? == .Dispatched
             assert run_job(state, queue.recv()?)
             assert std.sync.Shared.with_mutex(creates, { count => count }) == 1
             assert count_lookups(state) == 2
@@ -144,17 +149,14 @@ test "bfuser Connection rolls back only the failed lookup or create reply" {
             // Neither failure caused an extra reply. The earlier reference remains forgettable.
             assert proof_flush(session, state, -1).failed == 0
             let forget = proof_frame(2, 5, 2, [1, 0, 0, 0, 0, 0, 0, 0])
-            let request = bfuser.protocol.parse_request(forget.view_of(), bfuser.flags.InitFlags.empty())?
-            assert session.dispatch(move request, 0) == .NoReply
+            assert proof_dispatch(session, forget.view_of())? == .NoReply
             assert count_lookups(state) == 0
             assert !find_name(state, bfuser.values.INodeNo { value: 2 }).is_some()
 
             let frame = proof_frame(36, 7, 0, [6, 0, 0, 0, 0, 0, 0, 0])
-            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
-            assert session.dispatch(move request, 0) == .InterruptHeld
+            assert proof_dispatch(session, frame.view_of())? == .InterruptHeld
             let frame = proof_frame(35, 6, 1, create.view_of())
-            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
-            assert session.dispatch(move request, 0) == .Dispatched
+            assert proof_dispatch(session, frame.view_of())? == .Dispatched
             // Session dispatch hands off the held interrupt when the callback returns.
             assert interrupted(state, 6)
             handle_job(state, queue.recv()?)
@@ -171,8 +173,7 @@ test "bfuser Connection rolls back only the failed lookup or create reply" {
 
             // Control: the stock Connection fails the same write but has no app bookkeeping.
             let frame = proof_frame(1, 8, 1, name.view_of())
-            let request = bfuser.protocol.parse_request(frame.view_of(), bfuser.flags.InitFlags.empty())?
-            assert session.dispatch(move request, 0) == .Dispatched
+            assert proof_dispatch(session, frame.view_of())? == .Dispatched
             assert run_job(state, queue.recv()?)
             let wire = bfuser.linux.LinuxTransport.new(bfuser.linux.LinuxConnection.from_external_fd(-1))
             defer wire.close()

@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "bfuser"
       url: "https://github.com/vinimdocarmo/bfuser.git"
-      version: "0.0.5"
-      ref: "refs/tags/v0.0.5"
-      commit: "ed7a452314a9c0e96b58a47ab16e82e3b1c10ed3"
-      hash: "blake3:61d5deb203a2ca27cdf229495b24d627e9249a077bc8fe5c96eb4327adbaf9a3"
+      version: "0.0.6"
+      ref: "refs/tags/v0.0.6"
+      commit: "b026fe4281f18bd839f2df912cd28f753c1880c9"
+      hash: "blake3:aafb36f7f4856296f2a6e386cd71551ae1be1fe920c19d210f2ad5c31b5db122"
       caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
       allow_ffi: true
       allow_callbacks: ["bfuser_mount_helper_reap_entry"]

@@ -17,7 +17,7 @@ Package {
             name: "bfuser"
             source: .Git {
                 url: "https://github.com/vinimdocarmo/bfuser.git"
-                tag: "v0.0.5"
+                tag: "v0.0.6"
             }
             caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
             allow_ffi: true

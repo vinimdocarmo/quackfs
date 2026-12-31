@@ -6,7 +6,7 @@ was revised to the two-slice mount scope in [#85](https://github.com/vinimdocarm
 **Branch:** this spec lives on the `blood` branch only. `main` stays the Go implementation.
 
 The original FUSE integration described below used libfuse3. The Blood
-executable now uses bfuser v0.0.5 with Blood 0.0.27; see
+executable now uses bfuser v0.0.6 with Blood 0.0.27; see
 [the integration proof](../docs/bfuser-integration-spike.md). The mount slices
 and their acceptance criteria still apply.
 

@@ -13,13 +13,13 @@ as a helper for unprivileged mounts and external unmounts.
 | Repository | Revision |
 |---|---|
 | QuackFS | Blood baseline `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`, adapter implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, and proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
-| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.5`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.5) at `ed7a452314a9c0e96b58a47ab16e82e3b1c10ed3`, using Blood 0.0.27. |
+| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.6`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.6) at `b026fe4281f18bd839f2df912cd28f753c1880c9`, using Blood 0.0.27. |
 | Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509`. |
 | Go oracles | Unchanged `tests/parity/oracle.lock`: read `388430245322a23799eaab1acc2b7a6e2bd0e2f5`; write `0d3875af14af9d274f106fdd95d4d27dbd61f09b`. |
 
 The original run used a commit-pinned local Git mirror in a Linux arm64
 devcontainer with PostgreSQL, `/dev/fuse`, and disposable LocalStack state.
-The manifest now uses the canonical HTTPS tag `v0.0.5`, with `allow_ffi: true`,
+The manifest now uses the canonical HTTPS tag `v0.0.6`, with `allow_ffi: true`,
 `allow_callbacks: ["bfuser_mount_helper_reap_entry"]`, and grants for `.Clock`,
 `.Env`, `.Fs`, `.Process`, `.Scheduler`, and `.Stdio`.
 Blood 0.0.27 also requires direct dependencies on packages the QuackFS code names
@@ -27,7 +27,8 @@ directly, so `http` is declared by the app, `objectstore`, and `wiring`, the app
 also declares `s3` and `storage`, and `qpg`, `metadata`, `snapshotcommit`,
 `storage`, and `wiring` declare the `crypto` and `tls` capabilities they use.
 Root `Grant` entries declare `source: .Blood`.
-The [bfuser v0.0.5 fetched-consumer run](https://github.com/vinimdocarmo/bfuser/actions/runs/52950620017)
+The [bfuser v0.0.6 live Linux CI](https://github.com/vinimdocarmo/bfuser/actions/runs/52999210806)
+and [post-tag fetched-consumer run](https://github.com/vinimdocarmo/bfuser/actions/runs/53007543863)
 verified anonymous GitHub fetch, matching tag and commit locks, and real mounts
 on x86-64 and arm64.
 
@@ -40,8 +41,9 @@ on x86-64 and arm64.
 | Signal or external unmount leaves workers or mount behind | **Pass.** A pure-Blood `std.sys.Signals` watcher (SIGINT/SIGTERM) is opened before background threads start and the supervisor waits on it. The supervisor closes admission, cancels and drains admitted requests while the session can still send, then joins and unmounts using the public mount owner. Both idle signals exited zero with no mount left; full-queue SIGTERM drained in **0.017 s** against a three-second bound. Explicit `fusermount3 -u` also passed. The watcher query preserves inherited `SIG_IGN`; the gates exercise the default disposition. `SessionControl.stop` alone would neither handle a process signal nor cancel the app's outstanding storage scopes. |
 | Failed entry/create delivery leaks a lookup reference | **Stock `Connection.Linux` control retains a reference; app-owned `Connection` passes on the same bfuser.** The native proof dispatches typed replies through the real bfuser `Session` and `flush_replies`, using Linux `writev` with `/dev/null` for a successful initial lookup and an invalid fd for deterministic `EBADF`. The app takes its bookkeeping record before the write, keeps the reference counted for concurrent kernel `FORGET`, and on an unsuccessful send subtracts exactly one reference. Both a failed `LOOKUP` and a failed `CREATE` left the earlier reference intact; `FORGET` removed it. The create callback still ran once. Each failing request took one send attempt; a second flush found no reply. With the stock transport plus the same adapter callbacks, `FlushReport` counted the failed write but the live app inode reference remained. |
 
-The transport wrapper uses the public `LinuxConnection` receive, timeout and
-vectored write operations over one shared descriptor. `Reply.complete()`
+The transport wrapper uses the public `LinuxConnection` `read_request_into`,
+`read_request_timeout_into`, and `write_encoded_frame` operations over one shared
+descriptor. `Reply.complete()`
 reports enqueue, and `Reply.abandon()` produces an `EIO` completion; neither
 reports a device write. The wrapper distinguishes full writes accepted by the
 device from errno, short writes and encoded error replies. Acceptance by the
@@ -72,14 +74,14 @@ result would be an additive Blood extension, not a prerequisite here.
 - Native send and early-interrupt proof:
   `blood/apps/quackfs/bfuser_mount_tests.blood` passed with three intentional
   kernel write failures.
-- Tagged-dependency rerun with bfuser `v0.0.4` and Blood 0.0.27:
+- Tagged-dependency rerun with bfuser `v0.0.6` and Blood 0.0.27:
   fresh `blood pkg fetch` and frozen lock verification passed. `make test`
-  passed with FUSE enabled, `make build-blood` passed, and `make test-blood`
-  and `make test-blood-tsan` each passed **50/50**. The unchanged parity gates
-  passed: **18** read acceptance assertions and **8** write-and-checkpoint
-  outcomes. Summaries are under
-  `.parity-artifacts/read-mount-20261230-111036/` and
-  `.parity-artifacts/write-and-checkpoint-20261230-111045/`.
+  passed with FUSE enabled, `make check-blood build-blood` passed, and
+  `make test-blood` and `make test-blood-tsan` each passed **50/50**. The
+  unchanged parity gates passed: **18** read acceptance assertions and **8**
+  write-and-checkpoint outcomes. Summaries are under
+  `.parity-artifacts/read-mount-20261231-174407/` and
+  `.parity-artifacts/write-and-checkpoint-20261231-174416/`.
 
 From a [running QuackFS devcontainer](../README.md#terminal-or-coding-agent)
 with PostgreSQL, LocalStack, DuckDB, and `/dev/fuse`:
