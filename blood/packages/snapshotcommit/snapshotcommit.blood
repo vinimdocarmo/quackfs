@@ -1,0 +1,309 @@
+/// Snapshot Commit state machine and Candidate digest.
+namespace snapshotcommit;
+
+pub enum Checkpoint {
+    Named,
+    Wal(Option<[u8; 32]>),
+}
+
+pub struct Candidate {
+    pub database_file_id: u64,
+    pub filename: str,
+    pub tag: str,
+    pub checkpoint: Checkpoint,
+    pub data: std.bytes.Bytes,
+    pub chunks: Vec<model.Chunk>,
+}
+
+pub fn candidate_digest(data: [u8], chunks: [model.Chunk]) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    let encoded = std.bytes.Bytes.with_capacity(32u64)
+    encoded.push_u64_be(data.len())
+    hash.update(encoded)
+    hash.update(data)
+    for chunk in chunks {
+        encoded.clear()
+        encoded.push_u64_be(chunk.snapshot_layer_range[0])
+        encoded.push_u64_be(chunk.snapshot_layer_range[1])
+        encoded.push_u64_be(chunk.database_file_range[0])
+        encoded.push_u64_be(chunk.database_file_range[1])
+        hash.update(encoded)
+    }
+    hash.finish()
+}
+
+pub struct SnapshotCommit {
+    pub snapshot_layer_id: u64,
+    pub version_tag_id: u64,
+    pub tag: str,
+    pub from_wal: bool,
+}
+
+pub struct Outcome {
+    pub candidate_commit_reconciled: bool,
+    pub completion: Result<Option<SnapshotCommit>, model.DomainError>,
+}
+
+struct UncertainCommit {
+    commit: SnapshotCommit,
+    digest: [u8; 32],
+    chunks: Vec<model.Chunk>,
+}
+
+/// One Writer per Database File; its caller holds the file gate.
+pub struct Writer {
+    priv uncertain: Option<UncertainCommit> = .None,
+    priv tag_committed_on_retry: bool = false,
+}
+
+pub fn Writer.new() -> Writer {
+    Writer {}
+}
+
+pub fn Writer.has_uncertain(writer: Writer) -> bool {
+    writer.uncertain.is_some()
+}
+
+fn Writer.reconcile_locked(mut writer: Writer, mut tx: qpg.Tx, file_id: u64) -> Option<UncertainCommit> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { model.DomainError } {
+    tx.advisory_xact_lock_i64(file_id)?
+    let .Some(uncertain) = writer.uncertain else { return .None }
+    let layer_id = metadata.get_snapshot_layer_id_by_database_file_and_version_tag_id(
+        mut tx, file_id, uncertain.commit.version_tag_id,
+    ) catch {
+        model.DomainError.NotFound => 0u64,
+        e => fail e,
+    }
+    let matches = layer_id == uncertain.commit.snapshot_layer_id
+    let previous = std.mem.replace(mut writer.uncertain, .None)
+    if matches {
+        return previous
+    }
+    .None
+}
+
+pub fn Writer.reconcile(mut writer: Writer, pool: qpg.Pool, file_id: u64) -> bool needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} fails { model.DomainError } {
+    let tx = pool.begin_write()?
+    defer pool.finish(move tx)
+    writer.reconcile_locked(mut tx, file_id)?.is_some()
+}
+
+pub fn uuid() -> str needs { std.sys.Random } fails { model.DomainError } {
+    let id = try { std.Uuid.v4()? } catch {
+        e => fail model.backend_io("failed to generate UUID: ${std.text.show(e)}"),
+    }
+    id.text()
+}
+
+enum Attempt {
+    Reserved,
+    Finished(Option<SnapshotCommit>),
+}
+
+enum CommitPhase {
+    Reservation,
+    Snapshot,
+}
+
+pub fn Writer.commit(mut writer: Writer, pool: qpg.Pool, candidate: Candidate) -> Outcome needs {
+    objectstore.ObjectStore,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    commit_with(mut writer, pool, candidate, |mut tx: qpg.Tx, _phase: CommitPhase| -> Result<(), model.DomainError> {
+        try tx.commit()
+    })
+}
+
+priv fn commit_with(
+    mut writer: Writer, pool: qpg.Pool, candidate: Candidate,
+    send_commit: |mut qpg.Tx, CommitPhase| -> Result<(), model.DomainError> from { send_commit },
+) -> Outcome needs {
+    objectstore.ObjectStore,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let digest = candidate_digest(candidate.data, candidate.chunks)
+    let confirmed = false
+    loop {
+        let attempt = try writer.attempt(pool, candidate, digest, mut confirmed, send_commit)
+        match move attempt {
+            .Ok(.Reserved) => (),
+            .Ok(.Finished(commit)) => {
+                if commit.is_some() && candidate.checkpoint is Checkpoint.Named {
+                    writer.tag_committed_on_retry = false
+                }
+                return Outcome { candidate_commit_reconciled: confirmed, completion: .Ok(move commit) }
+            }
+            .Err(e) => {
+                if confirmed {
+                    writer.tag_committed_on_retry = true
+                }
+                return Outcome { candidate_commit_reconciled: confirmed, completion: .Err(move e) }
+            }
+        }
+    }
+}
+
+fn Writer.attempt(
+    mut writer: Writer, pool: qpg.Pool, candidate: Candidate, digest: [u8; 32], mut confirmed: bool,
+    send_commit: |mut qpg.Tx, CommitPhase| -> Result<(), model.DomainError> from { send_commit },
+) -> Attempt needs {
+    objectstore.ObjectStore,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} fails { model.DomainError } {
+    let tx = pool.begin_write()?
+    defer pool.finish(move tx)
+    let file_id = candidate.database_file_id
+    let from_wal = candidate.checkpoint is Checkpoint.Wal(_)
+    let reconciled = writer.reconcile_locked(mut tx, file_id)?
+    if reconciled is .Some(previous) {
+        let same_candidate = previous.digest == digest && previous.chunks == candidate.chunks
+        confirmed = confirmed || same_candidate
+        let matches = if from_wal {
+            previous.commit.from_wal && same_candidate
+        } else {
+            previous.commit.tag == candidate.tag
+        }
+        if matches {
+            return .Finished(.Some(SnapshotCommit {
+                snapshot_layer_id: previous.commit.snapshot_layer_id,
+                version_tag_id: previous.commit.version_tag_id,
+                tag: previous.commit.tag.clone(),
+                from_wal: previous.commit.from_wal,
+            }))
+        }
+    }
+    if candidate.checkpoint is Checkpoint.Wal(fingerprint) {
+        let generation = metadata.find_wal_generation(mut tx, file_id)?
+        if generation is .Some(previous) && previous.matches(digest, fingerprint) {
+            confirmed = confirmed || previous.candidate_digest == digest
+            return .Finished(.Some(SnapshotCommit {
+                snapshot_layer_id: previous.snapshot_layer_id,
+                version_tag_id: previous.version_tag_id,
+                tag: previous.tag.clone(),
+                from_wal: true,
+            }))
+        }
+    }
+
+    check_head(mut tx, file_id, candidate.filename, .Checkpoint)?
+    if metadata.find_version_tag_id(mut tx, file_id, candidate.tag)?.is_some() {
+        fail model.DomainError.Conflict { detail: "Version Tag \"${candidate.tag}\" already exists for file ${candidate.filename}" }
+    }
+    let has_data = !candidate.data.is_empty()
+    if !has_data && (from_wal || candidate.tag.is_empty() || !writer.tag_committed_on_retry) {
+        return .Finished(.None)
+    }
+
+    let reservation: Option<str> = .None
+    if has_data {
+        let request_key = if from_wal { "wal".clone() } else { "version_tag:${candidate.tag}" }
+        let key = metadata.ReservationKey { database_file_id: file_id, request_key, digest }
+        reservation = metadata.find_reservation(mut tx, key)?
+        if reservation.is_none() {
+            metadata.reserve(mut tx, uuid()?, key)?
+            match move send_commit(mut tx, .Reservation) {
+                .Ok(()) => (),
+                .Err(model.DomainError.Canceled) => fail model.DomainError.Canceled,
+                .Err(e) => fail model.backend_postgres("failed to commit Reservation: ${e.message()}"),
+            }
+            return .Reserved
+        }
+    }
+
+    let commit = publish(mut tx, candidate, digest, reservation)?
+    match move send_commit(mut tx, .Snapshot) {
+        .Ok(()) => (),
+        .Err(e) => {
+            writer.uncertain = .Some(UncertainCommit { commit, digest, chunks: candidate.chunks.clone() })
+            if e is model.DomainError.Canceled {
+                fail model.DomainError.Canceled
+            }
+            fail model.backend_postgres("failed to commit transaction: ${e.message()}")
+        },
+    }
+    .Finished(.Some(commit))
+}
+
+pub fn check_head(mut tx: qpg.Tx, file_id: u64, filename: str, operation: model.ReadOnlyOperation) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
+    match try metadata.get_head_version_tag(mut tx, file_id) {
+        .Ok(head) => fail model.read_only_for(filename, head.tag, operation),
+        .Err(model.DomainError.NotFound) => (),
+        .Err(e) => fail e,
+    }
+}
+
+fn publish(mut tx: qpg.Tx, candidate: Candidate, digest: [u8; 32], reservation: Option<str>) -> SnapshotCommit needs {
+    objectstore.ObjectStore, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { model.DomainError } {
+    let key = match reservation {
+        .Some(id) => "snapshot_layers/$id",
+        .None => "",
+    }
+    let version_tag_id = metadata.insert_version_tag(mut tx, candidate.tag)?
+    let snapshot_layer_id = metadata.insert_snapshot_layer(mut tx, version_tag_id, key)?
+    if reservation.is_some() {
+        objectstore.ObjectStore.put_object(key, candidate.data)?
+    }
+    let file_id = candidate.database_file_id
+    metadata.add_layer_reference(mut tx, file_id, snapshot_layer_id)?
+    if reservation is .Some(id) {
+        let chunks: Vec<model.Chunk> = []
+        for chunk in candidate.chunks {
+            if chunk.gap {
+                let cuts = metadata.visible_chunks(mut tx, file_id, 0u64, chunk.database_file_range)?
+                for span in subtract_ranges(chunk.database_file_range, cuts) {
+                    let start = chunk.snapshot_layer_range[0] + (span[0] - chunk.database_file_range[0])
+                    chunks.push(model.Chunk {
+                        snapshot_layer_range: [start, start + (span[1] - span[0])],
+                        database_file_range: span,
+                    })
+                }
+            } else {
+                chunks.push(chunk.clone())
+            }
+        }
+        for chunk in chunks {
+            metadata.insert_chunk(mut tx, snapshot_layer_id, chunk)?
+        }
+        metadata.delete_reservation(mut tx, id)?
+    }
+    if candidate.checkpoint is Checkpoint.Wal(fingerprint) {
+        metadata.record_wal_generation(mut tx, file_id, metadata.WalGeneration {
+            fingerprint,
+            candidate_digest: digest,
+            snapshot_layer_id,
+            version_tag_id,
+            tag: candidate.tag.clone(),
+        })?
+    }
+    SnapshotCommit { snapshot_layer_id, version_tag_id, tag: candidate.tag.clone(), from_wal: candidate.checkpoint is Checkpoint.Wal(_) }
+}
+
+fn subtract_ranges(base: [u64; 2], cuts: [model.Chunk]) -> Vec<[u64; 2]> {
+    let intervals: Vec<[u64; 2]> = []
+    for chunk in cuts {
+        let start = std.num.max(base[0], chunk.database_file_range[0])
+        let end = std.num.min(base[1], chunk.database_file_range[1])
+        if start < end {
+            intervals.push([start, end])
+        }
+    }
+    intervals.sort_by(|a: [u64; 2], b: [u64; 2]| -> Ordering {
+        if a[0] < b[0] { .Less } else if a[0] > b[0] { .Greater } else { .Equal }
+    })
+    let remaining: Vec<[u64; 2]> = []
+    let cursor = base[0]
+    for interval in intervals {
+        if cursor < interval[0] {
+            remaining.push([cursor, interval[0]])
+        }
+        cursor = std.num.max(cursor, interval[1])
+    }
+    if cursor < base[1] {
+        remaining.push([cursor, base[1]])
+    }
+    remaining
+}

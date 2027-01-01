@@ -1,0 +1,240 @@
+/// Integration tests for Snapshot history, Head mutations, and Clone.
+namespace storage;
+
+fn snapshot_tag_ids(pool: qpg.Pool, name: str, prefix: str) -> (u64, u64, u64, u64, u64) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} fails { model.DomainError } {
+    let _ = cleanup_fixture(pool, name, prefix)?
+    let file_id = insert_returning_id(
+        pool,
+        "INSERT INTO database_files (name) VALUES ($1) RETURNING id",
+        [qpg.param_text(name)],
+    )?
+    let v1 = insert_returning_id(
+        pool,
+        "INSERT INTO version_tags (tag, created_at) VALUES ($1, TIMESTAMP '2026-12-20 10:11:12.345678') RETURNING id",
+        [qpg.param_text("${prefix}v1")],
+    )?
+    let v2 = insert_returning_id(
+        pool,
+        "INSERT INTO version_tags (tag, created_at) VALUES ($1, NULL) RETURNING id",
+        [qpg.param_text("${prefix}v2")],
+    )?
+    let l1 = insert_returning_id(
+        pool,
+        "INSERT INTO snapshot_layers (version_tag_id, object_key) VALUES ($1, $2) RETURNING id",
+        [qpg.param_int(v1.to_i64()), qpg.param_text("snapshot_layers/${prefix}v1")],
+    )?
+    let l2 = insert_returning_id(
+        pool,
+        "INSERT INTO snapshot_layers (version_tag_id, object_key) VALUES ($1, $2) RETURNING id",
+        [qpg.param_int(v2.to_i64()), qpg.param_text("snapshot_layers/${prefix}v2")],
+    )?
+    let _ = pool.exec(
+        "INSERT INTO layer_references (database_file_id, snapshot_layer_id) VALUES ($1, $2), ($1, $3)",
+        [qpg.param_int(file_id.to_i64()), qpg.param_int(l1.to_i64()), qpg.param_int(l2.to_i64())],
+    )?
+    insert_chunk(pool, l1, "[0,4)", "[0,4)")?
+    insert_chunk(pool, l2, "[0,6)", "[0,6)")?
+    (file_id, v1, v2, l1, l2)
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "snapshot history is newest-first with Head from one transaction view" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let mgr = Manager.new(setup_pool(1u64)?)
+        defer Manager.close(move mgr)
+        let prefix = "hist-${snapshotcommit.uuid()?}-"
+        let name = "${prefix}.duckdb"
+        let (file_id, v1, _v2, _l1, _l2) = snapshot_tag_ids(ctrl, name, prefix)?
+        defer {
+            let _ = try cleanup_fixture(ctrl, name, prefix)
+        }
+        let (tags, head) = mgr.get_snapshot_history(name)?
+        assert tags.len() == 2u64
+        assert tags[0u64].tag == "${prefix}v2"
+        assert tags[1u64].tag == "${prefix}v1"
+        assert tags[0u64].created_at.len() == 0u64
+        assert tags[1u64].created_at.starts_with("2026-12-20 10:11:12")
+        assert head == ""
+
+        mgr.set_head(name, "${prefix}v1")?
+        let (tags2, head2) = mgr.get_snapshot_history(name)?
+        assert tags2.len() == 2u64
+        assert head2 == "${prefix}v1"
+
+        mgr.set_head(name, "${prefix}v2")?
+        let (_tags3, head3) = mgr.get_snapshot_history(name)?
+        assert head3 == "${prefix}v2"
+
+        mgr.delete_head(name)?
+        let (_tags4, head4) = mgr.get_snapshot_history(name)?
+        assert head4 == ""
+        // Deleting an absent Head succeeds; setting an unknown tag or Database File fails.
+        mgr.delete_head(name)?
+        let missing_tag: Result<(), model.DomainError> = try { Result.Ok(mgr.set_head(name, "nope")?) } catch { e => Result.Err(move e) }
+        assert missing_tag is Result.Err
+        let missing_file: Result<(), model.DomainError> = try { Result.Ok(mgr.set_head("missing-${prefix}.duckdb", "${prefix}v1")?) } catch { e => Result.Err(move e) }
+        assert missing_file is Result.Err
+        let _ = file_id
+        let _ = v1
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "Head mutations wait on the WAL and Database File advisory locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let prefix = "locks-${snapshotcommit.uuid()?}-"
+        let name = "${prefix}.duckdb"
+        let (file_id, _v1, _v2, _l1, _l2) = snapshot_tag_ids(ctrl, name, prefix)?
+        defer {
+            let _ = try cleanup_fixture(ctrl, name, prefix)
+        }
+        let config = test_pg_config(1u64)
+        config.lock_timeout_ms = 100u64
+        let mgr = Manager.new(qpg.Pool.open(config)?)
+        defer Manager.close(move mgr)
+
+        mgr.set_head(name, "${prefix}v1")?
+        let (_, h1) = mgr.get_snapshot_history(name)?
+        assert h1 == "${prefix}v1"
+        mgr.set_head(name, "${prefix}v2")?
+        let (_, h2) = mgr.get_snapshot_history(name)?
+        assert h2 == "${prefix}v2"
+        mgr.delete_head(name)?
+        let (_, h3) = mgr.get_snapshot_history(name)?
+        assert h3 == ""
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "Head mutations time out while WAL Head advisory lock is held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let prefix = "locks-${snapshotcommit.uuid()?}-"
+        let name = "${prefix}.duckdb"
+        let (_file_id, _v1, _v2, _l1, _l2) = snapshot_tag_ids(ctrl, name, prefix)?
+        defer { let _ = try cleanup_fixture(ctrl, name, prefix) }
+        let config = test_pg_config(1u64)
+        config.lock_timeout_ms = 100u64
+        let mgr = Manager.new(qpg.Pool.open(config)?)
+        defer Manager.close(move mgr)
+
+        {
+            let holder = ctrl.begin_write()?
+            defer ctrl.finish(move holder)
+            let _ = holder.query_all("SELECT pg_advisory_xact_lock(5718348::integer, hashtext($1))", [qpg.param_text(name)])?
+            let res: Result<(), model.DomainError> = try { Result.Ok(mgr.set_head(name, "${prefix}v1")?) } catch { e => Result.Err(move e) }
+            assert res is Result.Err
+        }
+        mgr.set_head(name, "${prefix}v1")?
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "Head mutations time out while Database File advisory lock is held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
+        let ctrl = setup_pool(1u64)?
+        defer qpg.Pool.close(move ctrl)
+        let prefix = "locks-${snapshotcommit.uuid()?}-"
+        let name = "${prefix}.duckdb"
+        let (file_id, _v1, _v2, _l1, _l2) = snapshot_tag_ids(ctrl, name, prefix)?
+        defer { let _ = try cleanup_fixture(ctrl, name, prefix) }
+        let config = test_pg_config(1u64)
+        config.lock_timeout_ms = 100u64
+        let mgr = Manager.new(qpg.Pool.open(config)?)
+        defer Manager.close(move mgr)
+
+        {
+            let holder = ctrl.begin_write()?
+            defer ctrl.finish(move holder)
+            let _ = holder.query_all("SELECT pg_advisory_xact_lock($1::BIGINT)", [qpg.param_int(file_id.to_i64())])?
+            let set_res: Result<(), model.DomainError> = try { Result.Ok(mgr.set_head(name, "${prefix}v2")?) } catch { e => Result.Err(move e) }
+            assert set_res is Result.Err
+            let del_res: Result<(), model.DomainError> = try { Result.Ok(mgr.delete_head(name)?) } catch { e => Result.Err(move e) }
+            assert del_res is Result.Err
+        }
+        mgr.set_head(name, "${prefix}v2")?
+        mgr.delete_head(name)?
+    }
+}
+
+@tag("integration")
+@timeout(ms: 30000)
+test "clone copies Layer References up to the explicit Version Tag without reading objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
+        let ctrl = setup_pool(3u64)?
+        defer qpg.Pool.close(move ctrl)
+        let mgr = Manager.new(setup_pool(2u64)?)
+        defer Manager.close(move mgr)
+        let prefix = "clone-${snapshotcommit.uuid()?}-"
+        let name = "${prefix}.duckdb"
+        let target = "${prefix}-target.duckdb"
+        let (source_id, _v1, _v2, l1, l2) = snapshot_tag_ids(ctrl, name, prefix)?
+        defer {
+            let _ = try cleanup_fixture(ctrl, target, "${prefix}clone-")
+            let _ = try cleanup_fixture(ctrl, name, prefix)
+        }
+        let v1_obj: Vec<u8> = bytes_of(b"V1OK")
+        let v2_obj: Vec<u8> = bytes_of(b"V2DATA")
+        objectstore.MemoryObjectCtrl.put_raw("snapshot_layers/${prefix}v1", v1_obj.view_of())
+        objectstore.MemoryObjectCtrl.put_raw("snapshot_layers/${prefix}v2", v2_obj.view_of())
+
+        // Pin the source to v2: cloning still uses the explicit v1 tag.
+        set_head(ctrl, source_id, _v2)?
+        mgr.clone_database_file(name, target, "${prefix}v1")?
+
+        let (tags, head) = mgr.get_snapshot_history(target)?
+        assert tags.len() == 1u64
+        assert tags[0u64].tag == "${prefix}v1"
+        assert head == ""
+        let want = bytes_of(b"V1OK")
+        assert mgr.read_file(target, 0u64, 10u64)? == want
+
+        let refs: Vec<qpg.Row> = ctrl.query_all(
+            "SELECT snapshot_layer_id FROM layer_references WHERE database_file_id = (SELECT id FROM database_files WHERE name = $1)",
+            [qpg.param_text(target)],
+        )?
+        assert refs.len() == 1u64
+        assert refs[0u64].u64(0u64)? == l1
+        let _ = l2
+
+        // Target is writable independently of the pinned source.
+        mgr.write_file(target, b"NEW!", 0u64)?
+        mgr.checkpoint(target, "${prefix}clone-v1")?
+        assert mgr.read_file(target, 0u64, 10u64)? == bytes_of(b"NEW!")
+        assert mgr.read_file(name, 0u64, 10u64)? == bytes_of(b"V2DATA")
+
+        // Existing target and unknown tags fail with the Go-compatible messages.
+        let duplicate: Result<(), model.DomainError> = try {
+            Result.Ok(mgr.clone_database_file(name, target, "${prefix}v1")?)
+        } catch { e => Result.Err(move e) }
+        match duplicate {
+            Result.Err(e) => assert model.DomainError.message(e).contains("already exists"),
+            Result.Ok(_) => assert false,
+        }
+        let bad_tag: Result<(), model.DomainError> = try {
+            Result.Ok(mgr.clone_database_file(name, "${prefix}missing.duckdb", "nope")?)
+        } catch { e => Result.Err(move e) }
+        match bad_tag {
+            Result.Err(e) => assert model.DomainError.message(e).contains("Version Tag \"nope\" not found"),
+            Result.Ok(_) => assert false,
+        }
+        let bad_target: Result<(), model.DomainError> = try {
+            Result.Ok(mgr.clone_database_file(name, "bad.txt", "${prefix}v1")?)
+        } catch { e => Result.Err(move e) }
+        match bad_target {
+            Result.Err(e) => assert model.DomainError.message(e).contains("Invalid target filename"),
+            Result.Ok(_) => assert false,
+        }
+    }
+}

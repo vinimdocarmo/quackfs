@@ -1,0 +1,23 @@
+/// Pure tests for qpg defaults and startup option formatting.
+namespace qpg;
+
+test "qpg defaults match the pinned Go wiring and startup options format" {
+    assert DEFAULT_MAX_SIZE == 10u64
+    assert DEFAULT_ACQUIRE_TIMEOUT_MS == 5_000u64
+    let c: Config = Config {}
+    assert c.host == "localhost"
+    assert c.port == 5432u16
+    assert c.user == "postgres"
+    assert c.password == "password"
+    assert c.database == "quackfs"
+    assert c.sslmode is SslMode.Disable
+    assert c.max_size == 10u64
+    assert c.acquire_timeout_ms == 5_000u64
+    assert c.statement_timeout_ms == 0u64
+    assert c.lock_timeout_ms == 0u64
+    assert startup_options(c) == ""
+    let d: Config = Config { statement_timeout_ms: 250u64, lock_timeout_ms: 1_000u64 }
+    assert startup_options(d) == "-c statement_timeout=250 -c lock_timeout=1000"
+    let p: Param = param_text("hello")
+    assert p is Param.Text
+}

@@ -1,0 +1,169 @@
+namespace quackfs.bfmount
+
+priv const MAX_INODES: u64 = 1024
+priv const MAX_DIRS: u64 = 16
+priv const MAX_DIR_NAMES: u64 = 1024
+priv const ROOT: bfuser.values.INodeNo = bfuser.values.INodeNo { value: 1 }
+
+priv struct Inode {
+    name: str,
+    lookups: u64,
+}
+
+priv struct Pending {
+    interrupted: bool = false,
+    lookup_ref: Option<u64> = .None,
+}
+
+priv struct State {
+    capacity: u64,
+    stopping: bool,
+    pending: Map<u64, Pending>,
+    sending: u64,
+    inodes: Map<u64, Inode>,
+    names: Map<str, u64>,
+    dirs: Map<u64, Option<Vec<str>>>,
+    next_inode: u64,
+    next_dir: u64,
+    uid: u32,
+    gid: u32,
+}
+
+fn State.new(capacity: u64, uid: u32, gid: u32) -> State {
+    State {
+        capacity, uid, gid,
+        stopping: false,
+        pending: Map.new(),
+        sending: 0,
+        inodes: Map.new(),
+        names: Map.new(),
+        dirs: Map.new(),
+        next_inode: 2,
+        next_dir: 1,
+    }
+}
+
+fn State.intern(mut data: State, name: str) -> u64 {
+    if data.names.lookup(name) is .Some(ino) {
+        return ino
+    }
+    if data.inodes.len() == MAX_INODES {
+        let reclaim: Vec<u64> = []
+        data.inodes.for_each { ino, node =>
+            if node.lookups == 0 { reclaim.push(ino) }
+        }
+        for ino in reclaim {
+            State.forget(mut data, ino, 0)
+        }
+    }
+    if data.inodes.len() == MAX_INODES || data.next_inode == std.u64.MAX {
+        return 0
+    }
+    let ino = data.next_inode
+    data.next_inode += 1
+    data.inodes.insert(ino, Inode { name: name.clone(), lookups: 0 })
+    data.names.insert(name.clone(), ino)
+    ino
+}
+
+fn State.forget(mut data: State, ino: u64, refs: u64) {
+    if data.inodes.remove(ino) is .Some(node) {
+        if refs >= node.lookups {
+            let _ = data.names.remove(node.name)
+        } else {
+            node.lookups -= refs
+            data.inodes.insert(ino, move node)
+        }
+    }
+}
+
+fn State.reserve_lookup(mut data: State, id: u64, name: str) -> u64 {
+    if !data.pending.contains(id) {
+        return 0
+    }
+    let ino = State.intern(mut data, name)
+    if ino == 0 {
+        return 0
+    }
+    if data.inodes.remove(ino) is .Some(node) {
+        node.lookups += 1
+        data.inodes.insert(ino, move node)
+    }
+    if data.pending.remove(id) is .Some(pending) {
+        pending.lookup_ref = .Some(ino)
+        data.pending.insert(id, move pending)
+    }
+    ino
+}
+
+fn State.abandon_admission(mut data: State, id: u64) {
+    if data.pending.remove(id) is .Some(pending) {
+        if pending.lookup_ref is .Some(ino) {
+            State.forget(mut data, ino, 1)
+        }
+    }
+}
+
+/// Detach the bookkeeping before writev, since the kernel can reuse an answered ID.
+/// The request still occupies an admission slot until writev finishes.
+fn State.begin_send(mut data: State, id: u64) -> Option<Pending> {
+    let pending = data.pending.remove(id)
+    if pending.is_some() {
+        data.sending += 1
+    }
+    move pending
+}
+
+/// Keep the lookup counted before the write so a subsequent kernel FORGET sees it.
+/// A failed write, short write or encoded error rolls back just that reference.
+fn State.end_send(mut data: State, pending: Pending, delivered_entry: bool) {
+    data.sending -= 1
+    if !delivered_entry && pending.lookup_ref is .Some(ino) {
+        State.forget(mut data, ino, 1)
+    }
+}
+
+fn State.admitted(data: State) -> u64 {
+    data.pending.len() + data.sending
+}
+
+fn State.admit(mut data: State, id: u64) -> () fails { bfuser.errno.Errno } {
+    if data.stopping {
+        fail bfuser.errno.Errno.EINTR
+    }
+    if State.admitted(data) >= data.capacity {
+        fail bfuser.errno.Errno.EAGAIN
+    }
+    data.pending.insert(id, Pending {})
+}
+
+fn State.interrupt(mut data: State, id: u64) -> bool {
+    if data.pending.remove(id) is .Some(pending) {
+        pending.interrupted = true
+        data.pending.insert(id, move pending)
+        return true
+    }
+    false
+}
+
+fn request_stop(state: std.sync.Shared<std.sync.Mutex<State>>) {
+    std.sync.Shared.with_mutex(state, { mut data =>
+        data.stopping = true
+    })
+}
+
+fn interrupted(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex(state, { data =>
+        data.stopping || (data.pending.get_view(id) is .Some(request) && request.interrupted)
+    })
+}
+
+priv fn find_name(state: std.sync.Shared<std.sync.Mutex<State>>, ino: bfuser.values.INodeNo) -> Option<str> {
+    std.sync.Shared.with_mutex(state, { data =>
+        if data.inodes.get_view(ino.value) is .Some(node) {
+            .Some(node.name.clone())
+        } else {
+            .None
+        }
+    })
+}

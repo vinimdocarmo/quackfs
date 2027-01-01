@@ -1,0 +1,20 @@
+/// Blood `op` CLI: Snapshot history, Head mutations, and Clone over PostgreSQL metadata.
+Package {
+    name: "op"
+    src: "."
+    entry: "op.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "qpg", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "metadata", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "wiring", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

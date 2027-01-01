@@ -1,0 +1,876 @@
+/// Pure S3 protocol pieces: endpoint/key encoding, SigV4, bounded XML errors, and retry math.
+namespace s3;
+
+pub const DEFAULT_ENDPOINT: str = "http://localhost:4566";
+pub const DEFAULT_REGION: str = "us-east-1";
+pub const DEFAULT_BUCKET: str = "quackfs-bucket";
+pub const DEFAULT_ACCESS_KEY: str = "test";
+pub const DEFAULT_SECRET_KEY: str = "test";
+pub const DEFAULT_SESSION_TOKEN: str = "test";
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 3u64;
+pub const DEFAULT_RETRY_QUOTA: u64 = 500u64;
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 20_000u64;
+pub const BASE_TRANSIENT_MS: u64 = 50u64;
+pub const BASE_THROTTLE_MS: u64 = 1_000u64;
+pub const ERROR_BODY_ALLOWANCE: u64 = 65_536u64;
+
+pub struct Config {
+    pub endpoint: str = DEFAULT_ENDPOINT,
+    pub region_name: str = DEFAULT_REGION,
+    pub bucket_name: str = DEFAULT_BUCKET,
+    pub access_key: str = DEFAULT_ACCESS_KEY,
+    pub secret_key: str = DEFAULT_SECRET_KEY,
+    pub session_token: str = DEFAULT_SESSION_TOKEN,
+    pub max_attempts: u64 = DEFAULT_MAX_ATTEMPTS,
+    /// Per-client retry token budget; 0 disables the quota.
+    pub retry_quota: u64 = DEFAULT_RETRY_QUOTA,
+    pub max_backoff_ms: u64 = DEFAULT_MAX_BACKOFF_MS,
+}
+
+/// Clear secret material held by a config copy.
+pub fn Config.clear_secrets(mut config: Config) {
+    std.text.zeroize(mut config.secret_key)
+    std.text.zeroize(mut config.access_key)
+    std.text.zeroize(mut config.session_token)
+}
+
+@derive(Eq, Show)
+pub enum Kind {
+    Config { detail: str },
+    InvalidRange { detail: str },
+    Cancelled,
+    BodyTooLarge { seen: u64, max: u64 },
+    Transport { detail: str, retryable: bool },
+    BodyRead { detail: str },
+    Http {
+        status: u16,
+        code: str,
+        message: str,
+        request_id: str,
+        condition: str,
+        detail: str,
+    },
+    Xml { detail: str },
+}
+
+/// Structured S3 error. `context` holds an operation prefix such as
+/// "error retrieving data from S3: ".
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Kind,
+    pub context: str = "",
+}
+
+fn err(kind: Kind) -> Error {
+    Error { kind: kind.clone() }
+}
+
+fn with_context(e: Error, prefix: str) -> Error {
+    if e.context.len() > 0u64 {
+        return Error { kind: e.kind.clone(), context: "${prefix}${e.context}" }
+    }
+    Error { kind: e.kind.clone(), context: prefix.clone() }
+}
+
+pub fn Error.is_cancelled(e: Error) -> bool {
+    match e.kind {
+        Kind.Cancelled => true,
+        _ => false,
+    }
+}
+
+pub fn Error.status(e: Error) -> Option<u16> {
+    match e.kind {
+        Kind.Http { status, .. } => Option.Some(status),
+        _ => Option.None,
+    }
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e.kind {
+        Kind.Http { code, .. } => code.clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    let base: str = match e.kind {
+        Kind.Config { detail } => detail.clone(),
+        Kind.InvalidRange { detail } => detail.clone(),
+        Kind.Cancelled => "request canceled".clone(),
+        Kind.BodyTooLarge { seen, max } => "response body too large: seen ${seen}, max ${max}",
+        Kind.Transport { detail, .. } => detail.clone(),
+        Kind.BodyRead { detail } => detail.clone(),
+        Kind.Http { status, code, message, request_id, condition, detail } => {
+            let out: str = ""
+            out.push("S3 error status=$status")
+            if code.len() > 0u64 {
+                out.push(" code=$code")
+            }
+            if message.len() > 0u64 {
+                out.push(" message=$message")
+            }
+            if request_id.len() > 0u64 {
+                out.push(" request_id=$request_id")
+            }
+            if condition.len() > 0u64 {
+                out.push(" condition=$condition")
+            }
+            if detail.len() > 0u64 {
+                out.push(" detail=$detail")
+            }
+            out
+        }
+        Kind.Xml { detail } => detail.clone(),
+    }
+    if e.context.len() > 0u64 {
+        "${e.context}${base}"
+    } else {
+        base
+    }
+}
+
+pub fn Kind.describe(k: Kind) -> str {
+    Error.message(Error { kind: k.clone() })
+}
+
+fn config_error(detail: str) -> Error {
+    err(Kind.Config { detail: detail.clone() })
+}
+
+priv fn parse_endpoint(endpoint: str) -> Result<http.Url, Error> {
+    let parsed: Result<http.Url, http.BadUrl> = try {
+        .Ok(http.parse_url(endpoint)?)
+    } catch { e => .Err(e) }
+    match move parsed {
+        .Ok(u) => Result.Ok(u),
+        .Err(_) => Result.Err(config_error("invalid S3 endpoint")),
+    }
+}
+
+/// Build the Reactor transport policy from the configured endpoint. Cleartext HTTP
+/// opts into private IPs for LocalStack; public HTTPS stays fail-closed.
+pub fn Config.reactor_config(config: Config) -> Result<http.ClientReactorConfig, Error> {
+    let base: http.Url = parse_endpoint(config.endpoint)?
+    let allow_http: bool = base.scheme is http.Scheme.Http
+    let host_lower: str = std.text.ascii_lower_str(base.host)
+    let loopback: bool = host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "::1"
+    let cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+        .with_allow_http(allow_http)
+        .with_allow_private_ips(loopback || allow_http)
+    Result.Ok(cfg)
+}
+
+pub fn Config.validate(config: Config) -> Result<(), Error> {
+    if config.endpoint.len() == 0u64 {
+        return Result.Err(config_error("missing S3 endpoint"))
+    }
+    let _base: http.Url = parse_endpoint(config.endpoint)?
+    if config.region_name.len() == 0u64 {
+        return Result.Err(config_error("missing AWS region"))
+    }
+    if config.bucket_name.len() == 0u64 {
+        return Result.Err(config_error("missing S3 bucket name"))
+    }
+    if config.access_key.len() == 0u64 || config.secret_key.len() == 0u64 {
+        return Result.Err(config_error("missing S3 credentials"))
+    }
+    if config.max_attempts == 0u64 {
+        return Result.Err(config_error("max_attempts must be at least 1"))
+    }
+    Result.Ok(())
+}
+
+fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+        (b >= 'a' && b <= 'z') ||
+        (b >= '0' && b <= '9') ||
+        b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 65u8 + n - 10u8 }
+}
+
+/// RFC 3986 unreserved unchanged, every other byte uppercase %XX, '/' preserved.
+pub fn encode_uri_path(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len() + 16u64)
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if is_unreserved(b) || b == '/' {
+            out.push(raw[i..i + 1u64])
+        } else {
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push("%")
+            out.push(std.text.from_scalar(hex_upper(hi).to_u32()))
+            out.push(std.text.from_scalar(hex_upper(lo).to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// RFC 3986 unreserved unchanged, every other byte uppercase %XX (including '/').
+pub fn encode_uri_component(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len() + 16u64)
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if is_unreserved(b) {
+            out.push(raw[i..i + 1u64])
+        } else {
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push("%")
+            out.push(std.text.from_scalar(hex_upper(hi).to_u32()))
+            out.push(std.text.from_scalar(hex_upper(lo).to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Path-style object URL: endpoint prefix + /bucket/encoded-key.
+pub fn build_object_url(config: Config, key: str) -> Result<str, Error> {
+    let base: http.Url = parse_endpoint(config.endpoint)?
+    let origin: str = http.origin(base)
+    let raw_target: str = base.target.clone()
+    let prefix_target: str = if raw_target.len() == 0u64 || raw_target == "/" {
+        "".clone()
+    } else {
+        let end: u64 = if raw_target.ends_with("/") { raw_target.len() - 1u64 } else { raw_target.len() }
+        let trimmed: str = raw_target[0u64..end].clone()
+        if trimmed == "/" { "".clone() } else { trimmed }
+    }
+    let encoded_key: str = encode_uri_path(key)
+    let encoded_bucket: str = encode_uri_component(config.bucket_name)
+    Result.Ok("${origin}${prefix_target}/${encoded_bucket}/${encoded_key}")
+}
+
+/// Sort and encode canonical query parameters.
+pub fn canonical_query(pairs: Vec<(str, str)>) -> str {
+    let encoded: Vec<(str, str)> = Vec.with_capacity<(str, str)>(pairs.len())
+    for p in pairs {
+        encoded.push((encode_uri_component(p.0), encode_uri_component(p.1)))
+    }
+    let n: u64 = encoded.len()
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (str, str) = encoded[j - 1u64].clone()
+            let cur: (str, str) = encoded[j].clone()
+            if prev.0 > cur.0 || (prev.0 == cur.0 && prev.1 > cur.1) {
+                encoded[j - 1u64] = cur
+                encoded[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let out: str = ""
+    for i in 0u64..n {
+        if i > 0u64 { out.push("&") }
+        out.push(encoded[i].0.clone())
+        out.push("=")
+        out.push(encoded[i].1.clone())
+    }
+    out
+}
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Signed {
+    pub url: str,
+    pub headers: Vec<Header>,
+    pub amz_date: str,
+}
+
+fn is_ascii_lower_or_digit(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+fn lower_name(s: str) -> Result<str, Error> {
+    let out: str = std.text.with_capacity(s.len())
+    let bs: [u8] = s
+    for b in bs {
+        let l: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if !(is_ascii_lower_or_digit(l) || l == '-' || l == '_' || l == '.') {
+            return Result.Err(config_error("invalid header name"))
+        }
+        out.push(std.text.from_scalar(l.to_u32()))
+    }
+    if out.len() == 0u64 {
+        return Result.Err(config_error("empty header name"))
+    }
+    Result.Ok(out)
+}
+
+fn validate_header_value(value: str) -> Result<(), Error> {
+    let bs: [u8] = value
+    for b in bs {
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            return Result.Err(config_error("invalid header value"))
+        }
+    }
+    Result.Ok(())
+}
+
+fn normalize_header_value(value: str) -> str {
+    let out: str = ""
+    let bs: [u8] = value
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    let in_ws: bool = true
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ' ' || b == '\t' {
+            if !in_ws && out.len() > 0u64 { out.push(" ") }
+            in_ws = true
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+            in_ws = false
+        }
+        i += 1u64
+    }
+    if out.ends_with(" ") {
+        out[0u64..out.len() - 1u64].clone()
+    } else {
+        out
+    }
+}
+
+fn is_reserved_auth_header(name: str) -> bool {
+    name == "host" ||
+        name == "authorization" ||
+        name == "x-amz-date" ||
+        name == "x-amz-content-sha256" ||
+        name == "x-amz-security-token"
+}
+
+fn host_from_url(u: http.Url) -> str {
+    let out: str = std.text.with_capacity(u.host.len() + 8u64)
+    out.push(u.host)
+    let default_port: u16 = match u.scheme {
+        http.Scheme.Http => 80u16,
+        http.Scheme.Https => 443u16,
+    }
+    if u.port != default_port {
+        out.push(":")
+        out.push_u64(u.port.to_u64())
+    }
+    out
+}
+
+fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn empty_payload_hash() -> str {
+    sha256_hex(b"")
+}
+
+/// Sign one request with SigV4. `extra_headers` are the request headers to sign;
+/// reserved auth/host headers and duplicates are rejected.
+pub fn sign_request(
+    config: Config,
+    method: str,
+    url: str,
+    extra_headers: Vec<Header>,
+    payload_hash: str,
+    amz_date: str,
+) -> Result<Signed, Error> {
+    Config.validate(config)?
+    if amz_date.len() != 16u64 || !amz_date.ends_with("Z") {
+        return Result.Err(config_error("invalid x-amz-date"))
+    }
+    let parsed: http.Url = match parse_endpoint(url) {
+        Result.Ok(u) => u,
+        Result.Err(_) => return Result.Err(config_error("invalid request URL")),
+    }
+    let target: str = parsed.target.clone()
+    let qpos: u64 = target.find("?") ?? target.len()
+    let canonical_uri: str = if qpos == 0u64 { "/".clone() } else { target[0u64..qpos].clone() }
+    let raw_query: str = if qpos < target.len() { target[qpos + 1u64..target.len()].clone() } else { "".clone() }
+
+    let host_header: str = host_from_url(parsed)
+    let headers: Vec<(str, str)> = Vec.with_capacity<(str, str)>(extra_headers.len() + 4u64)
+    let seen_names: Vec<str> = Vec.with_capacity<str>(extra_headers.len() + 4u64)
+    headers.push(("host".clone(), host_header.clone()))
+    seen_names.push("host".clone())
+    for h in extra_headers {
+        let lower: str = lower_name(h.name)?
+        if is_reserved_auth_header(lower) {
+            return Result.Err(config_error("reserved caller auth header: ${lower}"))
+        }
+        for prev in seen_names {
+            if prev == lower {
+                return Result.Err(config_error("duplicate caller header: ${lower}"))
+            }
+        }
+        validate_header_value(h.value)?
+        headers.push((lower.clone(), normalize_header_value(h.value)))
+        seen_names.push(lower)
+    }
+    validate_header_value(payload_hash)?
+    validate_header_value(amz_date)?
+    headers.push(("x-amz-content-sha256".clone(), payload_hash.clone()))
+    headers.push(("x-amz-date".clone(), amz_date.clone()))
+    if config.session_token.len() > 0u64 {
+        validate_header_value(config.session_token)?
+        headers.push(("x-amz-security-token".clone(), config.session_token.clone()))
+    }
+
+    // Sort by lowercase header name.
+    let n: u64 = headers.len()
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (str, str) = headers[j - 1u64].clone()
+            let cur: (str, str) = headers[j].clone()
+            if prev.0 > cur.0 {
+                headers[j - 1u64] = cur
+                headers[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let canonical_headers: str = ""
+    let signed_headers: str = ""
+    for i in 0u64..n {
+        let pair: (str, str) = headers[i].clone()
+        canonical_headers.push(pair.0)
+        canonical_headers.push(":")
+        canonical_headers.push(pair.1)
+        canonical_headers.push("\n")
+        if i > 0u64 { signed_headers.push(";") }
+        signed_headers.push(pair.0)
+    }
+
+    let canonical_query_text: str = if raw_query.len() == 0u64 {
+        "".clone()
+    } else {
+        let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(4u64)
+        let parts: Vec<str> = std.text.split(raw_query, "&")
+        for part in parts {
+            let eq: u64 = part.find("=") ?? part.len()
+            let k: str = if eq < part.len() { part[0u64..eq].clone() } else { part.clone() }
+            let v: str = if eq < part.len() { part[eq + 1u64..part.len()].clone() } else { "".clone() }
+            // Query components are already encoded; sort raw encoded pairs without re-encoding.
+            pairs.push((k, v))
+        }
+        sort_encoded_query(pairs)
+    }
+
+    let canonical_request: str = "${method}\n${canonical_uri}\n${canonical_query_text}\n${canonical_headers}\n${signed_headers}\n${payload_hash}"
+    let canonical_hash: str = sha256_hex(canonical_request)
+    let date_stamp: str = amz_date[0u64..8u64].clone()
+    let scope: str = "${date_stamp}/${config.region_name.clone()}/s3/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canonical_hash}"
+    let secret: str = "AWS4${config.secret_key.clone()}"
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(secret, date_stamp)
+    let k_region: [u8; 32] = std.crypto.hmac_sha256(k_date, config.region_name)
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_region, "s3")
+    let k_signing: [u8; 32] = std.crypto.hmac_sha256(k_service, "aws4_request")
+    let signature: str = std.enc.hex_32(std.crypto.hmac_sha256(k_signing, string_to_sign))
+    let authorization: str = "AWS4-HMAC-SHA256 Credential=${config.access_key.clone()}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+
+    let out_headers: Vec<Header> = Vec.with_capacity<Header>(extra_headers.len() + 4u64)
+    for h in extra_headers {
+        out_headers.push(Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    out_headers.push(Header { name: "x-amz-content-sha256".clone(), value: payload_hash.clone() })
+    out_headers.push(Header { name: "x-amz-date".clone(), value: amz_date.clone() })
+    if config.session_token.len() > 0u64 {
+        out_headers.push(Header { name: "x-amz-security-token".clone(), value: config.session_token.clone() })
+    }
+    out_headers.push(Header { name: "authorization".clone(), value: authorization })
+    Result.Ok(Signed { url: url.clone(), headers: out_headers, amz_date: amz_date.clone() })
+}
+
+fn sort_encoded_query(input: Vec<(str, str)>) -> str {
+    let pairs: Vec<(str, str)> = input.clone()
+    let n: u64 = pairs.len()
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (str, str) = pairs[j - 1u64].clone()
+            let cur: (str, str) = pairs[j].clone()
+            if prev.0 > cur.0 || (prev.0 == cur.0 && prev.1 > cur.1) {
+                pairs[j - 1u64] = cur
+                pairs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let out: str = ""
+    for i in 0u64..n {
+        if i > 0u64 { out.push("&") }
+        out.push(pairs[i].0.clone())
+        out.push("=")
+        out.push(pairs[i].1.clone())
+    }
+    out
+}
+
+/// Big-endian base64 CRC32 checksum value for the x-amz-checksum-crc32 header.
+pub fn crc32_header_value(data: [u8]) -> str {
+    let crc: u32 = std.hash.crc32(data)
+    let be: [u8; 4] = [((crc >> 24u32) & 0xffu32).to_u8(), ((crc >> 16u32) & 0xffu32).to_u8(), ((crc >> 8u32) & 0xffu32).to_u8(), (crc & 0xffu32).to_u8()]
+    let out: str = ""
+    std.enc.push_base64(mut out, be, 4u64, std.enc.Base64.Standard)
+    out
+}
+
+pub struct ErrorInfo {
+    pub code: str = "",
+    pub message: str = "",
+    pub request_id: str = "",
+    pub condition: str = "",
+}
+
+pub fn ErrorInfo.field(info: ErrorInfo, name: str) -> str {
+    if name == "Code" { return info.code.clone() }
+    if name == "Message" { return info.message.clone() }
+    if name == "RequestId" { return info.request_id.clone() }
+    if name == "Condition" { return info.condition.clone() }
+    "".clone()
+}
+
+priv fn xml_fail(detail: str) -> Error {
+    err(Kind.Xml { detail: detail.clone() })
+}
+
+priv fn xml_field_slot(name: str) -> u8 {
+    if name == "Code" { 1u8 }
+    else if name == "Message" { 2u8 }
+    else if name == "RequestId" { 3u8 }
+    else if name == "Condition" { 4u8 }
+    else { 0u8 }
+}
+
+priv fn push_utf8_cp(mut out: str, cp: u32) -> Result<(), Error> {
+    if cp == 0u32 || cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+        return Result.Err(xml_fail("invalid XML character reference"))
+    }
+    out.push(std.text.from_scalar(cp))
+    Result.Ok(())
+}
+
+priv fn decode_xml_entity(body: str, start: u64, end: u64, mut out: str) -> Result<u64, Error> {
+    let semi: u64 = start
+    while semi < end && body.byte(semi) != ';' {
+        semi += 1u64
+    }
+    if semi >= end {
+        return Result.Err(xml_fail("unterminated XML entity"))
+    }
+    let name: str = body[start..semi].clone()
+    if name == "amp" { out.push("&") }
+    else if name == "lt" { out.push("<") }
+    else if name == "gt" { out.push(">") }
+    else if name == "quot" { out.push("\"") }
+    else if name == "apos" { out.push("'") }
+    else if name.len() >= 2u64 && name.byte(0u64) == '#' {
+        let hex: bool = name.byte(1u64) == 'x' || name.byte(1u64) == 'X'
+        let dstart: u64 = if hex { 2u64 } else { 1u64 }
+        if dstart >= name.len() {
+            return Result.Err(xml_fail("invalid numeric XML reference"))
+        }
+        let cp: u32 = 0u32
+        let i: u64 = dstart
+        while i < name.len() {
+            let b: u8 = name.byte(i)
+            let d: u32 = if b >= '0' && b <= '9' {
+                (b - '0').to_u32()
+            } else if hex && b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u32()
+            } else if hex && b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u32()
+            } else {
+                return Result.Err(xml_fail("invalid numeric XML reference"))
+            }
+            if cp > 0x10ffffu32 / 16u32 && hex {
+                return Result.Err(xml_fail("XML character reference overflow"))
+            }
+            if !hex && cp > 0x10ffffu32 / 10u32 {
+                return Result.Err(xml_fail("XML character reference overflow"))
+            }
+            cp = if hex { cp * 16u32 + d } else { cp * 10u32 + d }
+            i += 1u64
+        }
+        push_utf8_cp(mut out, cp)?
+    } else {
+        return Result.Err(xml_fail("unknown XML entity"))
+    }
+    Result.Ok(semi + 1u64)
+}
+
+/// Parse an S3 XML error response. Rejects DTD/entity declarations,
+/// closing-tag mismatches, unknown entities, and oversized bodies.
+pub fn parse_error_xml(body: [u8]) -> Result<ErrorInfo, Error> {
+    if body.len() > 262144u64 {
+        return Result.Err(xml_fail("XML error body too large"))
+    }
+    let src: str = std.text.from_utf8_lossy(body)
+    let n: u64 = src.len()
+    let stack: Vec<str> = Vec.with_capacity<str>(8u64)
+    let info = ErrorInfo { code: "", message: "", request_id: "", condition: "" }
+    let i: u64 = 0u64
+    let seen_root: bool = false
+    let capture: u8 = 0u8
+    while i < n {
+        if src.byte(i) == '<' {
+            if i + 4u64 <= n && src[i..i + 4u64] == "<!--" {
+                let close: u64 = find_substr(src, i + 4u64, "-->") ?? n + 1u64
+                if close > n {
+                    return Result.Err(xml_fail("unterminated XML comment"))
+                }
+                i = close + 3u64
+            } else if i + 2u64 <= n && src.byte(i + 1u64) == '?' {
+                let close: u64 = find_substr(src, i + 2u64, "?>") ?? n + 1u64
+                if close > n {
+                    return Result.Err(xml_fail("unterminated XML processing instruction"))
+                }
+                i = close + 2u64
+            } else if i + 2u64 <= n && src.byte(i + 1u64) == '!' {
+                return Result.Err(xml_fail("XML DTD/entity declarations are not allowed"))
+            } else if i + 2u64 <= n && src.byte(i + 1u64) == '/' {
+                let name_start: u64 = i + 2u64
+                let name_end: u64 = scan_xml_name(src, name_start, n)
+                if name_end <= name_start {
+                    return Result.Err(xml_fail("invalid XML closing tag"))
+                }
+                let name: str = src[name_start..name_end].clone()
+                let gt: u64 = skip_spaces_to_gt(src, name_end, n)?
+                if stack.len() == 0u64 {
+                    return Result.Err(xml_fail("unexpected XML closing tag"))
+                }
+                let top: str = stack[stack.len() - 1u64].clone()
+                if top != name {
+                    return Result.Err(xml_fail("mismatched XML closing tag"))
+                }
+                let _popped: Option<str> = try {
+                    Option.Some(stack.pop()?)
+                } catch { std.NotFound { .. } => return Result.Err(xml_fail("unexpected XML closing tag")) }
+                capture = if stack.len() > 0u64 { xml_field_slot(stack[stack.len() - 1u64]) } else { 0u8 }
+                i = gt + 1u64
+            } else {
+                let name_start: u64 = i + 1u64
+                let name_end: u64 = scan_xml_name(src, name_start, n)
+                if name_end <= name_start {
+                    return Result.Err(xml_fail("invalid XML tag name"))
+                }
+                let name: str = src[name_start..name_end].clone()
+                let (gt, self_close): (u64, bool) = scan_tag_end(src, name_end, n)?
+                if stack.len() == 0u64 {
+                    if seen_root {
+                        return Result.Err(xml_fail("multiple XML root elements"))
+                    }
+                    seen_root = true
+                }
+                if !self_close {
+                    if stack.len() >= 32u64 {
+                        return Result.Err(xml_fail("XML nesting too deep"))
+                    }
+                    stack.push(name.clone())
+                    capture = if xml_field_slot(name) != 0u8 { xml_field_slot(name) } else if capture != 0u8 && stack.len() >= 2u64 { capture } else { 0u8 }
+                }
+                i = gt + 1u64
+            }
+        } else {
+            let text_start: u64 = i
+            while i < n && src.byte(i) != '<' {
+                i += 1u64
+            }
+            if capture != 0u8 {
+                let decoded: str = ""
+                let j: u64 = text_start
+                while j < i {
+                    if src.byte(j) == '&' {
+                        j = decode_xml_entity(src, j + 1u64, i, mut decoded)?
+                    } else {
+                        decoded.push(src[j..j + 1u64])
+                        j += 1u64
+                    }
+                }
+                let slot: u8 = capture
+                if slot == 1u8 { info.code.push(decoded) }
+                else if slot == 2u8 { info.message.push(decoded) }
+                else if slot == 3u8 { info.request_id.push(decoded) }
+                else if slot == 4u8 { info.condition.push(decoded) }
+            }
+        }
+    }
+    if !seen_root || stack.len() != 0u64 {
+        return Result.Err(xml_fail("truncated XML"))
+    }
+    Result.Ok(info)
+}
+
+priv fn find_substr(s: str, from: u64, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || from >= s.len() || needle.len() > s.len() - from {
+        return Option.None
+    }
+    let last: u64 = s.len() - needle.len()
+    let i: u64 = from
+    while i <= last {
+        if s[i..i + needle.len()] == needle {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn scan_xml_name(s: str, start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') ||
+            (b >= 'a' && b <= 'z') ||
+            (b >= '0' && b <= '9') ||
+            b == '_' || b == ':' || b == '-' || b == '.'
+        if !ok { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn skip_spaces_to_gt(s: str, start: u64, end: u64) -> Result<u64, Error> {
+    let i: u64 = start
+    while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+        i += 1u64
+    }
+    if i >= end || s.byte(i) != '>' {
+        return Result.Err(xml_fail("malformed XML closing tag"))
+    }
+    Result.Ok(i)
+}
+
+priv fn scan_tag_end(s: str, start: u64, end: u64) -> Result<(u64, bool), Error> {
+    let i: u64 = start
+    let quote: u8 = 0u8
+    while i < end {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            i += 1u64
+        } else if b == '"' || b == '\'' {
+            quote = b
+            i += 1u64
+        } else if b == '>' {
+            let prev: u64 = if i > start { i - 1u64 } else { i }
+            let self_close: bool = i > start && s.byte(prev) == '/'
+            return Result.Ok((i, self_close))
+        } else if b == '<' {
+            return Result.Err(xml_fail("malformed XML start tag"))
+        } else {
+            i += 1u64
+        }
+    }
+    Result.Err(xml_fail("unterminated XML start tag"))
+}
+
+@derive(Copy, Eq, Show)
+pub enum RetryClass {
+    None,
+    Transient,
+    Throttled,
+}
+
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+pub fn is_throttle_code(code: str) -> bool {
+    code == "SlowDown" ||
+        code == "Throttling" ||
+        code == "ThrottlingException" ||
+        code == "RequestThrottled" ||
+        code == "RequestThrottledException" ||
+        code == "TooManyRequests" ||
+        code == "TooManyRequestsException" ||
+        code == "RequestLimitExceeded" ||
+        code == "BandwidthLimitExceeded" ||
+        code == "ProvisionedThroughputExceededException"
+}
+
+pub fn is_transient_code(code: str) -> bool {
+    code == "RequestTimeout" ||
+        code == "RequestTimeoutException" ||
+        code == "InternalError" ||
+        code == "ServiceUnavailable"
+}
+
+pub fn classify_retry_status(status: u16, code: str) -> RetryClass {
+    if is_throttle_code(code) || status == 429u16 || status == 503u16 {
+        return RetryClass.Throttled
+    }
+    if is_retryable_status(status) || is_transient_code(code) {
+        return RetryClass.Transient
+    }
+    RetryClass.None
+}
+
+pub fn parse_retry_after_secs(raw: str) -> Option<u64> {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 {
+        return Option.None
+    }
+    let bs: [u8] = trimmed
+    for b in bs {
+        if b < '0' || b > '9' {
+            return Option.None
+        }
+    }
+    let parsed: Result<u64, std.Malformed> = try { .Ok(std.text.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0u64 }),
+        std.Overflow { .. } => .Err(std.Malformed { at: 0u64 }),
+    }
+    match move parsed {
+        Result.Ok(v) => Option.Some(v),
+        Result.Err(_) => Option.None,
+    }
+}
+
+pub fn backoff_delay_ms(class: RetryClass, retry_index: u64, random_u64: u64, cap_ms: u64) -> u64 {
+    let base: u64 = match class {
+        RetryClass.Throttled => BASE_THROTTLE_MS,
+        RetryClass.Transient => BASE_TRANSIENT_MS,
+        RetryClass.None => return 0u64,
+    }
+    if retry_index == 0u64 { return 0u64 }
+    let shift: u64 = retry_index - 1u64
+    let ceiling: u64 = base
+    let k: u64 = 0u64
+    while k < shift && ceiling < cap_ms {
+        ceiling = if ceiling > cap_ms / 2u64 { cap_ms } else { ceiling * 2u64 }
+        k += 1u64
+    }
+    if ceiling > cap_ms { ceiling = cap_ms }
+    if ceiling == 0u64 { return 0u64 }
+    random_u64 % (ceiling + 1u64)
+}
+
+pub fn retry_after_delay_ms(header_value: str, cap_ms: u64) -> Option<u64> {
+    match parse_retry_after_secs(header_value) {
+        Option.Some(secs) => {
+            let ms: u64 = if secs > std.u64.MAX / 1000u64 { std.u64.MAX } else { secs * 1000u64 }
+            Option.Some(if ms > cap_ms { cap_ms } else { ms })
+        }
+        Option.None => Option.None,
+    }
+}

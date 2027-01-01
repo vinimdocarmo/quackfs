@@ -1,0 +1,510 @@
+/// QuackFS `op` CLI: Snapshot history, Head mutations, and Clone over PostgreSQL metadata.
+namespace op;
+
+const HELP_TEXT: str = "Up/Down: Navigate | Enter: Set as Head | d: Delete Head | q: Quit";
+
+fn write_out_text(text: str) needs { std.sys.Stdio } {
+    let res: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Stdio.write_out(text)?)
+    } catch { e => Result.Err(move e) }
+    let _ = move res
+}
+
+fn write_err_text(text: str) needs { std.sys.Stdio } {
+    let res: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Stdio.write_err_bytes(text)?)
+    } catch { e => Result.Err(move e) }
+    let _ = move res
+}
+
+fn open_metadata() -> Result<storage.Manager, model.DomainError> needs {
+    std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let cfg: wiring.RuntimeConfig = wiring.RuntimeConfig.from_env()
+    let opened: Result<storage.Manager, model.DomainError> = try {
+        .Ok(wiring.open_manager(cfg)?)
+    } catch { e => .Err(move e) }
+    opened
+}
+
+enum UiResult {
+    Closed,
+    TooNarrow,
+    Failed { message: str },
+}
+
+fn should_use_plain(plain: bool, terminal_width: u64) -> bool {
+    plain || terminal_width < MIN_INTERACTIVE_WIDTH
+}
+
+fn tty_width(raw_fd: i32) -> u64 needs { std.sys.Tty, std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    if size is Option.Some(ws) && ws.cols > 0u16 {
+        ws.cols.to_u64()
+    } else {
+        0u64
+    }
+}
+
+fn selected_style() -> terminal.Style {
+    terminal.Style {
+        fg: terminal.Color.Palette { idx: 229u8 },
+        bg: terminal.Color.Palette { idx: 57u8 },
+        attr: terminal.ATTR_BOLD,
+    }
+}
+
+fn normal_style() -> terminal.Style {
+    terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_NONE,
+    }
+}
+
+fn title_style() -> terminal.Style {
+    terminal.Style {
+        fg: terminal.Color.Palette { idx: 231u8 },
+        bg: terminal.Color.Palette { idx: 240u8 },
+        attr: terminal.ATTR_BOLD,
+    }
+}
+
+fn dim_style() -> terminal.Style {
+    terminal.Style {
+        fg: terminal.Color.Palette { idx: 245u8 },
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_NONE,
+    }
+}
+
+fn build_header_line() -> str {
+    let out: str = " "
+    std.text.push_pad_end(mut out, "VERSION TAG", VERSION_TAG_COLUMN_WIDTH, std.text.Char(32u32))
+    out.push(" ")
+    std.text.push_pad_end(mut out, "TIMESTAMP", TIMESTAMP_COLUMN_WIDTH, std.text.Char(32u32))
+    out.push(" HEAD")
+    out
+}
+
+fn build_row_line(tag: model.VersionTag, head_tag: str) -> str {
+    let out: str = " "
+    std.text.push_pad_end(mut out, tag.tag, VERSION_TAG_COLUMN_WIDTH, std.text.Char(32u32))
+    out.push(" ")
+    std.text.push_pad_end(mut out, format_timestamp(tag.created_at), TIMESTAMP_COLUMN_WIDTH, std.text.Char(32u32))
+    out.push(" ")
+    if tag.tag == head_tag {
+        out.push("✓")
+    }
+    out
+}
+
+fn paint_log(
+    mut g: terminal.Grid,
+    file: str,
+    tags: Vec<model.VersionTag>,
+    head_tag: str,
+    selected: u64,
+    mutation_err: Option<str>,
+) {
+    terminal.clear(mut g)
+    let title: str = " Snapshot History for: ${file} "
+    terminal.put_str(mut g, 0u64, 0u64, title, title_style())
+    let header: str = build_header_line()
+    terminal.put_str_clipped(mut g, 0u64, 2u64, g.cols, header, dim_style())
+
+    let row: u64 = 3u64
+    while row < g.rows && row - 3u64 < tags.len() {
+        let i: u64 = row - 3u64
+        let line: str = build_row_line(tags[i], head_tag)
+        if i == selected {
+            while line.len() < g.cols {
+                line.push(" ")
+            }
+            terminal.put_str(mut g, 0u64, row, line, selected_style())
+        } else {
+            terminal.put_str(mut g, 0u64, row, line, normal_style())
+        }
+        row += 1u64
+    }
+
+    let help_row: u64 = if g.rows > 6u64 && 3u64 + tags.len() + 3u64 < g.rows {
+        3u64 + tags.len() + 3u64
+    } else if g.rows > 1u64 {
+        g.rows - 1u64
+    } else {
+        0u64
+    }
+    if mutation_err is Option.Some(message) {
+        let err_text: str = "Error: ${message}"
+        if help_row > 0u64 {
+            terminal.put_str_clipped(mut g, 0u64, help_row - 1u64, g.cols, err_text, normal_style())
+        }
+    }
+    let _ = terminal.put_str_clipped(mut g, 0u64, help_row, g.cols, HELP_TEXT, dim_style())
+}
+
+fn render_log(
+    mut rt: tui.Runtime<u8>,
+    file: str,
+    tags: Vec<model.VersionTag>,
+    head_tag: str,
+    selected: u64,
+    mutation_err: Option<str>,
+    now_ns: u64,
+) -> u64 {
+    rt.render_with_canvas(
+        now_ns,
+        |mut v: tui.View<u8>| {
+            v.col(tui.Box.fill()) { v =>
+                v.canvas("op-log")
+            }
+        },
+        |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+            paint_log(mut g, file, tags, head_tag, selected, mutation_err)
+        },
+    )
+}
+
+fn modify_head(
+    mgr: storage.Manager,
+    file: str,
+    set_tag: Option<str>,
+) -> Result<str, model.DomainError> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    match set_tag {
+        Option.Some(tag_view) => {
+            let tag: str = tag_view.clone()
+            let res: Result<(), model.DomainError> = try {
+                storage.Manager.set_head(mgr, file, tag)?
+                Result.Ok(())
+            } catch { e => Result.Err(move e) }
+            match move res {
+                Result.Ok(()) => Result.Ok(tag),
+                Result.Err(e) => Result.Err(move e),
+            }
+        }
+        Option.None => {
+            let res: Result<(), model.DomainError> = try {
+                storage.Manager.delete_head(mgr, file)?
+                Result.Ok(())
+            } catch { e => Result.Err(move e) }
+            match move res {
+                Result.Ok(()) => Result.Ok(""),
+                Result.Err(e) => Result.Err(move e),
+            }
+        }
+    }
+}
+
+fn run_interactive_log(
+    mgr: storage.Manager,
+    file: str,
+    tags: Vec<model.VersionTag>,
+    initial_head: str,
+) -> UiResult needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.sys.Env,
+    std.sys.Stdio,
+    terminal.HostSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let cfg: tui.RunConfig = tui.RunConfig {
+        alt_screen: true,
+        mouse: false,
+        kitty: false,
+        probes: false,
+        title: "op log",
+    }
+    let host: terminal.Host = tui.open_host(cfg)
+    if !terminal.Host.is_tty(host) {
+        let _ = terminal.Host.close(move host)
+        return UiResult.TooNarrow
+    }
+    let ws: terminal.Winsize = terminal.Host.size(host)
+    if ws.ws_col == 0u16 || ws.ws_col.to_u64() < MIN_INTERACTIVE_WIDTH {
+        let _ = terminal.Host.close(move host)
+        return UiResult.TooNarrow
+    }
+    let caps: terminal.Caps = terminal.caps_from_env()
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+
+    let selected: u64 = 0u64
+    let find_i: u64 = 0u64
+    while find_i < tags.len() {
+        if tags[find_i].tag == initial_head {
+            selected = find_i
+            break
+        }
+        find_i += 1u64
+    }
+    let head_tag: str = initial_head.clone()
+    let mutation_err: Option<str> = Option.None
+    let too_narrow: bool = false
+    let running: bool = true
+    let dirty: bool = true
+    let buf: [u8; 256] = [0u8; 256]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32u64)
+
+    while running && terminal.Host.is_tty(host) {
+        if rt.modes.want != 0u8 {
+            if !terminal.Host.apply(mut host, mut rt.modes) {
+                break
+            }
+        }
+        if dirty {
+            let _ = render_log(mut rt, file, tags, head_tag, selected, mutation_err, terminal.Host.now(host))
+            if !rt.flush(mut host) {
+                break
+            }
+            dirty = false
+        }
+        let kd: u64 = rt.keys.deadline
+        terminal.Host.sync_input_deadline(mut host, kd)
+        let got: i64 = terminal.Host.read(mut host, kd, mut buf)
+        if got < 0i64 {
+            break
+        }
+        if got > 0i64 {
+            let is_report: bool = terminal.Host.last_read_was_report(host)
+            let slice: [u8] = buf[0u64..got.to_u64()]
+            events.clear()
+            rt.step_host_bytes(slice, is_report, terminal.Host.now(host), mut events)
+            let ev_i: u64 = 0u64
+            while ev_i < events.len() && running {
+                let ev: terminal.Event = events[ev_i]
+                let _ = rt.route_event(ev)
+                if ev is terminal.Event.Resize { cols, rows: _, width: _, height: _, inband: _ } {
+                    if cols.to_u64() < MIN_INTERACTIVE_WIDTH {
+                        too_narrow = true
+                        running = false
+                    } else {
+                        dirty = true
+                    }
+                } else if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+                    if kind != terminal.KEY_RELEASE {
+                        let ctrl: bool = (mods & terminal.MOD_CTRL) != 0u8
+                        if ctrl && (code == 'c' || code == 3u32) {
+                            running = false
+                        } else if !ctrl && code == 'q' {
+                            running = false
+                        } else if !ctrl && (code == terminal.KEY_UP || code == 'k') {
+                            if selected > 0u64 {
+                                selected -= 1u64
+                                dirty = true
+                            }
+                        } else if !ctrl && (code == terminal.KEY_DOWN || code == 'j') {
+                            if selected + 1u64 < tags.len() {
+                                selected += 1u64
+                                dirty = true
+                            }
+                        } else if code == terminal.KEY_ENTER && (mods & (tui.engine.KEY_MOD_MASK & ~terminal.MOD_SHIFT)) == 0u8 {
+                            if selected < tags.len() {
+                                let tag: str = tags[selected].tag.clone()
+                                match modify_head(mgr, file, Option.Some(tag)) {
+                                    Result.Ok(applied) => head_tag = applied,
+                                    Result.Err(e) => mutation_err = Option.Some(model.DomainError.message(e)),
+                                }
+                                dirty = true
+                            }
+                        } else if !ctrl && code == 'd' {
+                            match modify_head(mgr, file, Option.None) {
+                                Result.Ok(_) => head_tag = "".clone(),
+                                Result.Err(e) => mutation_err = Option.Some(model.DomainError.message(e)),
+                            }
+                            dirty = true
+                        }
+                    }
+                }
+                ev_i += 1u64
+            }
+        }
+    }
+    let _ = terminal.Host.close(move host)
+    if mutation_err is Option.Some(message) {
+        return UiResult.Failed { message }
+    }
+    if too_narrow {
+        return UiResult.TooNarrow
+    }
+    UiResult.Closed
+}
+
+fn run_log(file: str, plain: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+    std.sys.Tty,
+    terminal.HostSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let opened = open_metadata()
+    let mgr: storage.Manager = match move opened {
+        Result.Ok(m) => move m,
+        Result.Err(e) => {
+            write_err_text("Failed to initialize storage: ${model.DomainError.message(e)}\n")
+            return 1u8
+        }
+    }
+    defer storage.Manager.close(move mgr)
+
+    let history: Result<(Vec<model.VersionTag>, str), model.DomainError> = try {
+        Result.Ok(storage.Manager.get_snapshot_history(mgr, file)?)
+    } catch { e => Result.Err(move e) }
+    let (tags, head_tag) = match move history {
+        Result.Ok(h) => move h,
+        Result.Err(e) => {
+            write_err_text("Failed to get Snapshot history: ${model.DomainError.message(e)}\n")
+            return 1u8
+        }
+    }
+    if tags.len() == 0u64 {
+        write_out_text("No Snapshots found for Database File: ${file}\n")
+        return 0u8
+    }
+    let interactive: bool = std.sys.Stdio.is_tty(1)
+    let width: u64 = if interactive { tty_width(1) } else { 0u64 }
+    if should_use_plain(plain, width) {
+        write_out_text(format_plain_history(file, tags, head_tag))
+        return 0u8
+    }
+    let outcome: UiResult = run_interactive_log(mgr, file, tags, head_tag)
+    match outcome {
+        UiResult.Closed => 0u8,
+        UiResult.TooNarrow => {
+            write_out_text(format_plain_history(file, tags, head_tag))
+            0u8
+        }
+        UiResult.Failed { message } => {
+            write_err_text("Error: ${message}\n")
+            1u8
+        }
+    }
+}
+
+fn run_head_set(file: str, version_tag: str) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let opened = open_metadata()
+    let mgr: storage.Manager = match move opened {
+        Result.Ok(m) => move m,
+        Result.Err(e) => {
+            write_err_text("Error: Failed to initialize storage: ${model.DomainError.message(e)}\n")
+            return 1u8
+        }
+    }
+    defer storage.Manager.close(move mgr)
+    let outcome: Result<(), model.DomainError> = try {
+        storage.Manager.set_head(mgr, file, version_tag)?
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+    match move outcome {
+        Result.Ok(()) => {
+            write_out_text("Set Head for ${file} to the Snapshot at Version Tag ${version_tag}\n")
+            0u8
+        }
+        Result.Err(e) => {
+            write_err_text("Error: ${model.DomainError.message(e)}\n")
+            1u8
+        }
+    }
+}
+
+fn run_head_clear(file: str) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let opened = open_metadata()
+    let mgr: storage.Manager = match move opened {
+        Result.Ok(m) => move m,
+        Result.Err(e) => {
+            write_err_text("Error: Failed to initialize storage: ${model.DomainError.message(e)}\n")
+            return 1u8
+        }
+    }
+    defer storage.Manager.close(move mgr)
+    let outcome: Result<(), model.DomainError> = try {
+        storage.Manager.delete_head(mgr, file)?
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+    match move outcome {
+        Result.Ok(()) => {
+            write_out_text("Cleared Head for ${file}\n")
+            0u8
+        }
+        Result.Err(e) => {
+            write_err_text("Error: ${model.DomainError.message(e)}\n")
+            1u8
+        }
+    }
+}
+
+fn run_clone(source: str, target: str, version_tag: str) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let opened = open_metadata()
+    let mgr: storage.Manager = match move opened {
+        Result.Ok(m) => move m,
+        Result.Err(e) => {
+            write_err_text("Error: Failed to initialize storage: ${model.DomainError.message(e)}\n")
+            return 1u8
+        }
+    }
+    defer storage.Manager.close(move mgr)
+    let outcome: Result<(), model.DomainError> = try {
+        storage.Manager.clone_database_file(mgr, source, target, version_tag)?
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+    match move outcome {
+        Result.Ok(()) => {
+            write_out_text("Cloned ${source} at Version Tag ${version_tag} to ${target}\n")
+            0u8
+        }
+        Result.Err(e) => {
+            write_err_text("Error: ${model.DomainError.message(e)}\n")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.mem.Arena, tls.Unaudited, crypto.Unaudited } {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+            let args: Vec<str> = std.os.args()
+            match parse_args(args) {
+                Command.Done { code, stdout, stderr } => {
+                    if stdout.len() > 0u64 {
+                        write_out_text(stdout)
+                    }
+                    if stderr.len() > 0u64 {
+                        write_err_text(stderr)
+                    }
+                    code
+                }
+                Command.Log { file, plain } => run_log(file, plain),
+                Command.Clone { source, target, version_tag } => run_clone(source, target, version_tag),
+                Command.HeadSet { file, version_tag } => run_head_set(file, version_tag),
+                Command.HeadClear { file } => run_head_clear(file),
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+[
+  {
+    "scenario": "strict-range-200",
+    "field": "^strict-range-200\\.(sparse_read|unpinned_read)\\.(errno|errno_name|hex|len|ok)$",
+    "pattern": "\"blood\": (5|\"EIO\"|null)",
+    "rationale": "Approved read exception: proxy ignores Range and returns HTTP 200 with the requested bytes; Go accepts, Blood requires HTTP 206 and returns EIO on the read. Only these outcome/bytes fields may differ.",
+    "decision": "https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568"
+  },
+  {
+    "scenario": "signal-shutdown",
+    "field": "^signal-shutdown\\.SIG(INT|TERM)\\.(process_rc|still_mounted)$",
+    "pattern": "\"blood\": (0|false)",
+    "rationale": "Approved read exception: SIGINT/SIGTERM with default disposition; Blood cancels/drains, unmounts, and exits 0 within the deadline while Go terminates by signal and leaves a stale mount. Only exit/mount-state fields may differ.",
+    "decision": "https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568"
+  },
+  {
+    "scenario": "queue-full-eagain",
+    "field": "^interrupt-acceptance\\.saturation\\.probe_eagain$",
+    "pattern": "\"blood\": true",
+    "rationale": "Approved read exception: saturated admission slots reject the overload probe with EAGAIN before backend work; only the overload probe admission result may differ. Persisted state stays exact, admitted work interrupts promptly, and recovery after freeing a slot is verified.",
+    "decision": "https://github.com/vinimdocarmo/quackfs/issues/86#issuecomment-8100065568"
+  }
+]

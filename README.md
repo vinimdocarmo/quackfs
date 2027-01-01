@@ -2,9 +2,13 @@
 
 # QuackFS
 
-![QuackFS Logo](./quackfs-logo.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/header-light.svg">
+  <img alt="quackfs" src="assets/header-light.svg" width="480">
+</picture>
 
-QuackFS is a FUSE-based filesystem that uses PostgreSQL and S3 as a backend for persistence. Its storage model is based on Differential Storage, meaning that it only stores the differences between write operations, which allows for time-travel, zero-copy sharing and efficient versioning.
+QuackFS is a FUSE-based filesystem that uses PostgreSQL and S3 as a backend for persistence. Its storage model is based on Differential Storage, meaning that it only stores the differences between write operations, which allows for time-travel, zero-copy sharing and efficient versioning. The mount and the `op` CLI are implemented in Blood.
 
 ## Purpose
 
@@ -50,9 +54,10 @@ objects use `snapshot_layers/<reservation-id>`; reads use the exact key stored
 in metadata. Pass `-wal-path <directory>` when starting `quackfs` directly to
 keep WAL Files separate from earlier runs.
 
-To start a disposable development mount, run the following command. It drops
-and reinitializes the default `quackfs` PostgreSQL database. Use it only when
-that database is disposable and your home directory has no old QuackFS WAL Files:
+To start a disposable development mount, run the following command. It builds
+the Blood mount and `op` CLI, then drops and reinitializes the default `quackfs`
+PostgreSQL database. Use it only when that database is disposable and your home
+directory has no old QuackFS WAL Files:
 
 ```bash
 $ make run
@@ -79,10 +84,18 @@ Alternatively, you can run our "load" test script (make sure `make run` is runni
 $ make load
 ```
 
-To run all the tests, run following command:
+To run all the tests, run the following command. It runs the Blood unit and
+integration tests plus the fixture-backed FUSE, PostgreSQL, LocalStack, and
+`op` suite:
 
 ```bash
 $ make test
+```
+
+The native ThreadSanitizer concurrency suite is available separately:
+
+```bash
+$ make test-tsan
 ```
 
 For other commands, check the Makefile.
@@ -92,7 +105,8 @@ For other commands, check the Makefile.
 Use `op log` to see the Snapshot history of a Database File. Press `Enter` on a Version Tag row to pin the Database File to that Snapshot. Press `d` to clear the Head and make the Database File writable again.
 
 ```bash
-$ LOG_LEVEL=error go run cmd/op/main.go log -file db.duckdb
+$ make build
+$ ./op.exe log -file db.duckdb
 ```
 
 A DuckDB Checkpoint that commits new contents creates a Snapshot Commit with a generated Version Tag. Try running the following command:
@@ -106,8 +120,8 @@ You should now see two Version Tags listed in the logs. Keep in mind that you wo
 You can also set or clear the Head from scripts, without the interactive UI:
 
 ```bash
-$ LOG_LEVEL=error go run cmd/op/main.go head set -file db.duckdb -version-tag <tag>
-$ LOG_LEVEL=error go run cmd/op/main.go head clear -file db.duckdb
+$ ./op.exe head set -file db.duckdb -version-tag <tag>
+$ ./op.exe head clear -file db.duckdb
 ```
 
 Use `op log -file db.duckdb -plain` to list Version Tags. `head set` pins the mounted Database File to the selected Snapshot and blocks new Checkpoints. After `head clear`, the Database File is writable, and reads use the latest Snapshot plus any Active Snapshot Layer.
@@ -119,7 +133,7 @@ Scripts using `op clone` or `op head set` must use `-version-tag` in place of `-
 You can create a new writable Database File from a specific point in time with zero-copy sharing of committed Snapshot Layers:
 
 ```bash
-$ LOG_LEVEL=error go run cmd/op/main.go clone -source db.duckdb -target db-clone.duckdb -version-tag <tag>
+$ ./op.exe clone -source db.duckdb -target db-clone.duckdb -version-tag <tag>
 ```
 
 `-source`, `-target`, and `-version-tag` are all required. The clone shares all committed Snapshot Layers up to and including the requested Version Tag and starts writable with no Head set. Uncommitted writes and WAL Files are not included. Both the source and clone (and clones of clones) can be written to and checkpointed independently, and `op log` on a clone shows both inherited and post-fork Version Tags.

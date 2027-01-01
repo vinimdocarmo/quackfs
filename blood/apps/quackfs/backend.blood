@@ -1,0 +1,91 @@
+/// QuackFS filesystem operations run by the mount's request workers.
+namespace quackfs;
+
+pub shareable service Backend {
+    fn root_attr() -> fsx.Attr;
+    fn lookup(name: str) -> fsx.LookupResult fails { bfuser.errno.Errno };
+    fn getattr(name: str) -> fsx.Attr fails { bfuser.errno.Errno };
+    fn setattr(name: str, has_size: bool) -> fsx.Attr fails { bfuser.errno.Errno };
+    fn open(name: str) -> () fails { bfuser.errno.Errno };
+    fn read(name: str, offset: u64, size: u64) -> Vec<u8> fails { bfuser.errno.Errno };
+    fn write(name: str, data: [u8], offset: u64) -> u64 fails { bfuser.errno.Errno };
+    fn read_dir() -> Vec<str> fails { bfuser.errno.Errno };
+    fn create(name: str) -> fsx.LookupResult fails { bfuser.errno.Errno };
+    fn unlink(name: str) -> () fails { bfuser.errno.Errno };
+    fn fsync(name: str) -> () fails { bfuser.errno.Errno };
+}
+
+fn map_domain_error(e: model.DomainError) -> bfuser.errno.Errno {
+    if std.tasks.scope_cancelled() {
+        return bfuser.errno.Errno.EINTR
+    }
+    match e {
+        model.DomainError.NotFound => bfuser.errno.Errno.ENOENT,
+        model.DomainError.ReadOnly { .. } => bfuser.errno.Errno.EROFS,
+        model.DomainError.Canceled => bfuser.errno.Errno.EINTR,
+        model.DomainError.Unsupported => bfuser.errno.Errno.EOPNOTSUPP,
+        _ => bfuser.errno.Errno.EIO,
+    }
+}
+
+pub layer BackendLive(move fs: fsx.Fs): Backend needs { fsx.FileStore, fsx.WalStore, std.sys.Clock } {
+    defer fsx.Fs.close(move fs)
+
+    fn root_attr() -> fsx.Attr {
+        fsx.Fs.root_attr(fs)
+    }
+
+    fn lookup(name: str) -> fsx.LookupResult fails { bfuser.errno.Errno } {
+        fsx.Fs.lookup(fs, name) catch { e => fail map_domain_error(e) }
+    }
+
+    fn getattr(name: str) -> fsx.Attr fails { bfuser.errno.Errno } {
+        fsx.Fs.attr(fs, name) catch { e => fail map_domain_error(e) }
+    }
+
+    fn setattr(name: str, has_size: bool) -> fsx.Attr fails { bfuser.errno.Errno } {
+        fsx.Fs.setattr(fs, name, has_size) catch { e => fail map_domain_error(e) }
+    }
+
+    fn open(name: str) -> () fails { bfuser.errno.Errno } {
+        fsx.Fs.open(fs, name) catch { e => fail map_domain_error(e) }
+    }
+
+    fn read(name: str, offset: u64, size: u64) -> Vec<u8> fails { bfuser.errno.Errno } {
+        fsx.Fs.read(fs, name, offset, size) catch { e => fail map_domain_error(e) }
+    }
+
+    fn write(name: str, data: [u8], offset: u64) -> u64 fails { bfuser.errno.Errno } {
+        fsx.Fs.write(fs, name, data, offset) catch { e => fail map_domain_error(e) }
+    }
+
+    fn read_dir() -> Vec<str> fails { bfuser.errno.Errno } {
+        let entries = fsx.Fs.read_dir(fs) catch { e => fail map_domain_error(e) }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for entry in entries {
+            names.push(entry.name.clone())
+        }
+        names
+    }
+
+    fn create(name: str) -> fsx.LookupResult fails { bfuser.errno.Errno } {
+        if !model.is_valid_file_name(name) {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        fsx.Fs.create(fs, name) catch { e => fail map_domain_error(e) }
+    }
+
+    fn unlink(name: str) -> () fails { bfuser.errno.Errno } {
+        if !model.is_valid_file_name(name) {
+            fail bfuser.errno.Errno.EINVAL
+        }
+        if !model.is_wal_file(name) {
+            fail bfuser.errno.Errno.ENOSYS
+        }
+        fsx.WalStore.remove(name) catch { e => fail map_domain_error(e) }
+    }
+
+    fn fsync(name: str) -> () fails { bfuser.errno.Errno } {
+        fsx.Fs.fsync(fs, name) catch { e => fail map_domain_error(e) }
+    }
+}

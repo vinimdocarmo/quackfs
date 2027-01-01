@@ -1,0 +1,28 @@
+/// Mount executable: FUSE adapter over fsx, foreground blocking, Go-compatible CLI.
+Package {
+    name: "quackfs"
+    src: "."
+    entry: "quackfs.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "model" }
+        Dep { name: "fsx", caps: [.Clock] }
+        Dep { name: "wiring", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "bfuser"
+            source: .Git {
+                url: "https://github.com/vinimdocarmo/bfuser.git"
+                tag: "v0.0.7"
+            }
+            caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+            allow_ffi: true
+            allow_callbacks: ["bfuser_mount_helper_reap_entry"]
+        }
+    ]
+    ffi: Ffi {}
+}

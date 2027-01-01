@@ -1,4 +1,4 @@
-.PHONY: build test clean run db.init db.drop db.test.init db.test.drop check
+.PHONY: build check test test-tsan clean run db.init db.drop db.test.init db.test.drop load
 .PHONY: localstack.start localstack.init localstack.test.init localstack.drop
 
 .DEFAULT_GOAL := run
@@ -7,40 +7,49 @@
 PGPASSWORD ?= password
 export PGPASSWORD
 
+# Blood toolchain settings (Clang 18 in the Dev Container/CI).
+BLOOD_CC ?= /usr/bin/clang-18
+BLOOD_TOOLCHAIN_AUTO ?= 1
+BLOOD_JOBS ?= 1
+BLOOD_ENV = BLOOD_TOOLCHAIN_AUTO=$(BLOOD_TOOLCHAIN_AUTO) BLOOD_CC=$(BLOOD_CC) BLOOD_JOBS=$(BLOOD_JOBS)
+TEST_SCHEMA = ./db/schema.sql
+
 # 4.14.0 is the last LocalStack image that starts without LOCALSTACK_AUTH_TOKEN.
 # The next release, 2026.3.0, exits 55 when that token is unset.
 LOCALSTACK_IMAGE := localstack/localstack:4.14.0
 LOCALSTACK_CONTAINER ?= localstack
 
-SQLC_VERSION ?= v1.28.0
+BLOOD_TEST_ENV = \
+	POSTGRES_HOST=localhost POSTGRES_PORT=5432 POSTGRES_USER=postgres \
+	POSTGRES_PASSWORD=$(PGPASSWORD) \
+	POSTGRES_TEST_CONN="postgres://postgres:$(PGPASSWORD)@localhost:5432/quackfs_test?sslmode=disable" \
+	POSTGRES_DB=quackfs_test \
+	S3_BUCKET_NAME=quackfs-bucket-test \
+	AWS_ENDPOINT_URL=$${AWS_ENDPOINT_URL:-http://localhost:4566} \
+	AWS_REGION=$${AWS_REGION:-us-east-1} \
+	AWS_ACCESS_KEY_ID=$${AWS_ACCESS_KEY_ID:-test} \
+	AWS_SECRET_ACCESS_KEY=$${AWS_SECRET_ACCESS_KEY:-test} \
+	AWS_SESSION_TOKEN=$${AWS_SESSION_TOKEN:-test}
 
 build:
-	GOEXPERIMENT=synctest go build -o quackfs.exe ./cmd/quackfs
+	cd blood && $(BLOOD_ENV) blood build op.main -o ../op.exe
+	cd blood && $(BLOOD_ENV) blood build quackfs.main -o ../quackfs.exe
 
-# check is the fast static guardrail (format + sqlc drift + vet). Run it where
-# bazil.org/fuse compiles: the Dev Container or CI's Linux runner, not the
-# macOS host.
+# Fast static guardrail: Blood type check and lint.
 check:
-	@command -v sqlc >/dev/null 2>&1 || { echo "sqlc not found; run 'make install'" >&2; exit 1; }
-	@files="$$(gofmt -l $$(find cmd internal db pkg -name '*.go' -type f))"; \
-	if [ -n "$$files" ]; then echo "gofmt needed on:"; echo "$$files"; exit 1; fi
-	@tmp=$$(mktemp -d); \
-	trap 'rm -rf "$$tmp"' EXIT; \
-	cp -a db/sqlc "$$tmp/sqlc" || exit 1; \
-	sqlc generate || exit 1; \
-	if ! diff -ru "$$tmp/sqlc" db/sqlc; then \
-		echo "sqlc generated files are out of date; run 'sqlc generate' and commit db/sqlc" >&2; \
-		exit 1; \
-	fi
-	go vet ./...
+	cd blood && $(BLOOD_ENV) blood check
+	cd blood && $(BLOOD_ENV) blood lint
 
-test: db.test.drop db.test.init localstack.test.init
-	# Using -test.shuffle to get a deterministic order of tests for now
-	S3_BUCKET_NAME=quackfs-bucket-test GOEXPERIMENT=synctest go test -failfast -timeout 30s -p 1 -race -shuffle on -v ./... $(TEST)
+test: build db.test.drop db.test.init localstack.test.init
+	cd blood && $(BLOOD_ENV) $(BLOOD_TEST_ENV) blood test
+	$(BLOOD_TEST_ENV) python3 tests/parity/blood_suite.py --binary ./quackfs.exe --op ./op.exe
 
-clean: db.drop
+test-tsan: db.test.drop db.test.init localstack.test.init
+	cd blood && $(BLOOD_ENV) $(BLOOD_TEST_ENV) blood test --release --tsan
+
+clean:
 	fusermount3 -u /tmp/fuse || true
-	rm -f quackfs.exe
+	rm -f quackfs.exe op.exe
 	rm -rf /tmp/fuse
 
 db.init:
@@ -59,7 +68,6 @@ db.init:
 
 db.test.init:
 	@echo "Setting up PostgreSQL test database if not already running"
-	# @sudo service postgresql status > /dev/null || sudo service postgresql start
 	@for i in {1..10}; do pg_isready -h localhost -p 5432 -U postgres && break || sleep 1; done
 	@if ! psql -h localhost -p 5432 -U postgres -lqt | cut -d \| -f 1 | grep -qw quackfs_test; then \
 		echo "Creating quackfs_test database..."; \
@@ -69,17 +77,19 @@ db.test.init:
 		echo "Database quackfs_test already exists"; \
 	fi
 
-	@psql -h localhost -p 5432 -U postgres -d quackfs_test -v ON_ERROR_STOP=1 --single-transaction -f ./db/schema.sql;
+	@psql -h localhost -p 5432 -U postgres -d quackfs_test -v ON_ERROR_STOP=1 --single-transaction -f $(TEST_SCHEMA);
 
 db.drop:
 	@echo "Cleaning PostgreSQL database"
+	@sudo service postgresql status > /dev/null || sudo service postgresql start
 	@psql -h localhost -p 5432 -U postgres -c "DROP DATABASE IF EXISTS quackfs;" || true
 
 db.test.drop:
 	@echo "Cleaning PostgreSQL test database"
+	@sudo service postgresql status > /dev/null || sudo service postgresql start
 	@psql -h localhost -p 5432 -U postgres -c "DROP DATABASE IF EXISTS quackfs_test;" || true
 
-run: clean build db.init localstack.init
+run: clean db.drop build db.init localstack.init
 	mkdir -p /tmp/fuse
 	./quackfs.exe -mount /tmp/fuse
 
@@ -132,6 +142,3 @@ localstack.drop:
 		echo "Removing LocalStack container..."; \
 		docker rm --force localstack || true; \
 	fi
-
-install:
-	go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)

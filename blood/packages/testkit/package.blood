@@ -1,0 +1,9 @@
+/// Reusable test doubles and fault layers consumed only through test_deps.
+Package {
+    name: "testkit"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "model" }
+    ]
+}

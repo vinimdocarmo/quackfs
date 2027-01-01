@@ -1,0 +1,11 @@
+/// Pure-Blood S3 client: endpoint/key encoding, SigV4, XML errors, retries, PUT reconcile, range GET, HEAD.
+Package {
+    name: "s3"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

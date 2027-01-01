@@ -1,0 +1,2 @@
+/// Pure-Blood S3 client.
+namespace s3;

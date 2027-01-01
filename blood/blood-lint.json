@@ -1,0 +1,11 @@
+{
+  "allow": [
+    "needless_clone",
+    "unmarked_copy",
+    "large_copy_struct",
+    "manual_for_else",
+    "unused_needs",
+    "unused_local",
+    "sleep_in_test"
+  ]
+}

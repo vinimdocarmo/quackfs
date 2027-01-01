@@ -1,0 +1,19 @@
+/// Pure tests for metadata SQL constants and range formatting.
+namespace metadata;
+
+test "literal SQL constants keep original name markers and positional casts" {
+    assert SQL_GET_DATABASE_FILE_ID_BY_NAME.starts_with("-- name: GetDatabaseFileIDByName :one\n")
+    assert SQL_GET_ALL_DATABASE_FILES == "-- name: GetAllDatabaseFiles :many\nSELECT id, name FROM database_files"
+    assert SQL_CALC_DATABASE_FILE_SIZE.contains("($1::BIGINT = 0 OR c.snapshot_layer_id <= $1::BIGINT) AND")
+    assert SQL_CALC_DATABASE_FILE_SIZE.contains("lr.database_file_id = $2")
+    assert SQL_GET_COMMITTED_CHUNKS_IN_RANGE.contains("c.database_file_range && $3::INT8RANGE")
+    assert SQL_GET_COMMITTED_CHUNKS_IN_RANGE.contains("ORDER BY\n    c.snapshot_layer_id ASC, c.id ASC")
+    assert SQL_GET_HEAD_VERSION_TAG.contains("SELECT v.id as version_tag_id, v.tag as tag")
+    assert SQL_GET_OBJECT_KEY.contains("-- name: GetObjectKey :one")
+}
+
+test "format_int8range matches PostgreSQL half-open text" {
+    assert format_int8range(0u64, 5u64) == "[0,5)"
+    assert format_int8range(123u64, 456u64) == "[123,456)"
+    assert model.parse_int8range(format_int8range(9u64, 10u64)) is Result.Ok
+}

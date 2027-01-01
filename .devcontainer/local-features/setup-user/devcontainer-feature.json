@@ -8,7 +8,6 @@
         "NVS_HOME": "/home/codespace/.nvs",
         "RVM_PATH": "/usr/local/rvm",
         "RAILS_DEVELOPMENT_HOSTS": ".githubpreview.dev,.preview.app.github.dev,.app.github.dev",
-        "GOROOT": "/usr/local/go",
         "PATH": "/home/codespace/nvm/current/bin:/home/codespace/.local/bin:${PATH}"
     },
     "install": {

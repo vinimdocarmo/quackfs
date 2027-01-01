@@ -1,0 +1,21 @@
+{
+  "id": "write-and-checkpoint",
+  "issue": 87,
+  "oracle": "write-and-checkpoint",
+  "schema": "schema-write-and-checkpoint.sql",
+  "entry_decision": "https://github.com/vinimdocarmo/quackfs/issues/87#issuecomment-8100639210",
+  "required_blood_tests": ["qpg", "metadata", "snapshotcommit", "storage", "wal", "fsx", "quackfs", "wiring"],
+  "scenarios": [
+    {"id": "write-core", "type": "equivalence"},
+    {"id": "duckdb-checkpoint", "type": "equivalence"},
+    {"id": "lost-replies", "type": "equivalence"},
+    {"id": "reservation-reuse", "type": "equivalence"},
+    {"id": "mutation-saturation", "type": "blood-acceptance"},
+    {"id": "head-wal-serialization", "type": "blood-acceptance"}
+  ],
+  "handoff_scenarios": [
+    {"id": "go-to-blood", "first": "go", "second": "blood"},
+    {"id": "blood-to-go", "first": "blood", "second": "go"}
+  ],
+  "allowlist": []
+}

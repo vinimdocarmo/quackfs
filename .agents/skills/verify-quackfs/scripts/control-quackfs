@@ -18,8 +18,10 @@ Commands:
   op <args...>              Run the built `op` binary with the run's backend env
   duckdb <args...>          Run DuckDB with cwd set to the run's mount directory
   op-tui <feature> <entry> <name> <keys|--plain> <file>
-                            Drive `op log` in a real PTY (keys: down,up,enter,d,q;
-                            --plain checks the 60-column fallback without keys)
+                            Drive `op log` in a real PTY (keys: down,up,enter,d,q,
+                            enter!/d! for failed Head mutations, narrow for a live
+                            120-to-60-column resize fallback; --plain checks the
+                            60-column fallback without keys)
   capture <feature> <entry> <name> -- <shell-command>
                             Run a shell command with the run env and save evidence
   cleanup                   Unmount, stop the run's quackfs, drop DB + bucket + scratch
@@ -161,8 +163,8 @@ cmd_launch() {
   BUCKET="$bucket"
   write_state
 
-  (cd "$REPO_ROOT" && GOEXPERIMENT=synctest go build -o "$RUN_DIR/bin/quackfs.exe" ./cmd/quackfs)
-  (cd "$REPO_ROOT" && GOEXPERIMENT=synctest go build -o "$RUN_DIR/bin/op" ./cmd/op)
+  (cd "$REPO_ROOT/blood" && BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CC="${BLOOD_CC:-/usr/bin/clang-18}" BLOOD_JOBS="${BLOOD_JOBS:-1}" blood build quackfs.main -o "$RUN_DIR/bin/quackfs.exe")
+  (cd "$REPO_ROOT/blood" && BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CC="${BLOOD_CC:-/usr/bin/clang-18}" BLOOD_JOBS="${BLOOD_JOBS:-1}" blood build op.main -o "$RUN_DIR/bin/op")
 
   # Prefer the rev/dirty captured on the host (see main): a linked worktree's
   # .git file references a host path absent inside the container, so the
@@ -321,10 +323,10 @@ cmd_doctor() {
       "SELECT count(*) FROM information_schema.tables
        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
          AND table_name IN ('database_files', 'version_tags', 'snapshot_layers', 'layer_references',
-                            'chunks', 'heads', 'reservations');" \
+                            'chunks', 'heads', 'reservations', 'wal_generations');" \
       2>/dev/null)" || true
   fi
-  report "$([ "$tables" = "7" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 7 required tables, including reservations"
+  report "$([ "$tables" = "8" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 8 required tables, including reservations and wal_generations"
 
   local columns=""
   if [ -n "$DB_NAME" ]; then
@@ -339,10 +341,14 @@ cmd_doctor() {
            ('chunks', 'snapshot_layer_range'),
            ('chunks', 'database_file_range'),
            ('reservations', 'reservation_id'),
-           ('reservations', 'database_file_id')
+           ('reservations', 'database_file_id'),
+           ('wal_generations', 'database_file_id'),
+           ('wal_generations', 'wal_sha256'),
+           ('wal_generations', 'candidate_sha256'),
+           ('wal_generations', 'snapshot_layer_id')
          );" 2>/dev/null)" || true
   fi
-  report "$([ "$columns" = "8" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the required Snapshot schema columns"
+  report "$([ "$columns" = "12" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the required Snapshot and WAL generation schema columns"
 
   local bucket_ok=0
   if [ -n "$BUCKET" ] && timeout 5 docker exec "$LOCALSTACK_CONTAINER" awslocal s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then

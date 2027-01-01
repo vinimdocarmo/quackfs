@@ -1,9 +1,0 @@
-{
-    "id": "sqlc",
-    "name": "sqlc",
-    "description": "Install sqlc",
-    "install": {
-        "app": "",
-        "file": "install.sh"
-    }
-}

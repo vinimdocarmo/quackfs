@@ -1,0 +1,61 @@
+namespace wal;
+
+priv shareable service FaultControl {
+    fn should_reject() -> bool;
+    fn accept();
+}
+
+priv layer RejectFirstCheckpoint: FaultControl {
+    let reject: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(1u32)
+    fn should_reject() -> bool { reject.load(.Acquire) != 0u32 }
+    fn accept() { reject.store(0u32, .Release) }
+}
+
+priv layer CheckpointFault: DatabaseWAL needs { std.sys.Fs, FaultControl } {
+    fn check_writable(_filename: str) -> () {}
+    fn checkpoint(_filename: str, _fingerprint: Option<[u8; 32]>) -> () fails { model.DomainError } {
+        if FaultControl.should_reject() {
+            fail model.backend_io("injected Checkpoint failure")
+        }
+    }
+    fn clear_generation(_filename: str) -> () {}
+    fn mutate(_filename: str, path: str, mutation: Mutation, data: [u8]) -> u64 fails { model.DomainError } {
+        mutate_local(path, mutation, data)?
+    }
+}
+
+@timeout(ms: 15000)
+test "WAL offset writes and removal retries preserve the first failing fingerprint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("quackfs-wal")?
+        defer std.r#test.TempDir.close(move dir)?
+        let manager = Manager.new(dir.path())
+        defer Manager.close(move manager)
+        provide { RejectFirstCheckpoint, CheckpointFault } {
+            let name = "tmp.wal"
+            assert !manager.exists(name)?
+            assert manager.read(name, 0u64, 10u64)?.is_empty()
+            assert (try manager.create("invalid.wal")) is .Err(model.DomainError.Invalid { .. })
+            manager.create(name)?
+            assert manager.exists(name)?
+            assert manager.write(name, b"old", 2u64)? == 3u64
+            assert manager.get_file_size(name)? == 5u64
+            let expected: Vec<u8> = [0u8, 0u8, 111u8, 108u8, 100u8]
+            assert manager.read(name, 0u64, 10u64)? == expected
+            assert manager.read(name, 99u64, 10u64)?.is_empty()
+            manager.sync(name)?
+            assert manager.list()? == [name.clone()]
+            assert (try manager.remove(name)) is .Err(model.DomainError.Backend { .. })
+            assert manager.write(name, b"new", 2u64)? == 3u64
+
+            FaultControl.accept()
+            let .Err(error) = try manager.remove(name) else { assert false; return }
+            assert error.message() == "cannot retry removal of WAL File tmp.wal: contents changed after failed removal"
+            assert manager.exists(name)?
+            assert manager.write(name, b"old", 2u64)? == 3u64
+            manager.remove(name)?
+            assert !manager.exists(name)?
+            assert manager.list()?.is_empty()
+        }
+    }
+}
