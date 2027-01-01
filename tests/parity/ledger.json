@@ -82,7 +82,7 @@
     "TestCreateWithConcurrentGCDoesNotDeadlock": {
       "status": "mapped",
       "blood_tests": [
-        "fuse3.repr(C) descriptor layout matches the C shim and errno/op constants"
+        "quackfs.bfmount.bfuser Connection rolls back only the failed lookup or create reply"
       ],
       "differential_scenarios": [
         "mount-core"
@@ -101,13 +101,11 @@
     },
     "TestFilePollReturnsENOSYS": {
       "status": "mapped",
-      "blood_tests": [
-        "fuse3.repr(C) descriptor layout matches the C shim and errno/op constants"
-      ],
+      "blood_tests": [],
       "differential_scenarios": [
         "mount-core"
       ],
-      "rationale": "C shim op_poll replies ENOSYS, epoll observation in mount-core."
+      "rationale": "bfuser's default poll reply is ENOSYS, exercised through epoll in mount-core."
     },
     "TestMountedFileReflectsExternalHeadSwitch": {
       "status": "mapped",

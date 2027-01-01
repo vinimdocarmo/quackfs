@@ -6,6 +6,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "model" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

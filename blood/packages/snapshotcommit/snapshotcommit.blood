@@ -65,7 +65,7 @@ pub fn Writer.has_uncertain(writer: Writer) -> bool {
 }
 
 fn Writer.reconcile_locked(mut writer: Writer, mut tx: qpg.Tx, file_id: u64) -> Option<UncertainCommit> needs {
-    std.sys.Net, std.sys.Poll,
+    std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { model.DomainError } {
     tx.advisory_xact_lock_i64(file_id)?
     let .Some(uncertain) = writer.uncertain else { return .None }
@@ -84,7 +84,7 @@ fn Writer.reconcile_locked(mut writer: Writer, mut tx: qpg.Tx, file_id: u64) -> 
 }
 
 pub fn Writer.reconcile(mut writer: Writer, pool: qpg.Pool, file_id: u64) -> bool needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     let tx = pool.begin_write()?
     defer pool.finish(move tx)
@@ -110,7 +110,7 @@ enum CommitPhase {
 
 pub fn Writer.commit(mut writer: Writer, pool: qpg.Pool, candidate: Candidate) -> Outcome needs {
     objectstore.ObjectStore,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } {
     commit_with(mut writer, pool, candidate, |mut tx: qpg.Tx, _phase: CommitPhase| -> Result<(), model.DomainError> {
         try tx.commit()
@@ -122,7 +122,7 @@ priv fn commit_with(
     send_commit: |mut qpg.Tx, CommitPhase| -> Result<(), model.DomainError> from { send_commit },
 ) -> Outcome needs {
     objectstore.ObjectStore,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } {
     let digest = candidate_digest(candidate.data, candidate.chunks)
     let confirmed = false
@@ -151,7 +151,7 @@ fn Writer.attempt(
     send_commit: |mut qpg.Tx, CommitPhase| -> Result<(), model.DomainError> from { send_commit },
 ) -> Attempt needs {
     objectstore.ObjectStore,
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } fails { model.DomainError } {
     let tx = pool.begin_write()?
     defer pool.finish(move tx)
@@ -227,7 +227,7 @@ fn Writer.attempt(
     .Finished(.Some(commit))
 }
 
-pub fn check_head(mut tx: qpg.Tx, file_id: u64, filename: str, operation: model.ReadOnlyOperation) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn check_head(mut tx: qpg.Tx, file_id: u64, filename: str, operation: model.ReadOnlyOperation) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     match try metadata.get_head_version_tag(mut tx, file_id) {
         .Ok(head) => fail model.read_only_for(filename, head.tag, operation),
         .Err(model.DomainError.NotFound) => (),
@@ -236,7 +236,7 @@ pub fn check_head(mut tx: qpg.Tx, file_id: u64, filename: str, operation: model.
 }
 
 fn publish(mut tx: qpg.Tx, candidate: Candidate, digest: [u8; 32], reservation: Option<str>) -> SnapshotCommit needs {
-    objectstore.ObjectStore, std.sys.Net, std.sys.Poll,
+    objectstore.ObjectStore, std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { model.DomainError } {
     let key = match reservation {
         .Some(id) => "snapshot_layers/$id",

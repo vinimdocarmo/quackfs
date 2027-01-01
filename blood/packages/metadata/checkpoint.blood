@@ -21,7 +21,7 @@ pub fn WalGeneration.matches(generation: WalGeneration, digest: [u8; 32], finger
     generation.candidate_digest == digest
 }
 
-pub fn find_reservation(mut tx: qpg.Tx, key: ReservationKey) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn find_reservation(mut tx: qpg.Tx, key: ReservationKey) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: FindReservation :one
 SELECT
@@ -42,7 +42,7 @@ WHERE
     .None
 }
 
-pub fn reserve(mut tx: qpg.Tx, id: str, key: ReservationKey) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn reserve(mut tx: qpg.Tx, id: str, key: ReservationKey) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: Reserve :exec
 INSERT INTO
@@ -58,7 +58,7 @@ VALUES
     ])?
 }
 
-pub fn delete_reservation(mut tx: qpg.Tx, id: str) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn delete_reservation(mut tx: qpg.Tx, id: str) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: DeleteReservation :exec
 DELETE FROM
@@ -69,7 +69,7 @@ WHERE
     let _ = tx.exec(sql, [qpg.param_text(id)])?
 }
 
-pub fn find_version_tag_id(mut tx: qpg.Tx, file_id: u64, tag: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn find_version_tag_id(mut tx: qpg.Tx, file_id: u64, tag: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: GetVersionTagIDByDatabaseFileAndTag :one
 SELECT
@@ -90,14 +90,14 @@ WHERE
     .None
 }
 
-fn insert_id(mut tx: qpg.Tx, sql: str, params: [qpg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+fn insert_id(mut tx: qpg.Tx, sql: str, params: [qpg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let .Some(row) = tx.query_opt(sql, params)? else {
         fail model.backend_postgres("insert returned no row")
     }
     row.u64(0u64)?
 }
 
-pub fn insert_version_tag(mut tx: qpg.Tx, tag: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn insert_version_tag(mut tx: qpg.Tx, tag: str) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: InsertVersionTag :one
 INSERT INTO version_tags (tag) VALUES ($1) RETURNING id
@@ -105,7 +105,7 @@ INSERT INTO version_tags (tag) VALUES ($1) RETURNING id
     insert_id(mut tx, sql, [qpg.param_text(tag)])?
 }
 
-pub fn insert_snapshot_layer(mut tx: qpg.Tx, version_tag_id: u64, key: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn insert_snapshot_layer(mut tx: qpg.Tx, version_tag_id: u64, key: str) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: InsertSnapshotLayer :one
 INSERT INTO
@@ -117,7 +117,7 @@ RETURNING id
     insert_id(mut tx, sql, [qpg.param_int(version_tag_id.to_i64()), qpg.param_text(key)])?
 }
 
-pub fn add_layer_reference(mut tx: qpg.Tx, file_id: u64, layer_id: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn add_layer_reference(mut tx: qpg.Tx, file_id: u64, layer_id: u64) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: AddLayerReference :exec
 INSERT INTO
@@ -128,7 +128,7 @@ VALUES
     let _ = tx.exec(sql, [qpg.param_int(file_id.to_i64()), qpg.param_int(layer_id.to_i64())])?
 }
 
-pub fn insert_chunk(mut tx: qpg.Tx, layer_id: u64, chunk: model.Chunk) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn insert_chunk(mut tx: qpg.Tx, layer_id: u64, chunk: model.Chunk) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: InsertChunk :exec
 INSERT INTO
@@ -154,7 +154,7 @@ fn decode_sha256(text: str) -> [u8; 32] fails { model.DomainError } {
     digest
 }
 
-pub fn find_wal_generation(mut tx: qpg.Tx, file_id: u64) -> Option<WalGeneration> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn find_wal_generation(mut tx: qpg.Tx, file_id: u64) -> Option<WalGeneration> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: FindWALGeneration :one
 SELECT
@@ -186,7 +186,7 @@ WHERE
     })
 }
 
-pub fn record_wal_generation(mut tx: qpg.Tx, file_id: u64, generation: WalGeneration) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn record_wal_generation(mut tx: qpg.Tx, file_id: u64, generation: WalGeneration) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: RecordWALGeneration :exec
 INSERT INTO
@@ -213,7 +213,7 @@ DO UPDATE SET
     ])?
 }
 
-pub fn delete_wal_generation(mut tx: qpg.Tx, file_id: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn delete_wal_generation(mut tx: qpg.Tx, file_id: u64) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let sql = """
 -- name: DeleteWALGeneration :exec
 DELETE FROM

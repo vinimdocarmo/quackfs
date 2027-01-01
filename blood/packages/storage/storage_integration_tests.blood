@@ -35,7 +35,7 @@ fn test_pg_config(max_size: u64) -> qpg.Config needs { std.sys.Env } {
     }
 }
 
-fn setup_pool(max_size: u64) -> qpg.Pool needs { std.sys.Host } fails { model.DomainError } {
+fn setup_pool(max_size: u64) -> qpg.Pool needs { std.sys.Host, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let cfg: qpg.Config = test_pg_config(max_size)
     let opened: Result<qpg.Pool, model.DomainError> = try {
         .Ok(qpg.Pool.open(cfg)?)
@@ -56,7 +56,7 @@ fn setup_pool(max_size: u64) -> qpg.Pool needs { std.sys.Host } fails { model.Do
     }
 }
 
-fn cleanup_fixture(pool: qpg.Pool, name: str, tag_prefix: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn cleanup_fixture(pool: qpg.Pool, name: str, tag_prefix: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let _ = pool.exec("DELETE FROM heads WHERE database_file_id IN (SELECT id FROM database_files WHERE name = $1)", [qpg.param_text(name)])?
     let _ = pool.exec("DELETE FROM layer_references WHERE database_file_id IN (SELECT id FROM database_files WHERE name = $1)", [qpg.param_text(name)])?
     let _ = pool.exec("DELETE FROM chunks WHERE snapshot_layer_id IN (SELECT sl.id FROM snapshot_layers sl JOIN version_tags vt ON vt.id = sl.version_tag_id WHERE vt.tag LIKE $1)", [qpg.param_text(tag_prefix)])?
@@ -69,7 +69,7 @@ fn insert_returning_id(
     pool: qpg.Pool,
     sql_text: str,
     params: [qpg.Param],
-) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let row = match pool.query_opt(sql_text, params)? {
         Option.Some(r) => r,
         Option.None => fail model.backend_postgres("seed returned no row"),
@@ -85,7 +85,7 @@ struct Seeded {
     l2: u64,
 }
 
-fn seed_file(pool: qpg.Pool, name: str, tag_prefix: str, sl1: str, sl2: str) -> Seeded needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn seed_file(pool: qpg.Pool, name: str, tag_prefix: str, sl1: str, sl2: str) -> Seeded needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     cleanup_fixture(pool, name, tag_prefix)?
     let db_id: u64 = insert_returning_id(pool, "INSERT INTO database_files (name) VALUES ($1) RETURNING id", [qpg.param_text(name)])?
     let t1: u64 = insert_returning_id(pool, "INSERT INTO version_tags (tag) VALUES ($1) RETURNING id", [qpg.param_text("${tag_prefix}v1")])?
@@ -97,25 +97,25 @@ fn seed_file(pool: qpg.Pool, name: str, tag_prefix: str, sl1: str, sl2: str) -> 
     Seeded { db_id, t1, t2, l1, l2 }
 }
 
-fn insert_chunk(pool: qpg.Pool, layer_id: u64, sl_range: str, db_range: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn insert_chunk(pool: qpg.Pool, layer_id: u64, sl_range: str, db_range: str) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let _ = pool.exec(
         "INSERT INTO chunks (snapshot_layer_id, snapshot_layer_range, database_file_range) VALUES ($1, $2::INT8RANGE, $3::INT8RANGE)",
         [qpg.param_int(layer_id.to_i64()), qpg.param_text(sl_range), qpg.param_text(db_range)],
     )?
 }
 
-fn set_head(pool: qpg.Pool, db_id: u64, tag_id: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn set_head(pool: qpg.Pool, db_id: u64, tag_id: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let _ = pool.exec(
         "INSERT INTO heads (database_file_id, version_tag_id) VALUES ($1, $2) ON CONFLICT (database_file_id) DO UPDATE SET version_tag_id = $2",
         [qpg.param_int(db_id.to_i64()), qpg.param_int(tag_id.to_i64())],
     )?
 }
 
-fn clear_head(pool: qpg.Pool, db_id: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn clear_head(pool: qpg.Pool, db_id: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let _ = pool.exec("DELETE FROM heads WHERE database_file_id = $1", [qpg.param_int(db_id.to_i64())])?
 }
 
-fn seed_layered_fixture(pool: qpg.Pool) -> Seeded needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn seed_layered_fixture(pool: qpg.Pool) -> Seeded needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let ids: Seeded = seed_file(
         pool,
         "layered.duckdb",
@@ -154,7 +154,7 @@ fn bytes_of(data: [u8]) -> Vec<u8> {
 @tag("integration")
 @timeout(ms: 30000)
 test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, and windows" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         provide { objectstore.Memory } {
             let pool: qpg.Pool = setup_pool(4u64)?
             let mgr: Manager = Manager.new(move pool)
@@ -233,7 +233,7 @@ test "pinned Head, unpinned latest, multi-chunk, overlap, sparse gap, one-byte, 
 @tag("integration")
 @timeout(ms: 30000)
 test "WAL Checkpoint persists the Candidate and reuses the same generation after restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let name = "replay-${snapshotcommit.uuid()?}.duckdb"
         let ctrl = setup_pool(1u64)?
         defer qpg.Pool.close(move ctrl)
@@ -276,7 +276,7 @@ WHERE database_file_id = $1
 @tag("integration")
 @timeout(ms: 30000)
 test "stale implicit gaps preserve intervening commits and later writes extend committed EOF" {
-    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let ctrl = setup_pool(1u64)?
         defer qpg.Pool.close(move ctrl)
         let sparse = Manager.new(setup_pool(1u64)?)
@@ -319,7 +319,7 @@ test "stale implicit gaps preserve intervening commits and later writes extend c
 @tag("integration")
 @timeout(ms: 30000)
 test "failed Head probes surface on reads and writes without staging bytes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let ctrl = setup_pool(1u64)?
         defer qpg.Pool.close(move ctrl)
         let config = test_pg_config(1u64)
@@ -353,7 +353,7 @@ priv shareable service ConcurrentWrites {
 }
 
 priv layer ConcurrentWritesLive(first: Manager, second: Manager): ConcurrentWrites needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
     std.tasks.Tasks, objectstore.ObjectStore,
 } {
     fn write(filename: str, data: [u8], offset: u64) -> () fails { model.DomainError } {
@@ -380,7 +380,7 @@ priv layer ConcurrentWritesLive(first: Manager, second: Manager): ConcurrentWrit
 @tag("integration")
 @timeout(ms: 30000)
 test "concurrent writes are linearizable and duplicate Checkpoints serialize across Managers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, objectstore.Memory, tls.Unaudited, crypto.Unaudited } {
         let ctrl = setup_pool(1u64)?
         defer qpg.Pool.close(move ctrl)
         let first = Manager.new(setup_pool(1u64)?)
@@ -459,7 +459,7 @@ fn signal_or_wait(sem: std.sync.Semaphore, wait: bool) {
 }
 
 priv layer HoldLocalMutation(manager: Manager): LocalMutation needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
 } {
     let entered: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
     let interrupt: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
@@ -501,7 +501,7 @@ fn run_canceled_mutation(name: str) needs { LocalMutation, std.tasks.Tasks } {
 @tag("integration")
 @timeout(ms: 30000)
 test "WAL cancellation holds the PostgreSQL Head lock through the local mutation and rollback" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         let ctrl = setup_pool(1u64)?
         defer qpg.Pool.close(move ctrl)
         let mgr = Manager.new(setup_pool(1u64)?)
@@ -550,6 +550,8 @@ priv layer ManagerReadOps(move mgr: Manager): ReadOps needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.tasks.Tasks,
 } {
     defer Manager.close(move mgr)
@@ -566,7 +568,7 @@ priv layer ManagerReadOps(move mgr: Manager): ReadOps needs {
 @tag("integration")
 @timeout(ms: 45000)
 test "capped pool concurrent reads on max_size 1 and 2 share the per-file gate and lease cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         provide { objectstore.Memory } {
             let ctrl: qpg.Pool = setup_pool(2u64)?
             defer qpg.Pool.close(move ctrl)
@@ -642,6 +644,8 @@ priv layer HolderOps(move ctrl: qpg.Pool): HoldLock needs {
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
     std.tasks.Tasks,
 } {
     defer qpg.Pool.close(move ctrl)
@@ -680,7 +684,7 @@ priv layer HolderOps(move ctrl: qpg.Pool): HoldLock needs {
 @tag("integration")
 @timeout(ms: 30000)
 test "cancellation wakes a blocked PostgreSQL read, discards the lease, and leaves the manager usable" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         provide { objectstore.Memory } {
             let ctrl: qpg.Pool = setup_pool(1u64)?
             let ids_res: Result<Seeded, model.DomainError> = try {
@@ -773,7 +777,7 @@ test "cancellation wakes a blocked PostgreSQL read, discards the lease, and leav
 @tag("integration")
 @timeout(ms: 30000)
 test "small window of a large committed chunk downloads only the window and merges neighboring chunks" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         provide { objectstore.Memory } {
             let ctrl: qpg.Pool = setup_pool(2u64)?
             defer qpg.Pool.close(move ctrl)

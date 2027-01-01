@@ -225,12 +225,12 @@ pub fn Pool.open(config: Config) -> Pool fails { model.DomainError } {
     }
 }
 
-pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Pool { inner } = move pool
     sql.pg.Pool.close(move inner)
 }
 
-priv fn Pool.release_or_discard(pool: Pool, move lease: sql.pg.Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Pool.release_or_discard(pool: Pool, move lease: sql.pg.Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if lease.conn.is_closed() || !(lease.conn.tx_status() is .Idle) {
         pool.inner.discard(move lease)
     } else {
@@ -239,7 +239,7 @@ priv fn Pool.release_or_discard(pool: Pool, move lease: sql.pg.Lease) needs { st
 }
 
 /// Fail-fast startup connectivity probe.
-pub fn Pool.ping(pool: Pool) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+pub fn Pool.ping(pool: Pool) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
     let lease: sql.pg.Lease = match move acquired {
         .Ok(l) => move l,
@@ -258,7 +258,7 @@ pub fn Pool.ping(pool: Pool) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Pol
     }
 }
 
-pub fn Pool.query_all(pool: Pool, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+pub fn Pool.query_all(pool: Pool, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
     let lease: sql.pg.Lease = match move acquired {
         .Ok(l) => move l,
@@ -280,7 +280,7 @@ pub fn Pool.query_all(pool: Pool, sql_text: str, params: [Param]) -> Vec<Row> ne
     }
 }
 
-pub fn Pool.query_opt(pool: Pool, sql_text: str, params: [Param]) -> Option<Row> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+pub fn Pool.query_opt(pool: Pool, sql_text: str, params: [Param]) -> Option<Row> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let rows: Vec<Row> = pool.query_all(sql_text, params)?
     if rows.len() > 1u64 {
         fail decode_error("multiple rows for query_opt")
@@ -289,7 +289,7 @@ pub fn Pool.query_opt(pool: Pool, sql_text: str, params: [Param]) -> Option<Row>
     Option.Some(Row { cells: rows[0u64].cells.clone() })
 }
 
-pub fn Pool.exec(pool: Pool, sql_text: str, params: [Param]) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+pub fn Pool.exec(pool: Pool, sql_text: str, params: [Param]) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
     let lease: sql.pg.Lease = match move acquired {
         .Ok(l) => move l,
@@ -339,7 +339,7 @@ pub linear struct Tx {
     priv lease: sql.pg.Lease,
 }
 
-pub fn Tx.query_all(mut tx: Tx, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn Tx.query_all(mut tx: Tx, sql_text: str, params: [Param]) -> Vec<Row> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let pg_params: Vec<pg.Param> = to_pg_params(params)
     let res: Result<pg.QueryResult, pg.Error> = try {
         .Ok(tx.lease.conn.query(sql_text, pg_params.view_of(), 0u64, pg.PrepareMode.None)?)
@@ -350,7 +350,7 @@ pub fn Tx.query_all(mut tx: Tx, sql_text: str, params: [Param]) -> Vec<Row> need
     }
 }
 
-pub fn Tx.query_opt(mut tx: Tx, sql_text: str, params: [Param]) -> Option<Row> needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn Tx.query_opt(mut tx: Tx, sql_text: str, params: [Param]) -> Option<Row> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let rows: Vec<Row> = tx.query_all(sql_text, params)?
     if rows.len() > 1u64 {
         fail decode_error("multiple rows for query_opt")
@@ -359,7 +359,7 @@ pub fn Tx.query_opt(mut tx: Tx, sql_text: str, params: [Param]) -> Option<Row> n
     Option.Some(Row { cells: rows[0u64].cells.clone() })
 }
 
-pub fn Tx.exec(mut tx: Tx, sql_text: str, params: [Param]) -> i64 needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn Tx.exec(mut tx: Tx, sql_text: str, params: [Param]) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let pg_params: Vec<pg.Param> = to_pg_params(params)
     let res: Result<i64, pg.Error> = try {
         .Ok(tx.lease.conn.exec(sql_text, pg_params.view_of(), 0u64, pg.PrepareMode.None)?)
@@ -372,7 +372,7 @@ pub fn Tx.exec(mut tx: Tx, sql_text: str, params: [Param]) -> i64 needs { std.sy
 
 
 /// Transaction-scoped Database File advisory lock (Checkpoint/Head protocol).
-pub fn Tx.advisory_xact_lock_i64(mut tx: Tx, database_file_id: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn Tx.advisory_xact_lock_i64(mut tx: Tx, database_file_id: u64) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let _rows: Vec<Row> = tx.query_all(
         "SELECT pg_advisory_xact_lock($1::BIGINT)",
         [param_int(database_file_id.to_i64())],
@@ -380,14 +380,14 @@ pub fn Tx.advisory_xact_lock_i64(mut tx: Tx, database_file_id: u64) -> () needs 
 }
 
 /// Transaction-scoped WAL Head advisory lock: namespace 0x57414c and hashtext(filename).
-pub fn Tx.advisory_xact_lock_2i(mut tx: Tx, ns: i64, filename: str) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn Tx.advisory_xact_lock_2i(mut tx: Tx, ns: i64, filename: str) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let _rows: Vec<Row> = tx.query_all(
         "SELECT pg_advisory_xact_lock($1::integer, hashtext($2))",
         [param_int(ns), param_text(filename)],
     )?
 }
 
-fn Pool.begin(pool: Pool, sql_text: str) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+fn Pool.begin(pool: Pool, sql_text: str) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let acquired: Result<sql.pg.Lease, sql.Error> = try { .Ok(pool.inner.acquire()?) } catch { e => .Err(e) }
     let lease: sql.pg.Lease = match move acquired {
         .Ok(l) => move l,
@@ -410,12 +410,12 @@ fn Pool.begin(pool: Pool, sql_text: str) -> Tx needs { std.sys.Net, std.sys.Dns,
     Tx { lease: move lease }
 }
 
-pub fn Pool.begin_write(pool: Pool) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+pub fn Pool.begin_write(pool: Pool) -> Tx needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     pool.begin("BEGIN ISOLATION LEVEL READ COMMITTED")?
 }
 
 /// Call from a defer on the owning request so a canceled scope cannot interrupt rollback.
-pub fn Pool.finish(pool: Pool, move tx: Tx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Pool.finish(pool: Pool, move tx: Tx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Tx { lease } = move tx
     if !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle) {
         let _: Result<Vec<pg.QueryResult>, pg.Error> = try {
@@ -425,7 +425,7 @@ pub fn Pool.finish(pool: Pool, move tx: Tx) needs { std.sys.Net, std.sys.Poll, s
     pool.release_or_discard(move lease)
 }
 
-pub fn Tx.commit(mut tx: Tx) -> () needs { std.sys.Net, std.sys.Poll } fails { model.DomainError } {
+pub fn Tx.commit(mut tx: Tx) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
     let ran: Result<Vec<pg.QueryResult>, pg.Error> = try {
         .Ok(tx.lease.conn.simple_query("COMMIT")?)
     } catch { e => .Err(move e) }
@@ -447,7 +447,7 @@ pub fn Tx.commit(mut tx: Tx) -> () needs { std.sys.Net, std.sys.Poll } fails { m
 pub fn Pool.read_write_tx<T>(
     pool: Pool,
     body: |mut Tx| -> Result<T, model.DomainError> from { body },
-) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let tx = pool.begin_write()?
     defer pool.finish(move tx)
     match move body(mut tx) {
@@ -466,7 +466,7 @@ pub fn Pool.read_write_tx<T>(
 pub fn Pool.read_tx<T>(
     pool: Pool,
     body: |mut Tx| -> Result<T, model.DomainError> from { body },
-) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { model.DomainError } {
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { model.DomainError } {
     let begin_sql: str = pg.format_begin_sql(pg.TxOptions { isolation: .RepeatableRead, read_only: true, deferrable: false })
     let tx = pool.begin(begin_sql)?
     defer pool.finish(move tx)

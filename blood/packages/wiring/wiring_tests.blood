@@ -4,7 +4,7 @@ namespace wiring;
 @tag("integration")
 @timeout(ms: 30000)
 test "open_manager boots from environment and serves a read-only metadata query; S3 config failures preserve prefix" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         let cfg: RuntimeConfig = RuntimeConfig.from_env()
         let mgr: storage.Manager = open_manager(cfg)?
         defer storage.Manager.close(move mgr)

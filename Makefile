@@ -8,8 +8,8 @@
 PGPASSWORD ?= password
 export PGPASSWORD
 
-# Blood toolchain settings (0.0.23; Clang 16 + libfuse3 in the Dev Container/CI).
-BLOOD_CC ?= /usr/bin/clang-16
+# Blood toolchain settings (Clang 18 in the Dev Container/CI).
+BLOOD_CC ?= /usr/bin/clang-18
 BLOOD_TOOLCHAIN_AUTO ?= 1
 BLOOD_JOBS ?= 1
 BLOOD_ENV = BLOOD_TOOLCHAIN_AUTO=$(BLOOD_TOOLCHAIN_AUTO) BLOOD_CC=$(BLOOD_CC) BLOOD_JOBS=$(BLOOD_JOBS)

@@ -2,7 +2,11 @@
 
 # QuackFS
 
-![QuackFS Logo](./quackfs-logo.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/header-light.svg">
+  <img alt="quackfs" src="assets/header-light.svg" width="480">
+</picture>
 
 QuackFS is a FUSE-based filesystem that uses PostgreSQL and S3 as a backend for persistence. Its storage model is based on Differential Storage, meaning that it only stores the differences between write operations, which allows for time-travel, zero-copy sharing and efficient versioning.
 

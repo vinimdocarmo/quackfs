@@ -1,10 +1,9 @@
 /// QuackFS mount rewrite workspace. Toolchain pinned by the rewrite spec.
 Workspace {
     members: ["apps/*", "packages/*"]
-    toolchain: "0.0.23"
+    toolchain: "0.0.30"
     grants: [
-        Grant { via: ["pg", "tls"], caps: [.Fs] }
-        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "model" }
         Dep { name: "qpg", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

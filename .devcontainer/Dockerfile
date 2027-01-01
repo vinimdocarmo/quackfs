@@ -58,28 +58,28 @@ RUN apt-get update \
     && apt-get -y install build-essential cmake cppcheck valgrind clang lldb llvm gdb wget \
     # Install tools and shells not in common script
     && apt-get install -yq vim vim-doc xtail software-properties-common libsecret-1-dev \
-    # Install libs which is need for this project
-    && apt-get install -y fuse3 libfuse3-dev pkg-config python3-pip \
+    # Install fusermount3 for unprivileged mount and unmount.
+    && apt-get install -y fuse3 python3-pip \
     # Clean up
     && apt-get autoremove -y && apt-get clean -y
 
-# Blood needs Clang 16+ and the matching compiler-rt for sanitized native builds.
+# Blood needs Clang 18+ on arm64 and the matching compiler-rt for sanitized native builds.
 # On focal arm64, lld crashes with --icf=safe when linking the TSan runtime.
 # Leave lld uninstalled there so Blood uses GNU ld.
 RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg \
-    && echo "deb http://apt.llvm.org/focal/ llvm-toolchain-focal-16 main" > /etc/apt/sources.list.d/llvm-16.list \
+    && echo "deb https://apt.llvm.org/focal/ llvm-toolchain-focal-18 main" > /etc/apt/sources.list.d/llvm-18.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends clang-16 libclang-rt-16-dev \
+    && apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev \
     && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
-        apt-get install -y --no-install-recommends lld-16; \
+        apt-get install -y --no-install-recommends lld-18; \
     fi \
-    && update-alternatives --install /usr/bin/clang clang /usr/bin/clang-16 100 \
-    && update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-16 100 \
+    && update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100 \
+    && update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 100 \
     && clang --version \
     && rm -rf /var/lib/apt/lists/*
 
 # Install the pinned Blood toolchain (SHA-256 verified by the upstream installer).
-ARG BLOOD_VERSION=0.0.23
+ARG BLOOD_VERSION=0.0.30
 RUN set -eu; \
     tmp="$(mktemp -d)"; \
     chmod 700 "$tmp"; \
@@ -89,7 +89,7 @@ RUN set -eu; \
     /opt/blood/bin/blood --version
 
 ENV PATH="/opt/blood/bin:${PATH}" \
-    BLOOD_CC="/usr/bin/clang-16"
+    BLOOD_CC="/usr/bin/clang-18"
 
 # Install DuckDB based on architecture
 RUN ARCH=$(arch) && \
