@@ -1,0 +1,308 @@
+/// Pure CLI grammar and formatting tests for the Blood op app.
+namespace op;
+
+fn combined(cmd: Command) -> (u8, str) {
+    match cmd {
+        Command.Done { code, stdout, stderr } => {
+            let text: str = stdout.clone()
+            text.push(stderr)
+            (code, text)
+        }
+        _ => (255u8, "not a Done command"),
+    }
+}
+
+test "argv validation rejects bad shapes before any storage is opened" {
+    let args: Vec<str> = ["log", "-h"]
+    // log help
+    let (code, text) = combined(parse_args(args))
+    assert code == 0u8
+    assert text.contains("Usage: op log")
+    assert text.contains("-file")
+    assert text.contains("-plain")
+    // top-level help
+    args = ["-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 0u8
+    assert text.contains("Usage: op <command>")
+    assert text.contains("op log -h")
+    args = ["help"]
+    let (code, _) = combined(parse_args(args))
+    assert code == 0u8
+    args = ["--help"]
+    let (code, _) = combined(parse_args(args))
+    assert code == 0u8
+    // empty and unknown
+    args = []
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Usage: op <command>")
+    args = ["bogus"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unknown command: bogus")
+    assert text.contains("Usage: op <command>")
+    // log errors
+    args = ["log"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -file")
+    assert text.contains("Usage: op log -file")
+    args = ["log", "-bogus"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag provided but not defined: -bogus")
+    args = ["log", "-file"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag needs an argument: -file")
+    args = ["log", "-file", "db.duckdb", "extra"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unexpected arguments: extra")
+    args = ["log", "-file", "-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -file requires a filename")
+    args = ["log", "-file", "-plain"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -file requires a filename")
+    args = ["log", "--file", "-plain"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -file requires a filename")
+    // clone help/errors
+    args = ["clone", "-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 0u8
+    assert text.contains("Usage: op clone -source")
+    assert text.contains("-target")
+    assert text.contains("-version-tag")
+    args = ["clone"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -source")
+    args = ["clone", "-source", "source.duckdb", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -target")
+    args = ["clone", "-source", "source.duckdb", "-target", "target.duckdb"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -version-tag")
+    args = ["clone", "-bogus"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag provided but not defined: -bogus")
+    args = ["clone", "-source"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag needs an argument: -source")
+    args = ["clone", "-source", "-target", "target.duckdb", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -source requires a value")
+    args = ["clone", "-source", "source.duckdb", "-target", "target.duckdb", "-version-tag", "v1", "extra"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unexpected arguments: extra")
+    args = ["clone", "-source", "source.duckdb", "-target", "target.duckdb.wal", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    assert text.contains("target.duckdb.wal")
+    args = ["clone", "-source", "source.duckdb", "-target", "dir/target.duckdb", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    args = ["clone", "-source", "source.duckdb", "-target", "target.txt", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    args = ["clone", "-source", "source.duckdb", "-target", "tmp", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    assert text.contains("\"tmp\"")
+    assert text.contains("251 bytes")
+    args = ["clone", "-source", "source.duckdb", "-target", "duckdb", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    let long: str = ""
+    for _ in 0u64..245u64 { long.push("a") }
+    long.push(".duckdb")
+    args = ["clone", "-source", "source.duckdb", "-target", long, "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    assert text.contains("251 bytes")
+    let nul_target: str = "bad"
+    nul_target.push("\u{0}")
+    nul_target.push(".duckdb")
+    args = ["clone", "-source", "source.duckdb", "-target", nul_target, "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Invalid target filename")
+    assert text.contains("NUL")
+    // head help/errors
+    args = ["head", "-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 0u8
+    assert text.contains("Usage: op head <action>")
+    args = ["head"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Usage: op head <action>")
+    args = ["head", "bogus"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unknown head action: bogus")
+    args = ["head", "set", "-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 0u8
+    assert text.contains("Usage: op head set -file")
+    assert text.contains("-version-tag")
+    args = ["head", "set"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -file")
+    args = ["head", "set", "-file", "db.duckdb"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -version-tag")
+    args = ["head", "set", "-bogus"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag provided but not defined: -bogus")
+    args = ["head", "set", "-file"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag needs an argument: -file")
+    args = ["head", "set", "-file", "-version-tag", "v1"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -file requires a value")
+    args = ["head", "set", "-file", "db.duckdb", "-version-tag", "-plain"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -version-tag requires a value")
+    args = ["head", "set", "-file", "db.duckdb", "-version-tag", "v1", "extra"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unexpected arguments: extra")
+    args = ["head", "clear", "-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 0u8
+    assert text.contains("Usage: op head clear -file")
+    args = ["head", "clear"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Missing required flag: -file")
+    args = ["head", "clear", "-bogus"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag provided but not defined: -bogus")
+    args = ["head", "clear", "-file", "-h"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("flag -file requires a value")
+    args = ["head", "clear", "-file", "db.duckdb", "extra"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unexpected arguments: extra")
+}
+
+test "flag forms preserve single/double dash, equals, last-wins, and flag-like names" {
+    let args: Vec<str> = ["log", "-file=db.duckdb", "-plain=false"]
+    match parse_args(args) {
+        Command.Log { file, plain } => {
+            assert file == "db.duckdb"
+            assert !plain
+        }
+        _ => assert false,
+    }
+    args = ["log", "--file", "db.duckdb", "--plain"]
+    match parse_args(args) {
+        Command.Log { file, plain } => {
+            assert file == "db.duckdb"
+            assert plain
+        }
+        _ => assert false,
+    }
+    args = ["log", "-file", "first.duckdb", "--file=second.duckdb", "-plain=true", "-plain=false"]
+    match parse_args(args) {
+        Command.Log { file, plain } => {
+            assert file == "second.duckdb"
+            assert !plain
+        }
+        _ => assert false,
+    }
+    args = ["log", "-file=-h"]
+    match parse_args(args) {
+        Command.Log { file, plain } => {
+            assert file == "-h"
+            assert !plain
+        }
+        _ => assert false,
+    }
+    args = ["log", "-file", "./-plain"]
+    match parse_args(args) {
+        Command.Log { file, .. } => assert file == "./-plain",
+        _ => assert false,
+    }
+    args = ["clone", "-source=source.duckdb", "-target=target.duckdb", "-version-tag=v1"]
+    match parse_args(args) {
+        Command.Clone { source, target, version_tag } => {
+            assert source == "source.duckdb"
+            assert target == "target.duckdb"
+            assert version_tag == "v1"
+        }
+        _ => assert false,
+    }
+    args = ["clone", "-source", "source.duckdb", "-target", " leading.duckdb", "-version-tag", "v1"]
+    match parse_args(args) {
+        Command.Clone { target, .. } => assert target == " leading.duckdb",
+        _ => assert false,
+    }
+    args = ["head", "set", "-file=db.duckdb", "-version-tag=v1"]
+    match parse_args(args) {
+        Command.HeadSet { file, version_tag } => {
+            assert file == "db.duckdb"
+            assert version_tag == "v1"
+        }
+        _ => assert false,
+    }
+    args = ["head", "clear", "--file", "db.duckdb"]
+    match parse_args(args) {
+        Command.HeadClear { file } => assert file == "db.duckdb",
+        _ => assert false,
+    }
+    // `--` ends flag parsing; a following positional is rejected.
+    args = ["log", "--", "-file=db.duckdb"]
+    let (code, text) = combined(parse_args(args))
+    assert code == 1u8
+    assert text.contains("Unexpected arguments")
+}
+
+test "timestamps format to milliseconds or N/A" {
+    assert format_timestamp("") == "N/A"
+    assert format_timestamp("2026-12-20 10:11:12.345678") == "2026-12-20 10:11:12.345"
+    assert format_timestamp("2026-12-20 10:11:12") == "2026-12-20 10:11:12.000"
+    assert format_timestamp("2026-12-20 10:11:12.12") == "2026-12-20 10:11:12.120"
+}
+
+test "plain history output matches the Go op table layout" {
+    let tags: Vec<model.VersionTag> = [
+        model.VersionTag { id: 2u64, tag: "223e4567-e89b-12d3-a456-426614174111", created_at: "2026-12-21 09:00:00" },
+        model.VersionTag { id: 1u64, tag: "123e4567-e89b-12d3-a456-426614174000", created_at: "2026-12-20 10:11:12.345678" },
+    ]
+    let out: str = format_plain_history("demo.duckdb", tags, "123e4567-e89b-12d3-a456-426614174000")
+    let want: str = "Snapshot history for Database File: demo.duckdb\n"
+    want.push("VERSION TAG                          TIMESTAMP                      HEAD\n")
+    want.push("------------------------------------------------------------------------\n")
+    want.push("223e4567-e89b-12d3-a456-426614174111 2026-12-21 09:00:00.000        \n")
+    want.push("123e4567-e89b-12d3-a456-426614174000 2026-12-20 10:11:12.345        <---\n")
+    assert out == want
+}

@@ -1,0 +1,428 @@
+/// Argument parsing and formatted help/plain output for the Blood `op` CLI.
+namespace op;
+
+pub const TOP_USAGE: str = "Usage: op <command> [options]\nCommands:\n  log        - List all Snapshots for a specific Database File and indicate its Head\n  clone      - Create a new Database File sharing committed Snapshot Layers up to a Snapshot\n  head       - Set or clear a Database File's Head for time travel\n\nFor detailed command usage:\n  op log -h\n  op clone -h\n  op head -h\n\nExamples:\n  op log -file db.duckdb\n  op log -file db.duckdb -plain\n  op clone -source source.duckdb -target clone.duckdb -version-tag v1\n  op head set -file db.duckdb -version-tag v1\n  op head clear -file db.duckdb\n"
+
+pub const LOG_USAGE: str = "Usage: op log -file <filename> [-plain]\n\nOptions:\n  -file string\n        Target Database File to show Snapshot history for\n  -plain\n        Print Snapshot history as plain text without the interactive UI\n\nPlain output is also used automatically when stdout is not a terminal or too narrow.\n"
+
+pub const CLONE_USAGE: str = "Usage: op clone -source <file> -target <file> -version-tag <tag>\n\nOptions:\n  -source string\n        Source file to clone from\n  -target string\n        New target file to create\n  -version-tag string\n        Version Tag to clone up to\n"
+
+pub const HEAD_USAGE: str = "Usage: op head <action> [options]\nActions:\n  set        - Pin a Database File to a specific Snapshot for time travel\n  clear      - Remove a Database File's Head and re-enable writes\n\nFor detailed action usage:\n  op head set -h\n  op head clear -h\n"
+
+pub const HEAD_SET_USAGE: str = "Usage: op head set -file <filename> -version-tag <tag>\n\nOptions:\n  -file string\n        Target file\n  -version-tag string\n        Version Tag to set as Head\n"
+
+pub const HEAD_CLEAR_USAGE: str = "Usage: op head clear -file <filename>\n\nOptions:\n  -file string\n        Target file\n"
+
+pub const VERSION_TAG_COLUMN_WIDTH: u64 = 36u64;
+pub const TIMESTAMP_COLUMN_WIDTH: u64 = 30u64;
+pub const MIN_INTERACTIVE_WIDTH: u64 = 77u64;
+
+pub enum Command {
+    Log { file: str, plain: bool },
+    Clone { source: str, target: str, version_tag: str },
+    HeadSet { file: str, version_tag: str },
+    HeadClear { file: str },
+    Done { code: u8, stdout: str, stderr: str },
+}
+
+fn done_stdout(code: u8, move text: str) -> Command {
+    Command.Done { code, stdout: move text, stderr: "" }
+}
+
+fn done_stderr(code: u8, move text: str) -> Command {
+    Command.Done { code, stdout: "", stderr: move text }
+}
+
+fn error_usage(message: str, usage: str) -> Command {
+    done_stderr(1u8, "Error: ${message}\n\n${usage}")
+}
+
+fn missing_flag(name: str, usage: str) -> Command {
+    done_stderr(1u8, "Error: Missing required flag: -${name}\n${usage}")
+}
+
+fn trim_left_dashes(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == '-' {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+fn has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Go validateLogArgs/validateCloneArgs/validateHeadArgs: reject a separate
+/// flag-looking token as a string flag's value. Stops at `--` or the first
+/// positional, like the Go flag parser.
+fn validate_separate_values(args: Vec<str>, names: [str], filename_flag: bool) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--" || !arg.starts_with("-") || arg == "-" {
+            return Option.None
+        }
+        let name: str = trim_left_dashes(arg)
+        if has_name(names, name) && i + 1u64 < args.len() && args[i + 1u64].starts_with("-") {
+            let value: str = args[i + 1u64].clone()
+            if filename_flag {
+                return Option.Some("flag -file requires a filename, got flag \"${value}\"; use -file=${value} for filenames starting with '-'")
+            }
+            return Option.Some("flag -${name} requires a value, got flag \"${value}\"; use -${name}=${value} for values starting with '-'")
+        }
+        if has_name(names, name) {
+            i += 1u64
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+struct FlagToken {
+    name: str,
+    value: str,
+    has_value: bool,
+}
+
+// Returns `Result<Option<FlagToken>, str>`: an error message or a token, with
+// `None` as the third state when flag parsing stops at `--` or a positional.
+enum NextFlag {
+    Flag { name: str, value: str, has_value: bool },
+    Stop,
+    Help,
+    Error { message: str },
+}
+
+fn split_flag(rest: str) -> NextFlag {
+    let eq: u64 = rest.find("=") ?? rest.len()
+    let name: str = rest[0u64..eq].clone()
+    let value: str = if eq < rest.len() { rest[eq + 1u64..rest.len()].clone() } else { "" }
+    let has_value: bool = eq < rest.len()
+    if name.len() == 0u64 {
+        return NextFlag.Error { message: "bad flag syntax: ${rest}" }
+    }
+    NextFlag.Flag { name, value, has_value }
+}
+
+fn parse_bool(raw: str) -> Option<bool> {
+    if raw == "1" || raw == "t" || raw == "T" || raw == "TRUE" || raw == "true" || raw == "True" {
+        return Option.Some(true)
+    }
+    if raw == "0" || raw == "f" || raw == "F" || raw == "FALSE" || raw == "false" || raw == "False" {
+        return Option.Some(false)
+    }
+    Option.None
+}
+
+fn flag_error(name: str, message: str) -> NextFlag {
+    NextFlag.Error { message: "flag provided but not defined: -${name}" }
+}
+
+pub fn parse_args(args: Vec<str>) -> Command {
+    if args.len() < 1u64 {
+        return done_stdout(1u8, move TOP_USAGE.clone())
+    }
+    let command: str = args[0u64].clone()
+    if command == "-h" || command == "--help" || command == "help" {
+        return done_stdout(0u8, move TOP_USAGE.clone())
+    }
+    if command == "log" {
+        return parse_log(args[1u64..args.len()].to_vec())
+    }
+    if command == "clone" {
+        return parse_clone(args[1u64..args.len()].to_vec())
+    }
+    if command == "head" {
+        return parse_head(args[1u64..args.len()].to_vec())
+    }
+    done_stdout(1u8, "Unknown command: ${command}\n\n${TOP_USAGE}")
+}
+
+fn parse_log(args: Vec<str>) -> Command {
+    match validate_separate_values(args, ["file"], true) {
+        Option.Some(err) => return error_usage(err, LOG_USAGE),
+        Option.None => (),
+    }
+    let file: str = ""
+    let plain: bool = false
+    let i: u64 = 0u64
+    let parsing: bool = true
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if parsing && arg == "--" {
+            i += 1u64
+            parsing = false
+            if i < args.len() {
+                return positional_error(args[i..args.len()].to_vec(), LOG_USAGE)
+            }
+            break
+        }
+        if !parsing || arg == "-" || !arg.starts_with("-") {
+            return positional_error(args[i..args.len()].to_vec(), LOG_USAGE)
+        }
+        // Go flag accepts one or two leading dashes; a third is part of the name.
+        let dashes: u64 = if arg.starts_with("--") { 2u64 } else { 1u64 }
+        if arg.len() == dashes {
+            return positional_error(args[i..args.len()].to_vec(), LOG_USAGE)
+        }
+        let rest: str = arg[dashes..arg.len()].clone()
+        match split_flag(rest) {
+            NextFlag.Error { message } => return error_usage(message, LOG_USAGE),
+            NextFlag.Help => return done_stdout(0u8, move LOG_USAGE.clone()),
+            NextFlag.Stop => return positional_error(args[i..args.len()].to_vec(), LOG_USAGE),
+            NextFlag.Flag { name, value, has_value } => {
+                if name == "h" || name == "help" {
+                    return done_stdout(0u8, move LOG_USAGE.clone())
+                }
+                if name == "file" {
+                    if has_value {
+                        file = value
+                    } else if i + 1u64 < args.len() {
+                        file = args[i + 1u64].clone()
+                        i += 1u64
+                    } else {
+                        return error_usage("flag needs an argument: -file", LOG_USAGE)
+                    }
+                } else if name == "plain" {
+                    if has_value {
+                        match parse_bool(value) {
+                            Option.Some(b) => plain = b,
+                            Option.None => return error_usage("invalid boolean value \"${value}\" for -plain: parse error", LOG_USAGE),
+                        }
+                    } else {
+                        plain = true
+                    }
+                } else {
+                    return error_usage("flag provided but not defined: -${name}", LOG_USAGE)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if file.len() == 0u64 {
+        return missing_flag("file", LOG_USAGE)
+    }
+    Command.Log { file, plain }
+}
+
+fn parse_clone(args: Vec<str>) -> Command {
+    match validate_separate_values(args, ["source", "target", "version-tag"], false) {
+        Option.Some(err) => return error_usage(err, CLONE_USAGE),
+        Option.None => (),
+    }
+    let source: str = ""
+    let target: str = ""
+    let version_tag: str = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--" {
+            i += 1u64
+            if i < args.len() {
+                return positional_error(args[i..args.len()].to_vec(), CLONE_USAGE)
+            }
+            break
+        }
+        if arg == "-" || !arg.starts_with("-") {
+            return positional_error(args[i..args.len()].to_vec(), CLONE_USAGE)
+        }
+        let dashes: u64 = if arg.starts_with("--") { 2u64 } else { 1u64 }
+        let rest: str = arg[dashes..arg.len()].clone()
+        match split_flag(rest) {
+            NextFlag.Error { message } => return error_usage(message, CLONE_USAGE),
+            NextFlag.Help => return done_stdout(0u8, move CLONE_USAGE.clone()),
+            NextFlag.Stop => return positional_error(args[i..args.len()].to_vec(), CLONE_USAGE),
+            NextFlag.Flag { name, value, has_value } => {
+                if name == "h" || name == "help" {
+                    return done_stdout(0u8, move CLONE_USAGE.clone())
+                }
+                if name == "source" {
+                    if has_value {
+                        source = value
+                    } else if i + 1u64 < args.len() {
+                        source = args[i + 1u64].clone()
+                        i += 1u64
+                    } else {
+                        return error_usage("flag needs an argument: -source", CLONE_USAGE)
+                    }
+                } else if name == "target" {
+                    if has_value {
+                        target = value
+                    } else if i + 1u64 < args.len() {
+                        target = args[i + 1u64].clone()
+                        i += 1u64
+                    } else {
+                        return error_usage("flag needs an argument: -target", CLONE_USAGE)
+                    }
+                } else if name == "version-tag" {
+                    if has_value {
+                        version_tag = value
+                    } else if i + 1u64 < args.len() {
+                        version_tag = args[i + 1u64].clone()
+                        i += 1u64
+                    } else {
+                        return error_usage("flag needs an argument: -version-tag", CLONE_USAGE)
+                    }
+                } else {
+                    return error_usage("flag provided but not defined: -${name}", CLONE_USAGE)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if source.len() == 0u64 { return missing_flag("source", CLONE_USAGE) }
+    if target.len() == 0u64 { return missing_flag("target", CLONE_USAGE) }
+    if version_tag.len() == 0u64 { return missing_flag("version-tag", CLONE_USAGE) }
+    if !model.is_valid_database_filename(target) {
+        return error_usage(model.invalid_database_filename_message(target), CLONE_USAGE)
+    }
+    Command.Clone { source, target, version_tag }
+}
+
+pub fn parse_head(args: Vec<str>) -> Command {
+    if args.len() < 1u64 {
+        return done_stderr(1u8, move HEAD_USAGE.clone())
+    }
+    let action: str = args[0u64].clone()
+    if action == "-h" || action == "--help" || action == "help" {
+        return done_stdout(0u8, move HEAD_USAGE.clone())
+    }
+    if action != "set" && action != "clear" {
+        return done_stderr(1u8, move "Unknown head action: ${action}\n\n${HEAD_USAGE}")
+    }
+    parse_head_action(action, args[1u64..args.len()].to_vec())
+}
+
+fn parse_head_action(action: str, args: Vec<str>) -> Command {
+    let usage: str = if action == "set" { HEAD_SET_USAGE.clone() } else { HEAD_CLEAR_USAGE.clone() }
+    let validation: Option<str> = if action == "set" {
+        validate_separate_values(args, ["file", "version-tag"], false)
+    } else {
+        validate_separate_values(args, ["file"], false)
+    }
+    match validation {
+        Option.Some(err) => return error_usage(err, usage),
+        Option.None => (),
+    }
+    let file: str = ""
+    let version_tag: str = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--" {
+            i += 1u64
+            if i < args.len() {
+                return positional_error(args[i..args.len()].to_vec(), usage)
+            }
+            break
+        }
+        if arg == "-" || !arg.starts_with("-") {
+            return positional_error(args[i..args.len()].to_vec(), usage)
+        }
+        let dashes: u64 = if arg.starts_with("--") { 2u64 } else { 1u64 }
+        let rest: str = arg[dashes..arg.len()].clone()
+        match split_flag(rest) {
+            NextFlag.Error { message } => return error_usage(message, usage),
+            NextFlag.Help => return done_stdout(0u8, move usage.clone()),
+            NextFlag.Stop => return positional_error(args[i..args.len()].to_vec(), usage),
+            NextFlag.Flag { name, value, has_value } => {
+                if name == "h" || name == "help" {
+                    return done_stdout(0u8, move usage.clone())
+                }
+                if name == "file" {
+                    if has_value {
+                        file = value
+                    } else if i + 1u64 < args.len() {
+                        file = args[i + 1u64].clone()
+                        i += 1u64
+                    } else {
+                        return error_usage("flag needs an argument: -file", usage)
+                    }
+                } else if action == "set" && name == "version-tag" {
+                    if has_value {
+                        version_tag = value
+                    } else if i + 1u64 < args.len() {
+                        version_tag = args[i + 1u64].clone()
+                        i += 1u64
+                    } else {
+                        return error_usage("flag needs an argument: -version-tag", usage)
+                    }
+                } else {
+                    return error_usage("flag provided but not defined: -${name}", usage)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if file.len() == 0u64 {
+        return missing_flag("file", usage)
+    }
+    if action == "set" {
+        if version_tag.len() == 0u64 {
+            return missing_flag("version-tag", usage)
+        }
+        return Command.HeadSet { file, version_tag }
+    }
+    Command.HeadClear { file }
+}
+
+fn positional_error(args: Vec<str>, usage: str) -> Command {
+    let joined: str = ""
+    for i in 0u64..args.len() {
+        if i > 0u64 {
+            joined.push(" ")
+        }
+        joined.push(args[i].clone())
+    }
+    error_usage("Unexpected arguments: ${joined}", usage)
+}
+
+pub fn format_timestamp(raw: str) -> str {
+    if raw.len() == 0u64 {
+        return "N/A".clone()
+    }
+    let dot: u64 = raw.find(".") ?? raw.len()
+    if dot == raw.len() {
+        return "${raw}.000"
+    }
+    let want: u64 = dot + 4u64
+    if raw.len() >= want {
+        return raw[0u64..want].clone()
+    }
+    let out: str = raw.clone()
+    while out.len() < want {
+        out.push("0")
+    }
+    out
+}
+
+/// Plain script output, byte-for-byte compatible with the Go op tool.
+pub fn format_plain_history(file: str, tags: Vec<model.VersionTag>, head_tag: str) -> str {
+    let out: str = "Snapshot history for Database File: ${file}\n"
+    std.text.push_pad_end(mut out, "VERSION TAG", VERSION_TAG_COLUMN_WIDTH, std.text.Char(32u32))
+    out.push(" ")
+    std.text.push_pad_end(mut out, "TIMESTAMP", TIMESTAMP_COLUMN_WIDTH, std.text.Char(32u32))
+    out.push(" HEAD\n")
+    for _ in 0u64..72u64 {
+        out.push("-")
+    }
+    out.push("\n")
+    for tag in tags {
+        std.text.push_pad_end(mut out, tag.tag, VERSION_TAG_COLUMN_WIDTH, std.text.Char(32u32))
+        out.push(" ")
+        let ts: str = format_timestamp(tag.created_at)
+        std.text.push_pad_end(mut out, ts, TIMESTAMP_COLUMN_WIDTH, std.text.Char(32u32))
+        out.push(" ")
+        if tag.tag == head_tag {
+            out.push("<---")
+        }
+        out.push("\n")
+    }
+    out
+}
