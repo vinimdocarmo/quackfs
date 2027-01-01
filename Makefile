@@ -1,5 +1,5 @@
 .PHONY: build test clean run db.init db.drop db.test.init db.test.drop check
-.PHONY: check-blood build-blood test-blood test-blood-tsan parity
+.PHONY: check-blood build-blood build-op-blood build-op-go test-blood test-blood-tsan parity op-parity
 .PHONY: localstack.start localstack.init localstack.test.init localstack.drop
 
 .DEFAULT_GOAL := run
@@ -48,7 +48,7 @@ test: db.test.drop db.test.init localstack.test.init
 
 clean: db.drop
 	fusermount3 -u /tmp/fuse || true
-	rm -f quackfs.exe
+	rm -f quackfs.exe op.go.exe op.blood.exe
 	rm -rf /tmp/fuse
 
 db.init:
@@ -150,8 +150,14 @@ check-blood:
 	cd blood && $(BLOOD_ENV) blood check
 	cd blood && $(BLOOD_ENV) blood lint
 
-build-blood:
+build-blood: build-op-blood
 	cd blood && $(BLOOD_ENV) blood build quackfs.main -o ../quackfs.blood.exe
+
+build-op-blood:
+	cd blood && $(BLOOD_ENV) blood build op.main -o ../op.blood.exe
+
+build-op-go:
+	GOEXPERIMENT=synctest go build -o op.go.exe ./cmd/op
 
 test-blood test-blood-tsan: TEST_SCHEMA = tests/parity/fixtures/schema-write-and-checkpoint.sql
 
@@ -185,3 +191,6 @@ test-blood-tsan: db.test.drop db.test.init localstack.test.init
 
 parity: build-blood
 	python3 tests/parity/parity.py $(if $(SLICE),--slice $(SLICE),)
+
+op-parity: build build-blood build-op-go
+	python3 tests/parity/op_cli.py --blood-op ./op.blood.exe --go-op ./op.go.exe --blood-mount ./quackfs.blood.exe --go-mount ./quackfs.exe

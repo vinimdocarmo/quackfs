@@ -225,6 +225,9 @@ class Screen:
                 else:
                     self.state = "osc"
 
+    def contains(self, needle):
+        return any(needle in "".join(row) for row in self.grid)
+
     def render(self):
         lines = ["".join(row).rstrip() for row in self.grid]
         for index, line in enumerate(lines):
@@ -332,21 +335,44 @@ def drive(terminal, keys, sent, snapshots):
         "the initial history screen with a selected version",
     )
     snapshots.append(("initial", screen.render()))
-    for key in keys:
+    for raw_key in keys:
         if terminal.status is not None:
-            raise RuntimeError(f"op log exited before key {key}")
+            raise RuntimeError(f"op log exited before key {raw_key}")
+        expects_failure = raw_key.endswith("!")
+        key = raw_key[:-1] if expects_failure else raw_key
+        if key == "narrow":
+            if terminal.status is not None:
+                raise RuntimeError("narrow resize attempted after exit")
+            fcntl.ioctl(terminal.master, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, NARROW_COLS, 0, 0))
+            sent.append(raw_key)
+            terminal.wait_for(lambda: terminal.status is not None, "narrow-terminal plain fallback")
+            if exit_code_from_status(terminal.status) != 0:
+                raise RuntimeError(f"op log exited {exit_code_from_status(terminal.status)} after narrow resize")
+            if b"Snapshot history for Database File:" not in terminal.raw:
+                raise RuntimeError("narrow resize did not print plain history")
+            snapshots.append((f"after {raw_key}", terminal.raw.decode("utf-8", errors="replace")))
+            continue
         selected = screen.selected_version()
         head = screen.head_version()
-        if (key == "enter" and head == selected) or (key == "d" and head is None):
+        if not expects_failure and ((key == "enter" and head == selected) or (key == "d" and head is None)):
             raise RuntimeError(f"key {key} has no observable head change in this state")
 
         payload = KEYMAP[key]
         if os.write(terminal.master, payload) != len(payload):
             raise RuntimeError(f"could not send the full {key} key sequence")
-        sent.append(key)
+        sent.append(raw_key)
 
         if key == "q":
             terminal.wait_for(lambda: terminal.status is not None, "op log to quit")
+            continue
+        if expects_failure:
+            terminal.wait_for(
+                lambda: terminal.status is None and screen.contains("Error:"),
+                "a Head mutation error to be shown while staying open",
+            )
+            if screen.head_version() != head:
+                raise RuntimeError("a failed Head mutation changed the Head marker")
+            snapshots.append((f"after {key} (failed)", screen.render()))
             continue
         if key == "enter":
             terminal.wait_for(lambda: screen.head_version() == selected, "the selected version to be marked head")

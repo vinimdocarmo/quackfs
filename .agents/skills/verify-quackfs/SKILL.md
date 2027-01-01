@@ -29,7 +29,7 @@ Choose a recipe from the [feature map](features/README.md) and use the `qfs` fun
 - `qfs op log -file db.duckdb -plain` uses the run's `op` binary and backend. Read Version Tag values from this output.
 - `qfs duckdb db.duckdb -c 'CHECKPOINT;'` starts DuckDB in the run mount.
 - `qfs capture <feature> <entry> <name> -- '<shell command>'` runs Bash from the repository root with the run's `op` on `PATH`. Use `$QUACKFS_MOUNT_DIR` for mounted files, `$QUACKFS_BUCKET` and `$QUACKFS_LOCALSTACK_CONTAINER` for S3, or `$QUACKFS_DB_NAME` and `$PGPASSWORD` for a read-only database check.
-- `qfs op-tui <feature> <entry> <name> <keys|--plain> <file>` drives `op log` in a real PTY. In the 120-column TUI, send comma-separated `up`, `down`, `enter`, `d`, and `q`. Each action must change the expected screen state; end with `q`. Use `--plain` to check automatic fallback at 60 columns without sending keys.
+- `qfs op-tui <feature> <entry> <name> <keys|--plain> <file>` drives `op log` in a real PTY. In the 120-column TUI, send comma-separated `up`, `down`, `enter`, `d`, and `q`; append `!` to `enter` or `d` (for example `enter!`) to expect a Head mutation error while staying open, and send `narrow` to resize the live 120-column TUI to 60 columns and expect plain fallback. Each action must change the expected screen state; end with `q`. Use `--plain` to check automatic fallback at 60 columns without sending keys.
 
 ## Evidence
 
