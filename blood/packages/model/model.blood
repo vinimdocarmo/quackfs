@@ -250,3 +250,35 @@ pub fn parse_int8range(text: str) -> Result<[u64; 2], DomainError> {
 pub fn ranges_overlap(a: [u64; 2], b: [u64; 2]) -> bool {
     a[0] < b[1] && b[0] < a[1]
 }
+
+/// Maximum clone target byte length so the target's WAL File fits a 255-byte filename component.
+pub const MAX_CLONE_TARGET_BYTES: u64 = 251u64;
+
+fn has_invalid_path_byte(filename: str) -> bool {
+    for i in 0u64..filename.len() {
+        let b: u8 = filename.byte(i)
+        if b == 0u8 || b == '/' || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// Go storage.IsValidDatabaseFilename: a non-hidden `.duckdb` basename of at most
+/// 251 bytes without path separators or NUL bytes. Leading spaces are preserved.
+pub fn is_valid_database_filename(filename: str) -> bool {
+    if filename.len() == 0u64 || filename.len() > MAX_CLONE_TARGET_BYTES {
+        return false
+    }
+    if has_invalid_path_byte(filename) {
+        return false
+    }
+    if filename.byte(0u64) == '.' || !filename.ends_with(".duckdb") {
+        return false
+    }
+    is_valid_file_name(filename)
+}
+
+pub fn invalid_database_filename_message(filename: str) -> str {
+    "Invalid target filename \"${filename}\": must be a non-hidden .duckdb filename of at most 251 bytes without path separators or NUL bytes"
+}

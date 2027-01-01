@@ -1,0 +1,146 @@
+/// Snapshot history, Head mutation, and Clone operations for the op CLI and tests.
+namespace storage;
+
+/// A Database File's newest-first Version Tags and its Head Version Tag from one
+/// consistent repeatable-read transaction view. The Head tag is empty when unset.
+pub fn Manager.get_snapshot_history(mgr: Manager, filename: str) -> (Vec<model.VersionTag>, str) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { model.DomainError } {
+    qpg.Pool.read_tx<(Vec<model.VersionTag>, str)>(mgr.pool, |mut tx: qpg.Tx| -> Result<(Vec<model.VersionTag>, str), model.DomainError> {
+        try {
+            let id = metadata.get_database_file_id_by_name(mut tx, filename) catch {
+                model.DomainError.NotFound => fail model.DomainError.Conflict { detail: "failed to get file ID: not found" },
+                e => fail model.backend_postgres("failed to get file ID: ${model.DomainError.message(e)}"),
+            }
+            let tags = metadata.get_version_tags_by_database_file_id(mut tx, id)?
+            let head_tag: str = if tags.len() == 0u64 {
+                ""
+            } else {
+                match try metadata.get_head_version_tag(mut tx, id) {
+                    Result.Ok(head) => head.tag.clone(),
+                    Result.Err(e) => {
+                        if e is model.DomainError.NotFound {
+                            ""
+                        } else {
+                            fail model.backend_postgres("failed to get Head Version Tag: ${model.DomainError.message(e)}")
+                        }
+                    }
+                }
+            }
+            .Ok((move tags, head_tag))
+        } catch { e => .Err(move e) }
+    })?
+}
+
+/// Pin a Database File's Head to the Snapshot named by the Version Tag. Takes the
+/// WAL Head advisory lock, then the Database File advisory lock, matching mounted
+/// WAL writes and Snapshot Commits.
+pub fn Manager.set_head(mgr: Manager, filename: str, version_tag: str) -> () needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { model.DomainError } {
+    qpg.Pool.read_write_tx<()>(mgr.pool, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
+        try {
+            tx.advisory_xact_lock_2i(0x57414ci64, filename)?
+            let file_id = metadata.get_database_file_id_by_name(mut tx, filename) catch {
+                model.DomainError.NotFound => fail model.DomainError.Conflict { detail: "failed to get Database File ID: not found" },
+                e => fail model.backend_postgres("failed to get Database File ID: ${model.DomainError.message(e)}"),
+            }
+            tx.advisory_xact_lock_i64(file_id)?
+            let tag_id = match metadata.find_version_tag_id(mut tx, file_id, version_tag)? {
+                Option.Some(id) => id,
+                Option.None => fail model.DomainError.Conflict { detail: "failed to resolve Version Tag \"${version_tag}\": not found" },
+            }
+            metadata.set_head(mut tx, file_id, tag_id)?
+            .Ok(())
+        } catch { e => .Err(move e) }
+    })?
+}
+
+/// Remove a Database File's Head, serialized with Snapshot Commits under the
+/// Database File advisory lock. Removing an absent Head succeeds.
+pub fn Manager.delete_head(mgr: Manager, filename: str) -> () needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { model.DomainError } {
+    qpg.Pool.read_write_tx<()>(mgr.pool, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
+        try {
+            let file_id = metadata.get_database_file_id_by_name(mut tx, filename) catch {
+                model.DomainError.NotFound => fail model.DomainError.Conflict { detail: "failed to get Database File ID: not found" },
+                e => fail model.backend_postgres("failed to get Database File ID: ${model.DomainError.message(e)}"),
+            }
+            tx.advisory_xact_lock_i64(file_id)?
+            metadata.delete_head(mut tx, file_id)?
+            .Ok(())
+        } catch { e => .Err(move e) }
+    })?
+}
+
+/// Create a writable Database File sharing the source's Snapshot Layers up to the
+/// explicit Version Tag. Copies Layer References in one transaction without touching
+/// the object store, Active Snapshot Layers, or WAL Files.
+pub fn Manager.clone_database_file(mgr: Manager, source: str, target: str, version_tag: str) -> () needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    crypto.Crypto,
+    tls.Tls,
+} fails { model.DomainError } {
+    if !model.is_valid_database_filename(target) {
+        fail model.DomainError.Invalid { detail: model.invalid_database_filename_message(target) }
+    }
+    if source.len() == 0u64 {
+        fail model.DomainError.Invalid { detail: "source filename must not be empty" }
+    }
+    if version_tag.len() == 0u64 {
+        fail model.DomainError.Invalid { detail: "Version Tag must not be empty" }
+    }
+    qpg.Pool.read_write_tx<()>(mgr.pool, |mut tx: qpg.Tx| -> Result<(), model.DomainError> {
+        try {
+            let source_id = metadata.get_database_file_id_by_name(mut tx, source) catch {
+                model.DomainError.NotFound => fail model.DomainError.Conflict { detail: "source file \"${source}\" not found" },
+                e => fail model.backend_postgres("failed to get source file ID: ${model.DomainError.message(e)}"),
+            }
+            let tag_id = match metadata.find_version_tag_id(mut tx, source_id, version_tag) catch {
+                e => fail model.backend_postgres("failed to resolve Version Tag \"${version_tag}\": ${model.DomainError.message(e)}"),
+            } {
+                Option.Some(id) => id,
+                Option.None => fail model.DomainError.Conflict { detail: "Version Tag \"${version_tag}\" not found for Database File ${source}" },
+            }
+            let layer_id = metadata.get_snapshot_layer_id_by_database_file_and_version_tag_id(mut tx, source_id, tag_id) catch {
+                model.DomainError.NotFound => fail model.DomainError.Conflict { detail: "Version Tag \"${version_tag}\" not found for Database File ${source}" },
+                e => fail model.backend_postgres("failed to resolve Snapshot Layer for Version Tag \"${version_tag}\": ${model.DomainError.message(e)}"),
+            }
+            let target_id = metadata.insert_database_file(mut tx, target) catch {
+                model.DomainError.Conflict { .. } => fail model.DomainError.Conflict { detail: "target file \"${target}\" already exists" },
+                e => fail model.backend_postgres("failed to create target file \"${target}\": ${model.DomainError.message(e)}"),
+            }
+            metadata.copy_layer_references(mut tx, target_id, source_id, layer_id) catch {
+                e => fail model.backend_postgres("failed to copy Layer References: ${model.DomainError.message(e)}"),
+            }
+            .Ok(())
+        } catch { e => .Err(move e) }
+    })?
+}

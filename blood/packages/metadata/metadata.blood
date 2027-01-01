@@ -222,3 +222,91 @@ pub fn insert_database_file(mut tx: qpg.Tx, name: str) -> u64 needs { std.sys.Ne
     }
     row.u64(0u64)?
 }
+
+pub const SQL_GET_VERSION_TAGS_BY_DATABASE_FILE_ID: str = """
+-- name: GetVersionTagsByDatabaseFileID :many
+SELECT
+    v.id,
+    v.tag,
+    v.created_at
+FROM
+    version_tags v
+INNER JOIN
+    snapshot_layers sl ON v.id = sl.version_tag_id
+INNER JOIN
+    layer_references lr ON lr.snapshot_layer_id = sl.id
+WHERE
+    lr.database_file_id = $1
+ORDER BY
+    sl.id DESC,
+    v.id DESC
+"""
+
+pub const SQL_SET_HEAD: str = """
+-- name: SetHead :exec
+INSERT INTO heads (database_file_id, version_tag_id)
+VALUES ($1, $2)
+ON CONFLICT (database_file_id)
+DO UPDATE SET version_tag_id = $2, created_at = CURRENT_TIMESTAMP
+"""
+
+pub const SQL_DELETE_HEAD: str = """
+-- name: DeleteHead :exec
+DELETE FROM heads
+WHERE database_file_id = $1
+"""
+
+pub const SQL_COPY_LAYER_REFERENCES: str = """
+-- name: CopyLayerReferences :exec
+INSERT INTO
+    layer_references (database_file_id, snapshot_layer_id)
+SELECT
+    $1::BIGINT,
+    lr.snapshot_layer_id
+FROM
+    layer_references lr
+WHERE
+    lr.database_file_id = $2::BIGINT
+    AND lr.snapshot_layer_id <= $3::BIGINT
+"""
+
+pub fn get_version_tags_by_database_file_id(mut tx: qpg.Tx, database_file_id: u64) -> Vec<model.VersionTag> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
+    let rows: Vec<qpg.Row> = tx.query_all(SQL_GET_VERSION_TAGS_BY_DATABASE_FILE_ID, [qpg.param_int(database_file_id.to_i64())])?
+    let out: Vec<model.VersionTag> = Vec.with_capacity<model.VersionTag>(rows.len())
+    for row in rows {
+        let created_at: str = match row.opt_text(2u64)? {
+            Option.Some(text) => text,
+            Option.None => "",
+        }
+        out.push(model.VersionTag {
+            id: row.u64(0u64)?,
+            tag: row.text(1u64)?,
+            created_at,
+        })
+    }
+    out
+}
+
+pub fn set_head(mut tx: qpg.Tx, database_file_id: u64, version_tag_id: u64) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
+    let _ = tx.exec(SQL_SET_HEAD, [
+        qpg.param_int(database_file_id.to_i64()),
+        qpg.param_int(version_tag_id.to_i64()),
+    ])?
+}
+
+pub fn delete_head(mut tx: qpg.Tx, database_file_id: u64) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
+    let _ = tx.exec(SQL_DELETE_HEAD, [qpg.param_int(database_file_id.to_i64())])?
+}
+
+pub fn copy_layer_references(
+    mut tx: qpg.Tx,
+    target_database_file_id: u64,
+    source_database_file_id: u64,
+    up_to_snapshot_layer_id: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { model.DomainError } {
+    let _ = tx.exec(SQL_COPY_LAYER_REFERENCES, [
+        qpg.param_int(target_database_file_id.to_i64()),
+        qpg.param_int(source_database_file_id.to_i64()),
+        qpg.param_int(up_to_snapshot_layer_id.to_i64()),
+    ])?
+}
