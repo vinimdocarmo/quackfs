@@ -14,8 +14,9 @@ import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parent.parent
-sys.path.insert(0, str(SCRIPT_DIR))
+PARITY_DIR = SCRIPT_DIR.parent
+REPO_ROOT = SCRIPT_DIR.parents[2]
+sys.path.insert(0, str(PARITY_DIR))
 import parity  # noqa: E402
 import write_slice  # noqa: E402
 

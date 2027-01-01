@@ -184,7 +184,11 @@ def create_db(env: Env, db: str, schema: str = "schema.sql"):
     cp = psql(env, "postgres", sql=f'CREATE DATABASE "{db}";', check=False)
     if cp.returncode != 0:
         die(f"create database {db} failed: {cp.stderr}")
-    psql(env, db, file=FIXTURES / schema)
+    schema_path = Path(schema)
+    if not schema_path.is_absolute():
+        candidate = REPO_ROOT / schema_path
+        schema_path = candidate if candidate.exists() else FIXTURES / schema_path
+    psql(env, db, file=schema_path)
 
 
 def drop_db(env: Env, db: str):
@@ -327,53 +331,6 @@ def seed_implementation_fixture(env: Env, db: str, bucket: str, real_bytes: dict
             sql="INSERT INTO chunks (snapshot_layer_id, snapshot_layer_range, database_file_range) VALUES "
             + ", ".join(chunk_rows) + ";",
         )
-
-
-def build_go_oracle(env: Env, artifact_dir: Path, slice_manifest: dict) -> Path:
-    lock = json.loads((SCRIPT_DIR / "oracle.lock").read_text())
-    key = slice_manifest.get("oracle", "read-mount")
-    pin = lock.get(key)
-    if not pin or not pin.get("commit"):
-        die(f"oracle.lock has no pin for {key}")
-    sha = pin["commit"]
-    cache_root = REPO_ROOT / ".parity-artifacts" / ".oracle-cache" / sha
-    out_bin = cache_root / "quackfs-go"
-    if out_bin.exists() and os.access(out_bin, os.X_OK):
-        return out_bin
-    cache_root.mkdir(parents=True, exist_ok=True)
-    srcdir = cache_root / "src"
-    if not srcdir.exists():
-        cp = run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=REPO_ROOT)
-        if cp.returncode == 0:
-            tmpdir = cache_root / "src.tmp"
-            if tmpdir.exists():
-                shutil.rmtree(tmpdir)
-            tmpdir.mkdir(parents=True)
-            archive = cache_root / "src.tar"
-            with archive.open("wb") as f:
-                cp = subprocess.run(["git", "archive", "--format=tar", sha], cwd=str(REPO_ROOT), stdout=f, stderr=subprocess.PIPE)
-                if cp.returncode != 0:
-                    die(f"git archive {sha} failed: {cp.stderr.decode()}")
-            cp = run(["tar", "-xf", str(archive), "-C", str(tmpdir)], timeout=120)
-            if cp.returncode != 0:
-                die(f"extract oracle failed: {cp.stderr}")
-            archive.unlink()
-            tmpdir.rename(srcdir)
-        else:
-            env_src = os.environ.get("PARITY_GO_SOURCE_DIR")
-            if env_src and Path(env_src).is_dir():
-                shutil.copytree(env_src, srcdir)
-            else:
-                die(
-                    f"pinned Go oracle commit {sha} is not present in git metadata and no cached "
-                    f"source exists at {srcdir} (populate .parity-artifacts/.oracle-cache/{sha}/src "
-                    "from the host git repository or set PARITY_GO_SOURCE_DIR)"
-                )
-    go_env = {"GOEXPERIMENT": "synctest"}
-    cp = run(["go", "build", "-o", str(out_bin), "./cmd/quackfs"], cwd=srcdir, env=go_env, timeout=300)
-    if cp.returncode != 0:
-        die(f"go oracle build failed: {cp.stderr}")
-    return out_bin
 
 
 def parse_mount_options(mnt: Path) -> dict:
@@ -847,149 +804,3 @@ def apply_allowlist(diffs: list[dict], allowlist: list[dict]):
         if not matched:
             unallowed.append(d)
     return unallowed, used
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--slice", default=None)
-    ap.add_argument("--blood-bin", default=str(REPO_ROOT / "quackfs.blood.exe"))
-    ap.add_argument("--keep-state", action="store_true")
-    args = ap.parse_args()
-
-    manifests = sorted((SCRIPT_DIR / "slices").glob("*.json"))
-    if args.slice:
-        manifests = [p for p in manifests if p.stem == args.slice]
-        if not manifests:
-            die(f"no slice manifest for {args.slice}")
-    if not manifests:
-        die("no slice manifests found under tests/parity/slices")
-
-    blood_bin = Path(args.blood_bin)
-    if not blood_bin.exists():
-        die(f"Blood binary not found: {blood_bin} (run make build-blood)")
-    passed = True
-    for path in manifests:
-        manifest = json.loads(path.read_text())
-        passed = run_slice(manifest, blood_bin.resolve(), args.keep_state) and passed
-    raise SystemExit(0 if passed else 1)
-
-
-def run_slice(manifest, blood_bin, keep_state):
-    slice_id = manifest["id"]
-    timestamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    artifact_dir = REPO_ROOT / ".parity-artifacts" / f"{slice_id}-{timestamp}"
-    artifact_dir.mkdir(parents=True, exist_ok=True)
-    (artifact_dir / "logs").mkdir(exist_ok=True)
-    # Keep a copy of the slice manifest used.
-    (artifact_dir / "slice-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-
-    env = Env()
-    go_bin = build_go_oracle(env, artifact_dir, manifest)
-    binaries = {"go": go_bin, "blood": blood_bin}
-    if slice_id == "write-and-checkpoint":
-        import write_slice
-        return write_slice.run(env, binaries, manifest, artifact_dir, keep_state)
-
-    fixture_manifest = verify_fixture_manifest()
-    real_bytes = generate_real_duckdb(env, fixture_manifest, artifact_dir / "generated")
-    objects = {}
-    for f in sorted((READ_FIXTURES / "objects" / "snapshot_layers").iterdir()):
-        objects[f"snapshot_layers/{f.name}"] = f.read_bytes()
-    objects["snapshot_layers/88888888-8888-8888-8888-888888888888"] = real_bytes["real_v1.duckdb"]
-    objects["snapshot_layers/99999999-9999-9999-9999-999999999999"] = real_bytes["real_v2.duckdb"]
-
-    suffix = f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{os.getpid()}"
-    state = {}
-    observations = {}
-    try:
-        for impl, binary in binaries.items():
-            print(f"parity slice={slice_id} impl={impl} start", flush=True)
-            db = f"quackfs_parity_{suffix.replace('-', '_')}_{impl}"
-            bucket = f"quackfs-parity-{suffix}-{impl}"
-            state[impl] = {"db": db, "bucket": bucket}
-            seed_implementation_fixture(env, db, bucket, real_bytes)
-            impl_obs = {}
-            for scenario in manifest.get("scenarios", []):
-                sid = scenario["id"]
-                if not scenario.get("enabled", True):
-                    continue
-                typ = scenario.get("type", "equivalence")
-                with scenario_guard():
-                    if sid == "mount-core":
-                        impl_obs[sid] = mount_core_scenario(env, binary, artifact_dir, db, bucket, impl)
-                    elif sid == "strict-range-200":
-                        impl_obs[sid] = strict_range_scenario(env, binary, artifact_dir, db, impl, objects)
-                    elif sid == "signal-shutdown":
-                        impl_obs[sid] = signal_scenario(env, binary, artifact_dir, db, bucket, impl)
-                    elif typ == "blood-acceptance":
-                        # Executed separately by acceptance.py; parity records the manifest requirement.
-                        continue
-                    else:
-                        die(f"unknown scenario {sid}")
-            observations[impl] = impl_obs
-            (artifact_dir / f"observations-{impl}.json").write_text(json.dumps(impl_obs, indent=2, sort_keys=True) + "\n")
-            print(f"parity slice={slice_id} impl={impl} done", flush=True)
-    finally:
-        if not keep_state:
-            for impl, st in state.items():
-                try:
-                    drop_db(env, st["db"])
-                except Exception:
-                    pass
-                try:
-                    delete_bucket(env, st["bucket"])
-                except Exception:
-                    pass
-
-    scenarios = [s["id"] for s in manifest.get("scenarios", []) if s.get("enabled", True)
-                 and s.get("type", "equivalence") != "blood-acceptance"]
-    all_diffs = []
-    scenario_results = {}
-    for sid in scenarios:
-        go_obs = observations.get("go", {}).get(sid)
-        blood_obs = observations.get("blood", {}).get(sid)
-        ds = diff_json(go_obs, blood_obs, sid)
-        scenario_results[sid] = {"diff_count": len(ds), "diffs": ds}
-        all_diffs.extend(ds)
-
-    acceptance_result = None
-    has_acceptance = any(s.get("type") == "blood-acceptance" and s.get("enabled", True) for s in manifest.get("scenarios", []))
-    if has_acceptance:
-        import acceptance  # local module
-        acceptance_result = acceptance.run_acceptance(env, blood_bin.resolve(), artifact_dir, fixture_manifest, real_bytes)
-        print(f"acceptance: {'PASS' if acceptance_result.get('passed') else 'FAIL'} ({len(acceptance_result.get('assertions', []))} assertions)")
-
-    allowlist = load_allowlist(manifest)
-    unallowed, used = apply_allowlist(all_diffs, allowlist)
-    stale = [allowlist[i].get("_file", str(i)) for i in range(len(allowlist)) if i not in used and allowlist[i].get("scenario") in scenarios]
-
-    summary = {
-        "slice": slice_id,
-        "artifact_dir": str(artifact_dir),
-        "commit": manifest.get("oracle", "read-mount"),
-        "scenarios": scenario_results,
-        "allowlist_entries": len(allowlist),
-        "stale_allowlist": stale,
-        "unallowlisted_diffs": unallowed,
-        "acceptance_passed": (acceptance_result.get("passed") if acceptance_result is not None else None),
-        "acceptance_assertions": (acceptance_result.get("assertions") if acceptance_result is not None else None),
-        "passed": len(unallowed) == 0 and len(stale) == 0 and (acceptance_result is None or acceptance_result.get("passed") is True),
-    }
-    (artifact_dir / "parity-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    print(f"parity slice={slice_id} artifacts={artifact_dir}")
-    for sid in scenarios:
-        r = scenario_results[sid]
-        status = "PASS" if r["diff_count"] == 0 else "DIFFS=" + str(r["diff_count"])
-        print(f"  scenario {sid}: {status}")
-        for d in r["diffs"][:8]:
-            print(f"    diff {d['path']}: go={json.dumps(d['go'])[:160]} blood={json.dumps(d['blood'])[:160]}")
-    if stale:
-        print(f"  STALE allowlist entries: {stale}")
-    if unallowed:
-        print(f"  UNALLOWLISTED diffs: {len(unallowed)} (gate fails until explicitly allowed with decision link)")
-    print(f"  allowlist entries: {len(allowlist)}; passed={summary['passed']}")
-    return summary["passed"]
-
-
-if __name__ == "__main__":
-    main()

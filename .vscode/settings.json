@@ -1,16 +1,3 @@
 {
-    "makefile.configureOnOpen": false,
-    "go.testEnvVars": {
-        "GOEXPERIMENT": "synctest"
-    },
-    "go.testFlags": [
-        "-failfast",
-        "-timeout",
-        "5s",
-        "-p",
-        "1",
-        "-race",
-        "-shuffle",
-        "on"
-    ]
+    "makefile.configureOnOpen": false
 }

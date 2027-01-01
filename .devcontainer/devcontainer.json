@@ -28,12 +28,7 @@
         "ghcr.io/devcontainers/features/docker-in-docker:2": {
             "version": "latest"
         },
-        "ghcr.io/devcontainers/features/go:1.3.1": {
-            "version": "1.24",
-            "golangciLintVersion": "1.64.8"
-        },
         "ghcr.io/devcontainers/features/oryx:2": "latest",
-        "./local-features/sqlc": "latest",
         "./local-features/setup-user": "latest"
     },
     "overrideFeatureInstallOrder": [
@@ -44,9 +39,7 @@
         "ghcr.io/devcontainers/features/sshd",
         "ghcr.io/devcontainers/features/git-lfs",
         "ghcr.io/devcontainers/features/docker-in-docker",
-        "ghcr.io/devcontainers/features/go",
         "ghcr.io/devcontainers/features/oryx",
-        "./local-features/sqlc",
         "./local-features/setup-user"
     ],
     "remoteUser": "codespace",
@@ -74,9 +67,6 @@
         "vscode": {
             // Set *default* container specific settings.json values on container create.
             "settings": {
-                "go.toolsManagement.checkForUpdates": "local",
-                "go.useLanguageServer": true,
-                "go.gopath": "/go",
                 "lldb.executable": "/usr/bin/lldb"
             },
             // Add the IDs of extensions you want installed when the container is created.

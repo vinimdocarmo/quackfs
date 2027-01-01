@@ -20,7 +20,7 @@ import parity  # noqa: E402
 
 
 def seed_acceptance_db(env: parity.Env, db: str):
-    parity.create_db(env, db)
+    parity.create_db(env, db, "db/schema.sql")
     sql = """
 INSERT INTO database_files (id, name) VALUES
   (1, 'slow.duckdb'), (2, 'slowbody.duckdb'), (3, 'fast.duckdb');
@@ -458,7 +458,7 @@ if __name__ == "__main__":
     artifact_dir.mkdir(parents=True, exist_ok=True)
     manifest = parity.verify_fixture_manifest()
     real = parity.generate_real_duckdb(env, manifest, artifact_dir / "generated")
-    res = run_acceptance(env, parity.REPO_ROOT / "quackfs.blood.exe", artifact_dir, manifest, real)
+    res = run_acceptance(env, parity.REPO_ROOT / "quackfs.exe", artifact_dir, manifest, real)
     print(json.dumps(res["checks"], indent=2)[:2000])
     for a in res.get("assertions", []):
         print(("PASS " if a["passed"] else "FAIL ") + a["name"])
