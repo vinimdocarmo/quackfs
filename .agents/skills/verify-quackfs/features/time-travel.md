@@ -53,13 +53,14 @@ qfs capture time-travel duckdb read-after-checkpoint -- 'duckdb -readonly -csv -
 qfs capture time-travel cli log-after-checkpoint -- 'op log -file travel.duckdb -plain'
 ```
 
-**Attempt a real DuckDB Checkpoint while pinned.** Run this last because DuckDB may leave a WAL File. The Checkpoint must not add a fourth Version Tag or change the Head. Record DuckDB's actual status and error, the WAL File listing, and what the next reader sees.
+**Attempt a write and Checkpoint while pinned.** DuckDB can fail during `INSERT` when it tries to open the WAL File. Record the exit status and stderr. The log still shows three Version Tags with the same Head, no `travel.duckdb.wal` appears on the mount, and a fresh reader still sees only `1,100`.
 
 ```bash
 qfs op-tui time-travel tui repin-oldest down,down,enter,q travel.duckdb
 qfs capture time-travel cli log-before-blocked-checkpoint -- 'op log -file travel.duckdb -plain'
 qfs capture time-travel mount before-blocked-checkpoint -- 'ls -la "$QUACKFS_MOUNT_DIR"'
 qfs capture time-travel duckdb blocked-checkpoint -- 'duckdb "$QUACKFS_MOUNT_DIR/travel.duckdb" -c "PRAGMA disable_checkpoint_on_shutdown; INSERT INTO items VALUES (4, 400); CHECKPOINT;"'
+qfs doctor
 qfs capture time-travel cli log-after-blocked-checkpoint -- 'op log -file travel.duckdb -plain'
 qfs capture time-travel mount after-blocked-checkpoint -- 'ls -la "$QUACKFS_MOUNT_DIR"'
 qfs capture time-travel duckdb read-after-blocked-checkpoint -- 'duckdb -readonly -csv -noheader "$QUACKFS_MOUNT_DIR/travel.duckdb" -c "SELECT id, amount FROM items ORDER BY id;"'
@@ -67,5 +68,5 @@ qfs capture time-travel duckdb read-after-blocked-checkpoint -- 'duckdb -readonl
 
 ## Gotchas
 
-- A blocked Checkpoint can print `FATAL Error` and `Read-only file system` while DuckDB exits `0`. The retained WAL can make row `4,400` visible. Report that separately from the unchanged committed Snapshot history; it is not proof of a read-only DuckDB session.
+- DuckDB can report `Read-only file system` on stderr and still exit `0`. Use the error, unchanged history, and fresh read together to verify rejection.
 - The cursor starts on the Head Snapshot if one is set, and on the newest row otherwise. Pressing Enter on the current Head does not change it.

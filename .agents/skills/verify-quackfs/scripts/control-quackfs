@@ -320,11 +320,11 @@ cmd_doctor() {
     tables="$(pg -d "$DB_NAME" -Atc \
       "SELECT count(*) FROM information_schema.tables
        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-         AND table_name IN ('database_files', 'version_tags', 'snapshot_layers', 'layer_references',
-                            'chunks', 'heads', 'reservations');" \
+          AND table_name IN ('database_files', 'version_tags', 'snapshot_layers', 'layer_references',
+                             'chunks', 'heads', 'reservations', 'wal_generations');" \
       2>/dev/null)" || true
   fi
-  report "$([ "$tables" = "7" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 7 required tables, including reservations"
+  report "$([ "$tables" = "8" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has all 8 required tables, including wal_generations"
 
   local columns=""
   if [ -n "$DB_NAME" ]; then
@@ -338,11 +338,16 @@ cmd_doctor() {
            ('heads', 'version_tag_id'),
            ('chunks', 'snapshot_layer_range'),
            ('chunks', 'database_file_range'),
-           ('reservations', 'reservation_id'),
-           ('reservations', 'database_file_id')
+            ('reservations', 'reservation_id'),
+            ('reservations', 'database_file_id'),
+            ('wal_generations', 'database_file_id'),
+            ('wal_generations', 'wal_sha256'),
+            ('wal_generations', 'candidate_sha256'),
+            ('wal_generations', 'snapshot_layer_id'),
+            ('wal_generations', 'version_tag_id')
          );" 2>/dev/null)" || true
   fi
-  report "$([ "$columns" = "8" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the required Snapshot schema columns"
+  report "$([ "$columns" = "13" ] && echo 1 || echo 0)" "PostgreSQL database $DB_NAME has the required Snapshot and WAL generation columns"
 
   local bucket_ok=0
   if [ -n "$BUCKET" ] && timeout 5 docker exec "$LOCALSTACK_CONTAINER" awslocal s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
