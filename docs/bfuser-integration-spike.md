@@ -2,7 +2,7 @@
 
 **No bfuser change was required for the tested QuackFS mount contract.** The
 normal Blood CLI ran the existing read-mount and write-and-checkpoint gates
-against exact bfuser v0.0.6, with real FUSE, PostgreSQL, LocalStack S3, and
+against exact bfuser v0.0.7, with real FUSE, PostgreSQL, LocalStack S3, and
 DuckDB 1.2.1. The QuackFS adapter also recovered the exact failed entry/create
 lookup reference through the public `Connection` interface. bfuser is now
 the only FUSE backend for the Blood executable. `fusermount3` remains available
@@ -13,13 +13,13 @@ as a helper for unprivileged mounts and external unmounts.
 | Repository | Revision |
 |---|---|
 | QuackFS | Blood baseline `aafb44fd4312867e06dd929e9fbd9e4aeed76b60`, adapter implementation `dbdec7a26318e9db93c7132887e0f48b69d08a60`, and proof test at `c7756479ff078a7c3c8d0dbff9e34242f6ebb1d7`. |
-| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.6`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.6) at `b026fe4281f18bd839f2df912cd28f753c1880c9`, using Blood 0.0.27. |
+| bfuser | Initial spike tested unmodified `b5dc836105b64090d45bfe0178c4832e454807e5`. The first release-backed rerun used `v0.0.1` with Blood 0.0.23. The dependency now pins [`v0.0.7`](https://github.com/vinimdocarmo/bfuser/releases/tag/v0.0.7) at `230b31fa5d5bf239c59acd4dbf452c777f7b0334`, using Blood 0.0.30. |
 | Rust fuser | `b5b0f1d681914755582087bfe8b86bf754ff6509`. |
 | Go oracles | Unchanged `tests/parity/oracle.lock`: read `388430245322a23799eaab1acc2b7a6e2bd0e2f5`; write `0d3875af14af9d274f106fdd95d4d27dbd61f09b`. |
 
 The original run used a commit-pinned local Git mirror in a Linux arm64
 devcontainer with PostgreSQL, `/dev/fuse`, and disposable LocalStack state.
-The manifest now uses the canonical HTTPS tag `v0.0.6`, with `allow_ffi: true`,
+The manifest now uses the canonical HTTPS tag `v0.0.7`, with `allow_ffi: true`,
 `allow_callbacks: ["bfuser_mount_helper_reap_entry"]`, and grants for `.Clock`,
 `.Env`, `.Fs`, `.Process`, `.Scheduler`, and `.Stdio`.
 Blood 0.0.27 also requires direct dependencies on packages the QuackFS code names
@@ -27,8 +27,8 @@ directly, so `http` is declared by the app, `objectstore`, and `wiring`, the app
 also declares `s3` and `storage`, and `qpg`, `metadata`, `snapshotcommit`,
 `storage`, and `wiring` declare the `crypto` and `tls` capabilities they use.
 Root `Grant` entries declare `source: .Blood`.
-The [bfuser v0.0.6 live Linux CI](https://github.com/vinimdocarmo/bfuser/actions/runs/52999210806)
-and [post-tag fetched-consumer run](https://github.com/vinimdocarmo/bfuser/actions/runs/53007543863)
+The [bfuser v0.0.7 live Linux CI](https://github.com/vinimdocarmo/bfuser/actions/runs/53125256288)
+and [post-tag fetched-consumer run](https://github.com/vinimdocarmo/bfuser/actions/runs/53129906727)
 verified anonymous GitHub fetch, matching tag and commit locks, and real mounts
 on x86-64 and arm64.
 
@@ -74,14 +74,14 @@ result would be an additive Blood extension, not a prerequisite here.
 - Native send and early-interrupt proof:
   `blood/apps/quackfs/bfuser_mount_tests.blood` passed with three intentional
   kernel write failures.
-- Tagged-dependency rerun with bfuser `v0.0.6` and Blood 0.0.27:
+- Tagged-dependency rerun with bfuser `v0.0.7` and Blood 0.0.30:
   fresh `blood pkg fetch` and frozen lock verification passed. `make test`
   passed with FUSE enabled, `make check-blood build-blood` passed, and
   `make test-blood` and `make test-blood-tsan` each passed **50/50**. The
   unchanged parity gates passed: **18** read acceptance assertions and **8**
   write-and-checkpoint outcomes. Summaries are under
-  `.parity-artifacts/read-mount-20261231-174407/` and
-  `.parity-artifacts/write-and-checkpoint-20261231-174416/`.
+  `.parity-artifacts/read-mount-20270101-112715/` and
+  `.parity-artifacts/write-and-checkpoint-20270101-112723/`.
 
 From a [running QuackFS devcontainer](../README.md#terminal-or-coding-agent)
 with PostgreSQL, LocalStack, DuckDB, and `/dev/fuse`:
