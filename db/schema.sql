@@ -29,6 +29,16 @@ CREATE TABLE IF NOT EXISTS reservations (
     UNIQUE (database_file_id, request_key, candidate_sha256)
 );
 
+-- A WAL File generation already published as a Snapshot Commit, kept until
+-- the WAL File is unlinked so a crash or failed unlink cannot republish it.
+CREATE TABLE IF NOT EXISTS wal_generations (
+    database_file_id BIGINT PRIMARY KEY REFERENCES database_files(id) ON DELETE CASCADE,
+    wal_sha256 BYTEA CHECK (wal_sha256 IS NULL OR octet_length(wal_sha256) = 32),
+    candidate_sha256 BYTEA NOT NULL CHECK (octet_length(candidate_sha256) = 32),
+    snapshot_layer_id BIGINT NOT NULL REFERENCES snapshot_layers(id) ON DELETE CASCADE,
+    version_tag_id BIGINT NOT NULL REFERENCES version_tags(id) ON DELETE CASCADE
+);
+
 -- Create layer_references join table
 CREATE TABLE IF NOT EXISTS layer_references (
     database_file_id BIGINT NOT NULL REFERENCES database_files(id),

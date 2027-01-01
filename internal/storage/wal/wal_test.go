@@ -2,6 +2,7 @@ package wal
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,11 +17,19 @@ import (
 // For testing purposes, we'll use a simple struct that just implements the methods we need
 type mockStorageManager struct {
 	checkpointFn func(ctx context.Context, filename string) error
+	clearFn      func(ctx context.Context, filename string) error
 }
 
-func (m *mockStorageManager) CheckpointWAL(ctx context.Context, filename string) error {
+func (m *mockStorageManager) CheckpointWALWithFingerprint(ctx context.Context, filename string, fingerprint *[sha256.Size]byte) error {
 	if m.checkpointFn != nil {
 		return m.checkpointFn(ctx, filename)
+	}
+	return nil
+}
+
+func (m *mockStorageManager) ClearWALGeneration(ctx context.Context, filename string) error {
+	if m.clearFn != nil {
+		return m.clearFn(ctx, filename)
 	}
 	return nil
 }

@@ -194,6 +194,82 @@ func (ms *MetadataStore) DeleteReservation(ctx context.Context, reservationID uu
 	return ms.queries.DeleteReservation(ctx, reservationID)
 }
 
+// WALGeneration identifies the Snapshot Commit published for a WAL File
+// generation. It is kept until the WAL File is unlinked.
+type WALGeneration struct {
+	DatabaseFileID  uint64
+	WALFingerprint  *[sha256.Size]byte
+	CandidateDigest [sha256.Size]byte
+	SnapshotLayerID uint64
+	VersionTagID    uint64
+	Tag             string
+}
+
+// Matches reports whether the WAL Generation is the one identified by the
+// WAL File fingerprint, falling back to the Candidate digest when either side
+// has no fingerprint.
+func (g *WALGeneration) Matches(candidateDigest [sha256.Size]byte, walFingerprint *[sha256.Size]byte) bool {
+	if g.WALFingerprint != nil && walFingerprint != nil {
+		return *g.WALFingerprint == *walFingerprint
+	}
+	return g.CandidateDigest == candidateDigest
+}
+
+func (ms *MetadataStore) FindWALGeneration(ctx context.Context, databaseFileID uint64) (*WALGeneration, error) {
+	row, err := ms.queries.FindWALGeneration(ctx, databaseFileID)
+	if err == sql.ErrNoRows {
+		return nil, types.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to find WAL Generation: %w", err)
+	}
+
+	var fingerprint *[sha256.Size]byte
+	if row.WalSha256 != nil {
+		var f [sha256.Size]byte
+		copy(f[:], row.WalSha256)
+		fingerprint = &f
+	}
+
+	var digest [sha256.Size]byte
+	copy(digest[:], row.CandidateSha256)
+
+	return &WALGeneration{
+		DatabaseFileID:  databaseFileID,
+		WALFingerprint:  fingerprint,
+		CandidateDigest: digest,
+		SnapshotLayerID: row.SnapshotLayerID,
+		VersionTagID:    row.VersionTagID,
+		Tag:             row.Tag,
+	}, nil
+}
+
+func (ms *MetadataStore) RecordWALGeneration(ctx context.Context, generation WALGeneration) error {
+	var fingerprint []byte
+	if generation.WALFingerprint != nil {
+		fingerprint = generation.WALFingerprint[:]
+	}
+	digest := generation.CandidateDigest[:]
+	err := ms.queries.RecordWALGeneration(ctx, sqlc.RecordWALGenerationParams{
+		DatabaseFileID:  generation.DatabaseFileID,
+		WalSha256:       fingerprint,
+		CandidateSha256: digest,
+		SnapshotLayerID: generation.SnapshotLayerID,
+		VersionTagID:    generation.VersionTagID,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to record WAL Generation: %w", err)
+	}
+	return nil
+}
+
+func (ms *MetadataStore) DeleteWALGeneration(ctx context.Context, databaseFileID uint64) error {
+	if err := ms.queries.DeleteWALGeneration(ctx, databaseFileID); err != nil {
+		return fmt.Errorf("failed to delete WAL Generation: %w", err)
+	}
+	return nil
+}
+
 func (ms *MetadataStore) LockDatabaseFileForCheckpoint(ctx context.Context, databaseFileID uint64) error {
 	err := ms.queries.LockDatabaseFileForCheckpoint(ctx, int64(databaseFileID))
 	if err != nil {

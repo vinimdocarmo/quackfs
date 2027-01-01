@@ -32,6 +32,9 @@ type Candidate struct {
 	Filename       string
 	Tag            string
 	FromWAL        bool
+	// WALFingerprint identifies the WAL File generation for a WAL Checkpoint.
+	// It is nil for named Checkpoints and when the caller has no fingerprint.
+	WALFingerprint *[sha256.Size]byte
 	Data           []byte
 	Chunks         []metadata.Chunk
 }
@@ -242,6 +245,24 @@ func (w *Writer) tryCommit(ctx context.Context, candidate Candidate, req request
 		}
 	}
 
+	if candidate.FromWAL {
+		generation, err := meta.FindWALGeneration(ctx, candidate.DatabaseFileID)
+		if err != nil && err != types.ErrNotFound {
+			w.log.Error("Failed to find WAL Generation", "error", err)
+			return false, result, fmt.Errorf("failed to find WAL Generation: %w", err)
+		}
+		if err == nil && generation.Matches(req.digest, candidate.WALFingerprint) {
+			result.SnapshotCommit = &SnapshotCommit{
+				SnapshotLayerID: generation.SnapshotLayerID,
+				VersionTagID:    generation.VersionTagID,
+				Tag:             generation.Tag,
+				FromWAL:         true,
+			}
+			result.CandidateCommitReconciled = generation.CandidateDigest == req.digest
+			return false, result, nil
+		}
+	}
+
 	// Check if the Database File has a Head; if so, it is in read-only mode.
 	_, headTag, err := meta.GetHeadVersionTag(ctx, candidate.DatabaseFileID)
 	if err == nil {
@@ -336,6 +357,19 @@ func (w *Writer) tryCommit(ctx context.Context, candidate Candidate, req request
 
 		if err := meta.DeleteReservation(ctx, reservationID); err != nil {
 			return false, result, fmt.Errorf("failed to delete Reservation: %w", err)
+		}
+	}
+
+	if req.fromWAL {
+		if err := meta.RecordWALGeneration(ctx, metadata.WALGeneration{
+			DatabaseFileID:  candidate.DatabaseFileID,
+			WALFingerprint:  candidate.WALFingerprint,
+			CandidateDigest: req.digest,
+			SnapshotLayerID: snapshotLayerID,
+			VersionTagID:    versionTagID,
+		}); err != nil {
+			w.log.Error("Failed to record WAL Generation", "error", err)
+			return false, result, fmt.Errorf("failed to record WAL Generation: %w", err)
 		}
 	}
 

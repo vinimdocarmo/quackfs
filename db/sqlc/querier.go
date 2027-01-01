@@ -16,7 +16,9 @@ type Querier interface {
 	CopyLayerReferences(ctx context.Context, arg CopyLayerReferencesParams) error
 	DeleteHead(ctx context.Context, databaseFileID uint64) error
 	DeleteReservation(ctx context.Context, reservationID uuid.UUID) error
+	DeleteWALGeneration(ctx context.Context, databaseFileID uint64) error
 	FindReservation(ctx context.Context, arg FindReservationParams) (uuid.UUID, error)
+	FindWALGeneration(ctx context.Context, databaseFileID uint64) (FindWALGenerationRow, error)
 	GetAllDatabaseFiles(ctx context.Context) ([]DatabaseFile, error)
 	GetAllHeads(ctx context.Context) ([]GetAllHeadsRow, error)
 	GetCommittedChunksInRange(ctx context.Context, arg GetCommittedChunksInRangeParams) ([]GetCommittedChunksInRangeRow, error)
@@ -32,6 +34,7 @@ type Querier interface {
 	InsertSnapshotLayer(ctx context.Context, arg InsertSnapshotLayerParams) (uint64, error)
 	InsertVersionTag(ctx context.Context, tag string) (uint64, error)
 	LockDatabaseFileForCheckpoint(ctx context.Context, databasefileid int64) error
+	RecordWALGeneration(ctx context.Context, arg RecordWALGenerationParams) error
 	Reserve(ctx context.Context, arg ReserveParams) error
 	SetHead(ctx context.Context, arg SetHeadParams) error
 }
