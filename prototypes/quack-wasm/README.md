@@ -22,7 +22,7 @@ Open the Wrangler URL, sign in with `GATE_PASSWORD`, and click **Run connection 
 
 ## Repeat on Cloudflare
 
-Use an authenticated Cloudflare account with R2 and Containers enabled and an amd64-capable Docker builder. Use fresh scratch secrets in `.dev.vars` for the deployment. If needed, choose an unused Worker and R2 bucket name in `wrangler.jsonc`; use that same bucket name in the commands below.
+Use an authenticated Cloudflare account with R2 enabled, the Workers Paid plan for Containers, and Docker with `linux/amd64` build support. The image build downloads the pinned amd64 CLI and extensions without running the CLI under emulation. Use fresh scratch secrets in `.dev.vars` for the deployment. If needed, choose an unused Worker and R2 bucket name in `wrangler.jsonc`; use that same bucket name in the commands below.
 
 ```sh
 npm run assets
