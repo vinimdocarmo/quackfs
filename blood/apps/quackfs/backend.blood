@@ -28,7 +28,12 @@ fn map_domain_error(e: model.DomainError) -> bfuser.errno.Errno {
     }
 }
 
-pub layer BackendLive(move fs: fsx.Fs): Backend needs { fsx.FileStore, fsx.WalStore, std.sys.Clock } {
+// Scratch Publish probe: call the same Manager which serves the mount.
+pub layer BackendLive(move fs: fsx.Fs, mgr: storage.Manager): Backend needs {
+    fsx.FileStore, fsx.WalStore, objectstore.ObjectStore, std.tasks.Tasks,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    crypto.Crypto, tls.Tls,
+} {
     defer fsx.Fs.close(move fs)
 
     fn root_attr() -> fsx.Attr {
@@ -86,6 +91,11 @@ pub layer BackendLive(move fs: fsx.Fs): Backend needs { fsx.FileStore, fsx.WalSt
     }
 
     fn fsync(name: str) -> () fails { bfuser.errno.Errno } {
+        if name.starts_with("publish-probe-") && name.ends_with(".duckdb") {
+            let tag = name[14u64..name.len() - 7u64]
+            mgr.checkpoint("prototype-wipe-me.duckdb", tag) catch { e => fail map_domain_error(e) }
+            return
+        }
         fsx.Fs.fsync(fs, name) catch { e => fail map_domain_error(e) }
     }
 }

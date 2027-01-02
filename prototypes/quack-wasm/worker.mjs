@@ -1,4 +1,4 @@
-import { Container } from "@cloudflare/containers";
+import { Container, switchPort } from "@cloudflare/containers";
 
 const placeholder = "prototype-placeholder-not-secret";
 const encoder = new TextEncoder();
@@ -6,6 +6,7 @@ const cookie = "quack-prototype";
 
 export class Workspace extends Container {
   defaultPort = 9494;
+  requiredPorts = [9494, 9495];
   sleepAfter = "15m";
   enableInternet = false;
   envVars = { QUACK_TOKEN: this.env.QUACK_TOKEN };
@@ -82,11 +83,24 @@ export default {
         headers: { "Content-Type": "application/wasm", "Content-Length": String(object.size) },
       });
     }
-    if (url.pathname !== "/quack") return env.ASSETS.fetch(request);
-    if (request.method !== "POST") return new Response(null, { status: 405 });
-    if (request.headers.get("Origin") !== url.origin) {
+    const probe = url.pathname === "/probe" || url.pathname.startsWith("/probe/");
+    if (!probe && url.pathname !== "/quack") return env.ASSETS.fetch(request);
+    if (request.method !== "GET" && request.headers.get("Origin") !== url.origin) {
       return new Response("Expected same-origin browser request", { status: 403 });
     }
+    const workspace = env.WORKSPACE.get(env.WORKSPACE.idFromName("prototype"));
+    if (probe) {
+      const upstream = new Request(`http://container${url.pathname}${url.search}`, {
+        method: request.method,
+      });
+      const response = await workspace.fetch(switchPort(upstream, 9495));
+      if (url.pathname === "/probe/named" && url.searchParams.has("loseReply") && response.ok) {
+        await response.arrayBuffer();
+        return new Response("Prototype discarded the successful Manager reply", { status: 504 });
+      }
+      return response;
+    }
+    if (request.method !== "POST") return new Response(null, { status: 405 });
 
     // This prototype buffers requests to examine the handshake. Responses stream unchanged.
     const bytes = new Uint8Array(await request.arrayBuffer());
@@ -96,7 +110,6 @@ export default {
     } catch {
       return new Response("Invalid Quack v3 message", { status: 400 });
     }
-    const workspace = env.WORKSPACE.get(env.WORKSPACE.idFromName("prototype"));
     const response = await workspace.fetch(new Request("http://container/quack", {
       method: "POST",
       headers: { "Content-Type": "application/vnd.duckdb" },

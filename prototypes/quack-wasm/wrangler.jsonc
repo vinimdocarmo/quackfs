@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "quackfs-quack-wasm-prototype",
+  "name": "quackfs-publish-prototype",
   "main": "worker.mjs",
   "compatibility_date": "2026-12-31",
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
@@ -9,9 +9,11 @@
     "bindings": [{ "name": "WORKSPACE", "class_name": "Workspace" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Workspace"] }],
+  "observability": { "enabled": true },
   "containers": [{
-    "name": "quackfs-quack-wasm-prototype-container",
+    "name": "quackfs-publish-prototype-container",
     "class_name": "Workspace",
+    "instance_type": "basic",
     "image": "./Dockerfile",
     "max_instances": 1
   }]

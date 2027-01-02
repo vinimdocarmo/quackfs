@@ -11,6 +11,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "s3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "objectstore", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep {

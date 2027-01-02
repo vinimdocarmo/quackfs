@@ -164,7 +164,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             } {
                 let fs: fsx.Fs = fsx.Fs.new()
                 provide {
-                    quackfs.BackendLive(move fs), std.os.Libc,
+                    quackfs.BackendLive(move fs, mgr), std.os.Libc,
                     bfuser.linux.NativeMountSyscalls, bfuser.linux.NativeWritevSys,
                     bfuser.linux.NativeProcessIdentity, bfuser.mount_helper.Native,
                     bfuser.linux.MountSyscalls.Native, bfuser.linux.Kernel.Libc,
