@@ -62,7 +62,7 @@ priv fn proof_dispatch(
 
 priv fn proof_flush(
     session: bfuser.session.Session, state: std.sync.Shared<std.sync.Mutex<State>>, fd: i32,
-) -> bfuser.session.FlushReport needs { bfuser.linux.Kernel, std.sys.Stdio } {
+) -> bfuser.session.FlushReport needs { bfuser.linux.Kernel, std.sys.Clock, std.sys.Stdio } {
     let wire = std.sync.Shared.new_mutex(bfuser.linux.LinuxConnection.from_external_fd(fd))
     provide { ConnectionLive(move wire, state.share()) } {
         session.flush_replies()
