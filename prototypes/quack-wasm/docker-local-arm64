@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+
+# Wrangler dev requests an amd64 image even on a native ARM Docker engine.
+# Use only for local development; deployed Cloudflare images remain amd64.
+args=()
+for argument in "$@"; do
+    case "$argument" in
+        linux/amd64) args+=(linux/arm64) ;;
+        --platform=linux/amd64) args+=(--platform=linux/arm64) ;;
+        *) args+=("$argument") ;;
+    esac
+done
+exec docker "${args[@]}"

@@ -1,0 +1,17 @@
+{
+  "name": "quackfs-quack-wasm-prototype",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "assets": "node assets.mjs",
+    "dev": "npm run assets && wrangler r2 object put quackfs-wasm-prototype/duckdb-base.wasm --local --file node_modules/@duckdb/duckdb-wasm/dist/duckdb-base.wasm --content-type application/wasm && wrangler dev --ip 127.0.0.1"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "0.3.7",
+    "@duckdb/duckdb-wasm": "1.33.1-dev136.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1",
+    "wrangler": "4.177.0"
+  }
+}
