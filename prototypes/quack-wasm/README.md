@@ -2,6 +2,7 @@
 
 [Verify Publish after a Quack write to a Live Database File](https://github.com/vinimdocarmo/quackfs/issues/114)
 checks whether a browser Quack client can Publish under the exact requested Version Tag.
+See [local and hosted results](EVIDENCE.md).
 This extends the earlier transport probe with a Blood FUSE mount. The scratch Container
 runs PostgreSQL 15 and the Versity S3 gateway on loopback; the Worker's R2 binding
 serves only the Wasm engine. Browser and native DuckDB are pinned to 2.0.1 (Quack v3).
