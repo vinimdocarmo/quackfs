@@ -9,5 +9,10 @@
     "bindings": [{ "name": "WORKSPACE", "class_name": "Workspace" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Workspace"] }],
-  "containers": [{ "class_name": "Workspace", "image": "./Dockerfile", "max_instances": 1 }]
+  "containers": [{
+    "name": "quackfs-quack-wasm-prototype-container",
+    "class_name": "Workspace",
+    "image": "./Dockerfile",
+    "max_instances": 1
+  }]
 }
