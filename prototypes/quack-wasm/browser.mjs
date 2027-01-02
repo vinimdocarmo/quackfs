@@ -5,8 +5,11 @@ const run = document.querySelector("#run");
 const cancelProbe = document.querySelector("#cancel-probe");
 const cancel = document.querySelector("#cancel");
 const placeholder = "prototype-placeholder-not-secret";
-const endpoint = `quack:${location.host}`;
-const tlsOption = `, DISABLE_SSL ${location.protocol === "http:"}`;
+const useHttp = location.protocol === "http:";
+// Quack uses 9494 when no port is supplied, even for HTTPS.
+const port = location.port || (useHttp ? "80" : "443");
+const endpoint = `quack:${location.hostname}:${port}`;
+const tlsOption = `, DISABLE_SSL ${useHttp}`;
 const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 let db;
 let conn;
@@ -98,3 +101,5 @@ cancel.onclick = async () => {
   log("Requested cancelSent()");
   log(`cancelSent() returned ${await conn.cancelSent()}`);
 };
+
+run.disabled = false;
